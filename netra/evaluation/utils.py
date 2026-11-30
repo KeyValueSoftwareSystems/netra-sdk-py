@@ -12,6 +12,30 @@ logger = get_logger(__name__)
 
 T = TypeVar("T")
 
+SCENARIO_NAME_KEY = "scenarioName"
+
+def with_scenario_name(metadata: Optional[Dict[str, Any]], name: Optional[str]) -> Optional[Dict[str, Any]]:
+    """
+    Merge an item's ``name`` into its metadata as ``scenarioName``, which Netra shows as the test case name.
+
+    An explicit ``metadata["scenarioName"]`` wins. Returns a new dict and never mutates ``metadata``;
+    without a name it returns ``metadata`` unchanged.
+
+    Args:
+        metadata: The item's metadata, if any.
+        name: The item's name, if any.
+
+    Returns:
+        Optional[Dict[str, Any]]: The metadata to send.
+    """
+    if not isinstance(name, str) or not name:
+        return metadata
+    if metadata is not None and not isinstance(metadata, dict):
+        return metadata
+    if metadata and metadata.get(SCENARIO_NAME_KEY):
+        return metadata
+    return {**(metadata or {}), SCENARIO_NAME_KEY: name}
+
 
 def get_session_id_from_baggage() -> Optional[str]:
     """

@@ -9,7 +9,7 @@ from netra.config import Config
 from netra.evaluation.api import Evaluation
 from netra.evaluation.client import EvaluationHttpClient
 from netra.evaluation.models import DatasetItem, DatasetRecord, GetDatasetItemsResponse
-
+from netra.evaluation.utils import build_item_payload
 
 def _client_with_mock_http() -> tuple[EvaluationHttpClient, MagicMock]:
     client = EvaluationHttpClient.__new__(EvaluationHttpClient)
@@ -20,10 +20,8 @@ def _client_with_mock_http() -> tuple[EvaluationHttpClient, MagicMock]:
     client._client = http
     return client, http
 
-
 def _posted_payload(http: MagicMock) -> Dict[str, Any]:
     return cast(Dict[str, Any], http.post.call_args.kwargs["json"])
-
 
 class TestAddDatasetItemName:
     def test_name_is_sent_as_scenario_name(self) -> None:
@@ -66,7 +64,6 @@ class TestAddDatasetItemName:
 
         assert _posted_payload(http) == {"input": "hi", "expectedOutput": None, "tags": None, "metadata": None}
 
-
 class TestGetDatasetNameAndTags:
     def _get_dataset(self, items: List[Dict[str, Any]], monkeypatch: pytest.MonkeyPatch) -> List[DatasetRecord]:
         monkeypatch.setattr(EvaluationHttpClient, "get_dataset", lambda _self, _dataset_id: items)
@@ -103,3 +100,48 @@ class TestGetDatasetNameAndTags:
         [record] = self._get_dataset(items, monkeypatch)
 
         assert record.tags == []
+
+class TestLocalRunItemName:
+    """`run_test_suite` with local items (no dataset item id) sends the name with the run item."""
+
+    def _context(self, item: Any) -> Any:
+        return Evaluation(Config(app_name="dataset-test"))._create_item_context(0, item)
+
+    def test_name_is_sent_as_scenario_name(self) -> None:
+        ctx = self._context(DatasetItem(input="hi", name="Refund flow"))
+
+        payload = build_item_payload(ctx, "pending")
+
+        assert payload["metadata"] == {"scenarioName": "Refund flow"}
+        assert "datasetItemId" not in payload
+
+    def test_name_is_merged_with_existing_metadata(self) -> None:
+        ctx = self._context(DatasetItem(input="hi", name="Refund flow", metadata={"cost": 1}))
+
+        assert ctx.metadata == {"cost": 1, "scenarioName": "Refund flow"}
+
+    def test_explicit_scenario_name_wins(self) -> None:
+        ctx = self._context(DatasetItem(input="hi", name="From name", metadata={"scenarioName": "From metadata"}))
+
+        assert ctx.metadata == {"scenarioName": "From metadata"}
+
+    def test_caller_metadata_is_not_mutated(self) -> None:
+        metadata: Dict[str, Any] = {"cost": 1}
+
+        self._context(DatasetItem(input="hi", name="Refund flow", metadata=metadata))
+
+        assert metadata == {"cost": 1}
+
+    def test_without_name_metadata_is_unchanged(self) -> None:
+        metadata: Dict[str, Any] = {"cost": 1}
+
+        assert self._context(DatasetItem(input="hi", metadata=metadata)).metadata == {"cost": 1}
+        assert self._context(DatasetItem(input="hi")).metadata is None
+
+    def test_dataset_record_is_sent_by_id(self) -> None:
+        record = DatasetRecord(id="item-1", input="hi", dataset_id="dataset-1", name="Refund flow")
+
+        payload = build_item_payload(self._context(record), "pending")
+
+        assert payload["datasetItemId"] == "item-1"
+        assert "metadata" not in payload

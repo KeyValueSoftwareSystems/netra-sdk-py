@@ -29,6 +29,7 @@ from netra.evaluation.utils import (
     run_async_safely,
     run_single_evaluator,
     validate_run_inputs,
+    with_scenario_name,
 )
 from netra.netra_logger import NoticeLevel, get_logger
 from netra.span_wrapper import SpanWrapper
@@ -478,7 +479,7 @@ class Evaluation:
             index=idx,
             item_input=item.input,
             expected_output=getattr(item, "expected_output", None),
-            metadata=getattr(item, "metadata", None),
+            metadata=with_scenario_name(getattr(item, "metadata", None), getattr(item, "name", None)),
         )
 
     async def _execute_item_pipeline(
