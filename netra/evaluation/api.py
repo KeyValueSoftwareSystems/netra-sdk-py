@@ -191,6 +191,10 @@ class Evaluation:
             item_input = item.get("input")
             item_dataset_id = item.get("datasetId")
             item_expected_output = item.get("expectedOutput", "")
+            item_name = item.get("name")
+            raw_tags = item.get("tags")
+            # Older backends omit name and tags; tolerate missing or malformed values.
+            item_tags = [tag for tag in raw_tags if isinstance(tag, str)] if isinstance(raw_tags, list) else []
             # Notices name the item, never its payload: input often holds prompts or user data.
             item_label = item_id if item_id is not None else "(no id)"
             missing_fields = [
@@ -212,6 +216,8 @@ class Evaluation:
                         input=item_input,
                         dataset_id=item_dataset_id,
                         expected_output=item_expected_output,
+                        name=item_name if isinstance(item_name, str) else None,
+                        tags=item_tags,
                     )
                 )
             except Exception as exc:
