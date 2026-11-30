@@ -14,6 +14,7 @@ T = TypeVar("T")
 
 SCENARIO_NAME_KEY = "scenarioName"
 
+
 def with_scenario_name(metadata: Optional[Dict[str, Any]], name: Optional[str]) -> Optional[Dict[str, Any]]:
     """
     Merge an item's ``name`` into its metadata as ``scenarioName``, which Netra shows as the test case name.

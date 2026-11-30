@@ -11,6 +11,7 @@ from netra.evaluation.client import EvaluationHttpClient
 from netra.evaluation.models import DatasetItem, DatasetRecord, GetDatasetItemsResponse
 from netra.evaluation.utils import build_item_payload
 
+
 def _client_with_mock_http() -> tuple[EvaluationHttpClient, MagicMock]:
     client = EvaluationHttpClient.__new__(EvaluationHttpClient)
     http = MagicMock()
@@ -20,8 +21,10 @@ def _client_with_mock_http() -> tuple[EvaluationHttpClient, MagicMock]:
     client._client = http
     return client, http
 
+
 def _posted_payload(http: MagicMock) -> Dict[str, Any]:
     return cast(Dict[str, Any], http.post.call_args.kwargs["json"])
+
 
 class TestAddDatasetItemName:
     def test_name_is_sent_as_scenario_name(self) -> None:
@@ -64,6 +67,7 @@ class TestAddDatasetItemName:
 
         assert _posted_payload(http) == {"input": "hi", "expectedOutput": None, "tags": None, "metadata": None}
 
+
 class TestGetDatasetNameAndTags:
     def _get_dataset(self, items: List[Dict[str, Any]], monkeypatch: pytest.MonkeyPatch) -> List[DatasetRecord]:
         monkeypatch.setattr(EvaluationHttpClient, "get_dataset", lambda _self, _dataset_id: items)
@@ -100,6 +104,7 @@ class TestGetDatasetNameAndTags:
         [record] = self._get_dataset(items, monkeypatch)
 
         assert record.tags == []
+
 
 class TestLocalRunItemName:
     """`run_test_suite` with local items (no dataset item id) sends the name with the run item."""
