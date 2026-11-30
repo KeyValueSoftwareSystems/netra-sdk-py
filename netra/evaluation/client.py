@@ -7,6 +7,7 @@ import httpx
 
 from netra.config import Config
 from netra.evaluation.models import DatasetItem, DatasetType, TurnType
+from netra.evaluation.utils import with_scenario_name
 from netra.netra_logger import NoticeLevel, get_logger
 from netra.utils import extract_error_message
 
@@ -171,11 +172,12 @@ class EvaluationHttpClient:
         response: Optional[httpx.Response] = None
         try:
             url = f"/evaluations/dataset/{dataset_id}/items"
+            metadata = with_scenario_name(item.metadata, item.name)
             item_payload: Dict[str, Any] = {
                 "input": item.input if item.input else None,
                 "expectedOutput": item.expected_output if item.expected_output else None,
                 "tags": item.tags if item.tags else None,
-                "metadata": item.metadata if item.metadata else None,
+                "metadata": metadata if metadata else None,
             }
             response = self._client.post(url, json=item_payload)
             response.raise_for_status()

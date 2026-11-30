@@ -49,6 +49,8 @@ class DatasetRecord(BaseModel):  # type:ignore[misc]
     input: Any
     dataset_id: str
     expected_output: Optional[Any] = None
+    name: Optional[str] = None
+    tags: List[str] = Field(default_factory=list)
 
 
 class GetDatasetItemsResponse(BaseModel):  # type:ignore[misc]
@@ -60,6 +62,7 @@ class DatasetItem(BaseModel):  # type:ignore[misc]
     expected_output: Optional[Any] = None
     metadata: Optional[Dict[str, Any]] = None
     tags: Optional[List[str]] = None
+    name: Optional[str] = None
 
 
 class ScoreType(str, Enum):
