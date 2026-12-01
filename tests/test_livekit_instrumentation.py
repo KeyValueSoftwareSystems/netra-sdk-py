@@ -274,6 +274,23 @@ class TestConversationMapping:
         ]
         assert _messages(attributes, "completion") == [("assistant", "It is sunny.")]
 
+    @pytest.mark.parametrize("instructions_key", ["lk.instructions", "lk.pii.instructions"])
+    def test_agent_turn_without_user_words_has_no_input(self, harness: _Harness, instructions_key: str) -> None:
+        # The agent's greeting: a system-only input would read as the trace input.
+        attributes = _record(
+            harness, "agent_turn", {instructions_key: "Greet the caller.", "lk.response.text": "Hello!"}
+        )
+
+        assert "input" not in attributes
+        assert attributes[instructions_key] == "Greet the caller.", "the original attribute must be preserved"
+        assert _messages(attributes, "completion") == [("assistant", "Hello!")]
+
+    def test_llm_node_keeps_a_system_only_context(self, harness: _Harness) -> None:
+        chat_ctx = json.dumps({"items": [{"type": "message", "role": "system", "content": ["Greet the caller."]}]})
+        attributes = _record(harness, "llm_node", {"lk.chat_ctx": chat_ctx})
+
+        assert _messages(attributes, "prompt") == [("system", "Greet the caller.")]
+
     def test_tts_input_text_is_attributed_to_the_assistant(self, harness: _Harness) -> None:
         attributes = _record(harness, "tts_request", {"lk.input_text": "It is sunny."})
 
@@ -313,7 +330,6 @@ class TestConversationMapping:
     @pytest.mark.parametrize(
         "span_name,lk_key,side,expected",
         [
-            ("agent_turn", "lk.pii.instructions", "prompt", ("system", "Be brief.")),
             ("agent_turn", "lk.pii.user_input", "prompt", ("user", "hi")),
             ("agent_turn", "lk.pii.response.text", "completion", ("assistant", "hello")),
             ("llm_node", "lk.pii.response.text", "completion", ("assistant", "hello")),
