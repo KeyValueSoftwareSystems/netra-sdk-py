@@ -355,7 +355,8 @@ ATTRIBUTE_MAP: Dict[str, str] = {
 CONVERSATION_MAP: Dict[str, ConversationTarget] = {
     # agent_turn: the system instructions in force for the turn. LiveKit writes it
     # before ``lk.user_input``, so it is the first prompt message and the
-    # ``input`` reads [system, user] like any other LLM span.
+    # ``input`` reads [system, user] like any other LLM span. A turn with no user
+    # message (the agent's greeting) gets no ``input``: see ``_ConversationRecorder``.
     "lk.instructions": ConversationTarget(ConversationSide.PROMPT, "system"),
     "lk.pii.instructions": ConversationTarget(ConversationSide.PROMPT, "system"),
     # agent_turn: the utterance that opened the turn (LiveKit sets this only when a

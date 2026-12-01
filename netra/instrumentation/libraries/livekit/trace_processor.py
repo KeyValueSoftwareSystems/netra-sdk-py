@@ -437,19 +437,33 @@ class _ConversationRecorder:
     One instance per LiveKit span, created in ``SpanMappingProcessor.on_start``.
     """
 
-    __slots__ = ("_span", "_prompts", "_completions", "_truncated", "_lock")
+    __slots__ = (
+        "_span",
+        "_prompts",
+        "_completions",
+        "_truncated",
+        "_lock",
+        "_holds_system_prompt",
+        "_held_system_prompt",
+    )
 
-    def __init__(self, span: Span) -> None:
+    def __init__(self, span: Span, *, hold_system_prompt: bool = False) -> None:
         """Bind this recorder to *span*.
 
         Args:
             span: The span whose conversation this records.
+            hold_system_prompt: Write a leading system message to ``input`` only once
+                another prompt message follows it. Set for ``agent_turn``: a turn the
+                agent opens (a greeting) has instructions but no user words, and a
+                system-only ``input`` would read as the trace input.
         """
         self._span = span
         self._prompts: list[Dict[str, Any]] = []
         self._completions: list[Dict[str, Any]] = []
         self._truncated = False
         self._lock = threading.Lock()
+        self._holds_system_prompt = hold_system_prompt
+        self._held_system_prompt: Optional[Dict[str, Any]] = None
 
     def append(self, side: ConversationSide, role: str, content: Any) -> None:
         """Append one message to ``input`` or ``output`` on the span.
@@ -470,7 +484,14 @@ class _ConversationRecorder:
             if len(messages) >= MAX_CONVERSATION_MESSAGES_PER_SIDE:
                 self._mark_truncated()
                 return
-            messages.append(cap_message_content({"role": role, "content": as_attribute_text(content)}))
+            message = cap_message_content({"role": role, "content": as_attribute_text(content)})
+            if side is ConversationSide.PROMPT and self._holds_system_prompt and not messages:
+                if role == "system":
+                    self._held_system_prompt = message
+                    return
+                if self._held_system_prompt is not None:
+                    messages.append(self._held_system_prompt)
+            messages.append(message)
             self._span.set_attribute(attr_key, build_messages(messages))
 
     def _mark_truncated(self) -> None:
@@ -626,7 +647,7 @@ class SpanMappingProcessor(SpanProcessor):  # type: ignore[misc]
             if span.name in SPEAKING_SPAN_NAMES:
                 self._increment_speaking_count(span)
 
-            recorder = _ConversationRecorder(span)
+            recorder = _ConversationRecorder(span, hold_system_prompt=span.name == AGENT_TURN_SPAN_NAME)
             setattr(span, _RECORDER_FIELD, recorder)
             self._wrap_set_attribute(span, recorder)
             self._wrap_add_event(span, recorder)
