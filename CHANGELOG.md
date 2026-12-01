@@ -17,6 +17,7 @@ The format is based on Keep a Changelog and this project adheres to Semantic Ver
 - **Speech responses recorded as output** - Cartesia, ElevenLabs and Deepgram responses and transcripts are written to `output`.
 - **SDK object content kept** - Message content such as Mistral or Cohere chunk lists is serialised as JSON instead of being dropped.
 - **LiveKit turn registry no longer grows per call** - Ended `user_turn` spans are removed from the registry.
+- **LiveKit greeting no longer becomes the trace input** - An `agent_turn` with no user message (the agent speaking first) gets no `input`, instead of one holding only the system instructions. A turn the user spoke in still reads `[system, user]`.
 
 ## [1.4.0] - 2026-11-27
 
