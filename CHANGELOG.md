@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 The format is based on Keep a Changelog and this project adheres to Semantic Versioning.
 
+## [1.5.0] - 2026-12-02
+
+### Added
+
+- **Dataset items have a name, and fetched items carry their name and tags** - `DatasetItem` has a new optional `name` field, which Netra shows as the test case name. `Netra.evaluation.add_dataset_item` sends it in the item's metadata as `scenarioName`, and `run_test_suite` does the same for local items (items without a dataset item ID). Items fetched from a dataset are sent by ID, so their name comes from the dataset itself. A `scenarioName` already set in `metadata` wins over `name`, and the caller's `metadata` dict is never changed. Items without a name are sent exactly as before. `Netra.evaluation.get_dataset` now also reads each item's `name` and `tags`, so `DatasetRecord` has a `name` (`None` when missing) and `tags` (an empty list when missing). Backends that do not return these fields are still supported. A name that is not a string is ignored, and so are tags that are not strings.
+
+  ```python
+  Netra.evaluation.add_dataset_item(dataset_id, DatasetItem(input="...", name="Refund flow", tags=["billing"]))
+  ```
+
 ## [1.4.0] - 2026-11-27
 
 ### Added
