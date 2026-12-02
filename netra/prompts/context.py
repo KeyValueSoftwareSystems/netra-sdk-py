@@ -10,15 +10,15 @@ from netra.netra_logger import get_logger
 
 logger = get_logger(__name__)
 
-# JSON object: {"id", "version", and optionally "name", "label"}.
+# JSON array of prompt identities: [{"id", "version", and optionally "name", "label"}, ...].
 ATTR_PROMPT = f"{Config.LIBRARY_NAME}.prompt.identity"
 
 # Prompt identity tagged onto every span started inside `use_prompt`. Stored in the
 # OTel context (not a bare ContextVar) so the threading instrumentation carries it
 # into ThreadPoolExecutor workers.
 _ACTIVE_PROMPT_KEY = "netra.active_prompt"
-# Mutable list attached by the test-run runner; prompts fetched/used during the task land here
-# so the runner can tag the root span after the fact (span attributes are otherwise start-only).
+# Mutable list attached by the test-run runner; identities of prompts fetched/used during the task
+# land here so the runner can tag the root span after the fact (span attributes are otherwise start-only).
 _COLLECTOR_KEY = "netra.prompt_collector"
 
 
@@ -32,45 +32,62 @@ def get_active_prompt_attributes() -> Dict[str, Any]:
     return prompt_attributes(context_api.get_value(_ACTIVE_PROMPT_KEY))
 
 
-def prompt_attributes(prompt: Any) -> Dict[str, Any]:
-    """Build span attributes from a prompt mapping; empty dict when it carries no identity."""
+def prompt_identity(prompt: Any) -> Optional[Dict[str, Any]]:
+    """Build the identity of a prompt mapping; None when it carries no identity."""
     if not isinstance(prompt, Mapping):
-        return {}
+        return None
 
     prompt_id = prompt.get("promptId")
     version = prompt.get("versionNumber")
     if not prompt_id or version is None:
         logger.debug("Active prompt has no promptId/versionNumber; spans will not be linked: %s", list(prompt))
-        return {}
+        return None
 
-    value: Dict[str, Any] = {"id": prompt_id, "version": version}
+    identity: Dict[str, Any] = {"id": prompt_id, "version": version}
     if prompt.get("promptName"):
-        value["name"] = prompt["promptName"]
+        identity["name"] = prompt["promptName"]
     if prompt.get("label"):
-        value["label"] = prompt["label"]
-    return {ATTR_PROMPT: json.dumps(value)}
+        identity["label"] = prompt["label"]
+    return identity
 
 
-def _collect(attributes: Dict[str, Any]) -> None:
+def prompt_attributes(prompt: Any) -> Dict[str, Any]:
+    """Build span attributes from a prompt mapping; empty dict when it carries no identity."""
+    identity = prompt_identity(prompt)
+    return {ATTR_PROMPT: json.dumps([identity], default=str)} if identity else {}
+
+
+def tag_span(span: Any, identities: List[Dict[str, Any]]) -> None:
+    """Add prompt identities to a span's `ATTR_PROMPT` list, skipping ones it already carries."""
+    if not identities or not span.is_recording():
+        return
+    merged: List[Dict[str, Any]] = []
+    try:
+        merged = json.loads((getattr(span, "attributes", None) or {}).get(ATTR_PROMPT) or "[]")
+    except (TypeError, ValueError):
+        pass
+    merged += [i for i in identities if i not in merged]
+    span.set_attribute(ATTR_PROMPT, json.dumps(merged, default=str))
+
+
+def _collect(identity: Optional[Dict[str, Any]]) -> None:
     collector = context_api.get_value(_COLLECTOR_KEY)
-    if attributes and isinstance(collector, list):
-        collector.append(attributes)
+    if identity and isinstance(collector, list) and identity not in collector:
+        collector.append(identity)
 
 
 def record_prompt(prompt: Any) -> None:
     """Tag the current span with the prompt and report it to any active collector."""
-    attributes = prompt_attributes(prompt)
-    if not attributes:
+    identity = prompt_identity(prompt)
+    if not identity:
         return
-    span = trace.get_current_span()
-    if span.is_recording():
-        span.set_attributes(attributes)
-    _collect(attributes)
+    tag_span(trace.get_current_span(), [identity])
+    _collect(identity)
 
 
 @contextmanager
 def collect_prompts() -> Iterator[List[Dict[str, Any]]]:
-    """Collect attributes of every prompt fetched or used inside the block (last one wins)."""
+    """Collect identities of every prompt fetched or used inside the block."""
     collected: List[Dict[str, Any]] = []
     token = context_api.attach(context_api.set_value(_COLLECTOR_KEY, collected))
     try:
@@ -93,7 +110,7 @@ def use_prompt(prompt: Optional[Mapping[str, Any]]) -> Iterator[None]:
     """
     if not isinstance(prompt, Mapping):
         logger.debug("use_prompt called without a prompt mapping (%s); nothing linked", type(prompt).__name__)
-    _collect(prompt_attributes(prompt))
+    _collect(prompt_identity(prompt))
     token = context_api.attach(context_api.set_value(_ACTIVE_PROMPT_KEY, prompt))
     try:
         yield
