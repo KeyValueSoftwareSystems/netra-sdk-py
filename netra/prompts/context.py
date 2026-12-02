@@ -11,7 +11,7 @@ from netra.netra_logger import get_logger
 logger = get_logger(__name__)
 
 # JSON object: {"id", "version", and optionally "name", "label"}.
-ATTR_PROMPT = f"{Config.LIBRARY_NAME}.prompt"
+ATTR_PROMPT = f"{Config.LIBRARY_NAME}.prompt.identity"
 
 # Prompt identity tagged onto every span started inside `use_prompt`. Stored in the
 # OTel context (not a bare ContextVar) so the threading instrumentation carries it
