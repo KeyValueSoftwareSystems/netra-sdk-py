@@ -517,9 +517,12 @@ class Evaluation:
             ctx.session_id = get_session_id_from_baggage()
 
             with collect_prompts() as prompts:
-                ctx.task_output, ctx.status = await execute_task(task, ctx.item_input)
-            if prompts and otel_span:
-                tag_span(otel_span, prompts)
+                try:
+                    ctx.task_output, ctx.status = await execute_task(task, ctx.item_input)
+                finally:
+                    # Tag even when the task is cancelled or raises so the span keeps its prompt link.
+                    if prompts and otel_span:
+                        tag_span(otel_span, prompts)
             ctx.test_run_item_id = self._post_completed_status(run_id, ctx)
 
             return {
