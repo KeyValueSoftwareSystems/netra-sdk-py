@@ -9,12 +9,18 @@ from netra.processors.session_span_processor import SessionSpanProcessor
 from netra.prompts.context import (
     ATTR_PROMPT,
     get_active_prompt_attributes,
+    prompt_attributes,
     use_prompt,
 )
 
 
-def _prompt(attrs: dict) -> dict:
+def _prompts(attrs: dict) -> list:
     return json.loads(attrs[ATTR_PROMPT])
+
+
+def _prompt(attrs: dict) -> dict:
+    (only,) = _prompts(attrs)
+    return only
 
 
 PROMPT = {
@@ -116,4 +122,24 @@ class TestRecordPrompt:
             with use_prompt({**PROMPT, "promptId": "p2"}):
                 pass
         assert _prompt(exporter.get_finished_spans()[0].attributes)["id"] == "p1"
-        assert _prompt(collected[-1])["id"] == "p2"
+        assert [c["id"] for c in collected] == ["p1", "p2"]
+
+    def test_span_accumulates_prompts_without_duplicates(self) -> None:
+        from netra.prompts.context import record_prompt
+
+        provider = TracerProvider()
+        exporter = InMemorySpanExporter()
+        provider.add_span_processor(SessionSpanProcessor())
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        tracer = provider.get_tracer("t")
+        with use_prompt(PROMPT):
+            with tracer.start_as_current_span("agent"):
+                record_prompt({**PROMPT, "promptId": "p2"})
+                record_prompt({**PROMPT, "promptId": "p2"})
+        ids = [i["id"] for i in _prompts(exporter.get_finished_spans()[0].attributes)]
+        assert ids == ["p1", "p2"]
+
+    def test_non_json_value_does_not_raise(self) -> None:
+        import uuid
+
+        assert _prompt(prompt_attributes({"promptId": uuid.uuid4(), "versionNumber": 1}))["version"] == 1
