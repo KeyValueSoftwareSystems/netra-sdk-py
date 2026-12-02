@@ -32,7 +32,7 @@ from netra.evaluation.utils import (
     with_scenario_name,
 )
 from netra.netra_logger import NoticeLevel, get_logger
-from netra.prompts.context import collect_prompts
+from netra.prompts.context import collect_prompts, tag_span
 from netra.span_wrapper import SpanWrapper
 
 logger = get_logger(__name__)
@@ -519,7 +519,7 @@ class Evaluation:
             with collect_prompts() as prompts:
                 ctx.task_output, ctx.status = await execute_task(task, ctx.item_input)
             if prompts and otel_span:
-                otel_span.set_attributes(prompts[-1])
+                tag_span(otel_span, prompts)
             ctx.test_run_item_id = self._post_completed_status(run_id, ctx)
 
             return {

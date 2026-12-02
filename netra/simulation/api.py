@@ -5,7 +5,7 @@ from typing import Any, Optional
 
 from netra.config import Config
 from netra.netra_logger import NoticeLevel, get_logger
-from netra.prompts.context import collect_prompts
+from netra.prompts.context import collect_prompts, tag_span
 from netra.simulation.client import SimulationHttpClient
 from netra.simulation.constants import DEFAULT_MAX_TURNS, LOG_PREFIX, SPAN_NAME
 from netra.simulation.hooks import (
@@ -563,7 +563,7 @@ class Simulation:
                         finally:
                             # Tag even when the task fails so the errored span keeps its prompt link.
                             if prompts and otel_span:
-                                otel_span.set_attributes(prompts[-1])
+                                tag_span(otel_span, prompts)
                     if task_session_id:
                         session_id = task_session_id
 
