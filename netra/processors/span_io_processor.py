@@ -6,6 +6,7 @@ from opentelemetry import context as otel_context
 from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor
 
 from netra.netra_logger import get_logger
+from netra.processors.span_attributes import replace_span_attributes
 
 logger = get_logger(__name__)
 
@@ -117,49 +118,28 @@ class SpanIOProcessor(SpanProcessor):  # type: ignore[misc]
         """Promote ``netra.input``/``netra.output`` over ``input``/``output`` if present.
 
         Called after all instrumentation has written its attributes, so user-set
-        values always win. Falls back gracefully if OTel internals change.
+        values always win. The ended span's attributes are replaced, not mutated:
+        OTel >=1.43 makes them immutable before ``on_end``.
 
         Args:
             span: The span that has ended.
         """
         try:
             attrs = getattr(span, "_attributes", None)
-            if attrs is None:
-                logger.debug(
-                    "SpanIOProcessor.on_end: span._attributes not accessible; "
-                    "netra.input/netra.output promotion skipped (span_id=%s)",
-                    getattr(getattr(span, "context", None), "span_id", "unknown"),
-                )
-                return
-            if not hasattr(attrs, "__setitem__") or not hasattr(attrs, "__delitem__"):
-                logger.debug(
-                    "SpanIOProcessor.on_end: span._attributes is not mutable (%s); "
-                    "netra.input/netra.output promotion skipped",
-                    type(attrs).__name__,
-                )
+            if not attrs:
                 return
 
-            try:
-                user_input = attrs.get("netra.user.input")
-                if user_input:
-                    attrs["input"] = user_input
-                    del attrs["netra.user.input"]
-            except Exception:
-                logger.warning(
-                    "SpanIOProcessor.on_end: could not promote netra.input → input",
-                    exc_info=True,
-                )
+            new_attrs: Optional[Dict[str, Any]] = None
+            for user_key, key in (("netra.user.input", "input"), ("netra.user.output", "output")):
+                value = attrs.get(user_key)
+                if value:
+                    if new_attrs is None:
+                        new_attrs = dict(attrs)
+                    new_attrs[key] = value
+                    del new_attrs[user_key]
 
-            try:
-                user_output = attrs.get("netra.user.output")
-                if user_output:
-                    attrs["output"] = user_output
-                    del attrs["netra.user.output"]
-            except Exception:
-                logger.warning(
-                    "SpanIOProcessor.on_end: could not promote netra.output → output",
-                    exc_info=True,
-                )
+            if new_attrs is not None:
+                replace_span_attributes(span, new_attrs)
         except Exception:
             logger.exception("SpanIOProcessor.on_end: unexpected error during netra.input/netra.output promotion")
 
