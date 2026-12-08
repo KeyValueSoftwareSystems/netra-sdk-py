@@ -294,11 +294,12 @@ class TestRejectedSpanExportNotice:
 
 
 def _otlp_exporter_over(fake_request: Callable[..., requests.Response]) -> TrialAwareOTLPExporter:
-    """A real OTLPSpanExporter whose HTTP session is replaced by ``fake_request`` (no network)."""
-    otlp_exporter = OTLPSpanExporter(endpoint=UNUSED_LOCAL_ENDPOINT)
+    """A real OTLPSpanExporter sending through a session whose ``request`` is ``fake_request`` (no network)."""
+    session = requests.Session()
     # Swapped before TrialAwareOTLPExporter wraps session.request, so its interceptor sees the fake.
-    otlp_exporter._session.request = fake_request
-    return TrialAwareOTLPExporter(otlp_exporter)
+    session.request = fake_request  # type: ignore[method-assign]
+    otlp_exporter = OTLPSpanExporter(endpoint=UNUSED_LOCAL_ENDPOINT, session=session)
+    return TrialAwareOTLPExporter(otlp_exporter, session=session)
 
 
 def _finished_span() -> ReadableSpan:
@@ -341,17 +342,19 @@ class TestSpanExportFailureReportedOnce:
         """OpenTelemetry raises a request error on some versions and logs it on others; one notice either way."""
         configure_package_logging(debug_mode=False)
 
-        def time_out(method: str, url: str, **kwargs: Any) -> requests.Response:
-            raise requests.exceptions.ReadTimeout("read timed out")
+        # Not a connection error: OpenTelemetry >=1.45 retries those (timeouts included) with backoff and a
+        # WARNING per attempt, which Netra deliberately keeps visible.
+        def fail(method: str, url: str, **kwargs: Any) -> requests.Response:
+            raise requests.exceptions.TooManyRedirects("too many redirects")
 
-        exporter = _otlp_exporter_over(time_out)
+        exporter = _otlp_exporter_over(fail)
 
         with caplog.at_level(logging.DEBUG):
             result = exporter.export([_finished_span()])
 
         assert result == SpanExportResult.FAILURE
         assert _visible_records(caplog) == [
-            (NOTICE_LOGGER_NAME, "netra: Span export failed: read timed out. Dropped a batch of 1 spans.")
+            (NOTICE_LOGGER_NAME, "netra: Span export failed: too many redirects. Dropped a batch of 1 spans.")
         ]
 
     def test_opentelemetry_errors_outside_netra_exports_are_kept(self, caplog: pytest.LogCaptureFixture) -> None:
