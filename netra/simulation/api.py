@@ -550,21 +550,22 @@ class Simulation:
                         span_context = otel_span.get_span_context()
                         trace_id = format_trace_id(span_context.trace_id)
 
-                    response_message, task_session_id = await execute_task(
+                    task_result = await execute_task(
                         task,
                         message,
                         session_id,
                         raw_files=raw_files,
                         setup_context=setup_context,
                     )
-                    if task_session_id:
-                        session_id = task_session_id
+                    if task_result.session_id:
+                        session_id = task_result.session_id
 
                     response = self._client.trigger_conversation(
-                        message=response_message,
+                        message=task_result.message,
                         turn_id=turn_id,
                         session_id=session_id or "",
                         trace_id=trace_id,
+                        output=task_result.output,
                     )
 
                 if response is None:
