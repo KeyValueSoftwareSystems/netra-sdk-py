@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 `netra-sdk` (PyPI name; import as `netra`) is a Python SDK for AI application observability. It wraps OpenTelemetry to trace LLM calls, vector DB operations, HTTP clients, and more, and layers on session tracking, custom spans/metrics, and HTTP clients for the Netra backend (dashboards, evaluations, prompts, datasets, usage, simulations).
 
-Python `>=3.10,<3.14`. The shipped package is `netra`.
+Python `>=3.10` (no upper bound; tested through 3.15). The shipped package is `netra`.
 
 ## Commands
 
