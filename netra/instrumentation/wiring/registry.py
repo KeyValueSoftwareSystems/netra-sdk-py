@@ -207,14 +207,6 @@ CUSTOM_INSTRUMENTORS: dict[InstrumentSet, tuple[InstrumentorSpec, ...]] = {
     InstrumentSet.DJANGO: (
         InstrumentorSpec(("django",), "opentelemetry.instrumentation.django", "DjangoInstrumentor"),
     ),
-    # Not a netra-sdk dependency (OTel contrib dropped it after 0.64b0); applies only if the user installs it.
-    InstrumentSet.ELASTICSEARCH: (
-        InstrumentorSpec(
-            ("elasticsearch", "opentelemetry-instrumentation-elasticsearch"),
-            "opentelemetry.instrumentation.elasticsearch",
-            "ElasticsearchInstrumentor",
-        ),
-    ),
     InstrumentSet.FALCON: (
         InstrumentorSpec(("falcon",), "opentelemetry.instrumentation.falcon", "FalconInstrumentor"),
     ),

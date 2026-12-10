@@ -51,7 +51,6 @@ class CustomInstruments(Enum):
     CONFLUENT_KAFKA = "confluent_kafka"
     DBAPI = "dbapi"
     DJANGO = "django"
-    ELASTICSEARCH = "elasticsearch"
     FALCON = "falcon"
     FLASK = "flask"
     GRPC = "grpc"
@@ -171,7 +170,6 @@ class InstrumentSet(Enum):
     DBAPI = ("dbapi", _Origin.CUSTOM)
     DJANGO = ("django", _Origin.CUSTOM)
     DSPY = ("dspy", _Origin.CUSTOM)
-    ELASTICSEARCH = ("elasticsearch", _Origin.CUSTOM)
     ELEVENLABS = ("elevenlabs", _Origin.CUSTOM)
     FALCON = ("falcon", _Origin.CUSTOM)
     FASTAPI = ("fastapi", _Origin.CUSTOM)

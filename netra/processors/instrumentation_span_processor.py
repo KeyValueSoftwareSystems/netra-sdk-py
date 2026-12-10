@@ -10,7 +10,7 @@ from netra.config import Config, get_attribute_max_len
 from netra.instrumentation.http.headers import REDACTED, get_sensitive_headers
 from netra.instrumentation.instruments import InstrumentSet, instrumentation_name_for_scope
 from netra.netra_logger import get_logger
-from netra.processors.span_attributes import replace_span_attributes
+from netra.processors.utils import replace_span_attributes
 
 logger = get_logger(__name__)
 
