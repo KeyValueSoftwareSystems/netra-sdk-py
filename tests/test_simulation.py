@@ -162,6 +162,25 @@ class TestTaskResult:
         with pytest.raises(AttributeError):
             tr.message = "bye"  # type: ignore[misc]
 
+    def test_output_defaults_to_none(self) -> None:
+        assert TaskResult(message="hello", session_id="s1").output is None
+
+    def test_output_accepts_json_dict(self) -> None:
+        tr = TaskResult(message="hello", session_id="s1", output={"files": ["https://x/a.pdf"], "n": 1})
+        assert tr.output == {"files": ["https://x/a.pdf"], "n": 1}
+
+    def test_output_rejects_message_key(self) -> None:
+        with pytest.raises(ValueError, match="must not contain 'message'"):
+            TaskResult(message="hello", session_id="s1", output={"message": "other"})
+
+    def test_output_rejects_non_dict(self) -> None:
+        with pytest.raises(ValueError, match="must be a dict"):
+            TaskResult(message="hello", session_id="s1", output=["https://x/a.pdf"])  # type: ignore[arg-type]
+
+    def test_output_rejects_non_json_values(self) -> None:
+        with pytest.raises(ValueError, match="JSON-serializable"):
+            TaskResult(message="hello", session_id="s1", output={"when": object()})
+
 
 # ---------------------------------------------------------------------------
 # Section 2: Utils
@@ -279,12 +298,12 @@ class TestExecuteTaskFiles:
         fd = FileData(file_name="a.txt", content_type="text/plain", description=None, download_url="https://x/a.txt")
         result = asyncio.run(execute_task(FileAwareTask(), "hi", None, raw_files=[fd]))
         mock_pf.assert_called_once_with([fd])
-        assert result[0] == "files=0"
+        assert result.message == "files=0"
 
     def test_no_files_passed_as_none(self) -> None:
         """When no raw_files are provided, files=None is passed to the task."""
-        msg, sid = asyncio.run(execute_task(SyncTask(), "hi", None, raw_files=None))
-        assert msg == "echo: hi"
+        result = asyncio.run(execute_task(SyncTask(), "hi", None, raw_files=None))
+        assert result.message == "echo: hi"
 
     @patch("netra.simulation.utils.process_files")
     def test_empty_raw_files_skips_download(self, mock_pf: MagicMock) -> None:
@@ -297,14 +316,28 @@ class TestExecuteTask:
     """Tests for execute_task."""
 
     def test_sync_task(self) -> None:
-        msg, sid = asyncio.run(execute_task(SyncTask(), "hello", None))
-        assert msg == "echo: hello"
-        assert sid == "sid-1"
+        result = asyncio.run(execute_task(SyncTask(), "hello", None))
+        assert result.message == "echo: hello"
+        assert result.session_id == "sid-1"
+        assert result.output is None
 
     def test_async_task(self) -> None:
-        msg, sid = asyncio.run(execute_task(AsyncTask(), "hello", None))
-        assert msg == "async-echo: hello"
-        assert sid == "sid-async"
+        result = asyncio.run(execute_task(AsyncTask(), "hello", None))
+        assert result.message == "async-echo: hello"
+        assert result.session_id == "sid-async"
+
+    def test_returns_task_output(self) -> None:
+        class OutputTask(BaseTask):
+            def run(
+                self,
+                message: str,
+                session_id: Optional[str] = None,
+                files: Optional[list[ProcessedFile]] = None,
+            ) -> TaskResult:
+                return TaskResult(message="report ready", session_id="s1", output={"files": ["https://x/r.pdf"]})
+
+        result = asyncio.run(execute_task(OutputTask(), "hi", None))
+        assert result.output == {"files": ["https://x/r.pdf"]}
 
     def test_raises_on_bad_return_type(self) -> None:
         class BadTask(BaseTask):
@@ -402,6 +435,31 @@ class TestSimulationHttpClient:
         assert resp is not None
         assert resp.decision == ConversationStatus.STOP
         assert resp.reason == "all done"
+        payload = mock_instance.post.call_args.kwargs["json"]
+        assert payload["agentResponse"] == {"message": "hi"}
+
+    @patch("netra.simulation.client.httpx.Client")
+    def test_trigger_conversation_sends_output_with_message(self, mock_client_cls: MagicMock) -> None:
+        from netra.simulation.client import SimulationHttpClient
+
+        mock_response = MagicMock(spec=httpx.Response)
+        mock_response.json.return_value = {"data": {"decision": "stop"}}
+        mock_response.raise_for_status = MagicMock()
+        mock_instance = MagicMock()
+        mock_instance.post.return_value = mock_response
+        mock_client_cls.return_value = mock_instance
+
+        client = SimulationHttpClient(self._make_config())
+        client.trigger_conversation(
+            message="here it is",
+            turn_id="t1",
+            session_id="s1",
+            trace_id="trace",
+            output={"files": ["https://x/a.pdf"]},
+        )
+
+        payload = mock_instance.post.call_args.kwargs["json"]
+        assert payload["agentResponse"] == {"files": ["https://x/a.pdf"], "message": "here it is"}
 
     @patch("netra.simulation.client.httpx.Client")
     def test_trigger_conversation_continue(self, mock_client_cls: MagicMock) -> None:
@@ -610,6 +668,47 @@ class TestSimulation:
         assert result["success"] is True
         assert len(result["completed"]) == 1
         assert len(result["failed"]) == 0
+
+    @patch("netra.simulation.api.SpanWrapper")
+    @patch("netra.simulation.api.SimulationHttpClient")
+    def test_run_simulation_forwards_task_output(
+        self, mock_client_cls: MagicMock, mock_span_wrapper: MagicMock
+    ) -> None:
+        from netra.simulation.api import Simulation
+
+        mock_span = MagicMock()
+        mock_span.__enter__ = MagicMock(return_value=mock_span)
+        mock_span.__exit__ = MagicMock(return_value=False)
+        mock_span.get_current_span.return_value = None
+        mock_span_wrapper.return_value = mock_span
+
+        class OutputTask(BaseTask):
+            def run(
+                self,
+                message: str,
+                session_id: Optional[str] = None,
+                files: Optional[list[ProcessedFile]] = None,
+            ) -> TaskResult:
+                return TaskResult(message="report ready", session_id="s1", output={"files": ["https://x/r.pdf"]})
+
+        mock_client = MagicMock()
+        mock_client.initialize_run.return_value = {
+            "run_id": "run-1",
+            "items": [{"test_run_item_id": "item-1", "dataset_item_id": "ds-item-1"}],
+        }
+        mock_client.generate_first_turn.return_value = SimulationItem(
+            run_item_id="item-1", dataset_item_id="ds-item-1", message="hello", turn_id="turn-1"
+        )
+        mock_client.trigger_conversation.return_value = ConversationResponse(decision=ConversationStatus.STOP)
+        mock_client.post_run_status.return_value = {"status": "completed"}
+        mock_client_cls.return_value = mock_client
+
+        result = Simulation(self._make_config()).run_simulation(name="test", dataset_id="ds-1", task=OutputTask())
+
+        assert result is not None and result["success"] is True
+        kwargs = mock_client.trigger_conversation.call_args.kwargs
+        assert kwargs["message"] == "report ready"
+        assert kwargs["output"] == {"files": ["https://x/r.pdf"]}
 
     @patch("netra.simulation.api.SpanWrapper")
     @patch("netra.simulation.api.SimulationHttpClient")

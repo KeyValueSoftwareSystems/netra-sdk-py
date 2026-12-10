@@ -192,8 +192,8 @@ async def execute_task(
     session_id: Optional[str],
     raw_files: Optional[list[FileData]] = None,
     setup_context: Optional[dict[str, Any]] = None,
-) -> tuple[str, Optional[str]]:
-    """Execute a task's run method (sync or async) and extract message and session_id.
+) -> TaskResult:
+    """Execute a task's run method (sync or async) and return its TaskResult.
 
     ``setup_context`` is forwarded only when the task's ``run`` method accepts
     it as a parameter, keeping backwards compatibility with existing tasks.
@@ -206,7 +206,7 @@ async def execute_task(
         setup_context: Optional dict from ``before_all`` / ``before`` hooks.
 
     Returns:
-        A tuple of (response_message, session_id).
+        The TaskResult the task returned (message, session_id and optional output).
 
     Raises:
         ValueError: If the task returns an unsupported type.
@@ -229,6 +229,6 @@ async def execute_task(
         result = await result
 
     if isinstance(result, TaskResult):
-        return result.message, result.session_id
+        return result
 
     raise ValueError(f"Task must return TaskResult, got {type(result).__name__}")
