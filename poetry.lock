@@ -570,14 +570,29 @@ tomlkit = ">=0.5.3,<1.0.0"
 typing-extensions = {version = ">=4.0.1,<5.0.0", markers = "python_version < \"3.11\""}
 
 [[package]]
-name = "cuid"
-version = "0.4"
-description = "Fast, scalable unique ID generation"
+name = "cuid2"
+version = "2.2.1"
+description = "Next generation GUIDs. Collision-resistant ids optimized for horizontal scaling and performance."
 optional = false
-python-versions = "*"
+python-versions = ">=3.10"
 groups = ["main"]
+markers = "python_version < \"3.13\""
 files = [
-    {file = "cuid-0.4.tar.gz", hash = "sha256:74eaba154916a2240405c3631acee708c263ef8fa05a86820b87d0f59f84e978"},
+    {file = "cuid2-2.2.1-py3-none-any.whl", hash = "sha256:56ecbc592c06cc241d90c8e047755426b825ddaacb32b4999975f893a8684ab5"},
+    {file = "cuid2-2.2.1.tar.gz", hash = "sha256:f7d183b5988de4be691e4077beaa0e7932a5ee80fe1c4b6288d88381b62b4663"},
+]
+
+[[package]]
+name = "cuid2"
+version = "2.3.0"
+description = "Next generation GUIDs. Collision-resistant ids optimized for horizontal scaling and performance."
+optional = false
+python-versions = ">=3.11"
+groups = ["main"]
+markers = "python_version >= \"3.13\""
+files = [
+    {file = "cuid2-2.3.0-py3-none-any.whl", hash = "sha256:e9c1bf8a4259e4e76186ee90a8bf785bbf0b6f5b82e1d8516e9da3ae88996820"},
+    {file = "cuid2-2.3.0.tar.gz", hash = "sha256:7409caadbd83682f94eb2a2a7421b29bc72ff3d7535ce914cd134d9703828c2c"},
 ]
 
 [[package]]
@@ -979,7 +994,7 @@ version = "8.7.0"
 description = "Read metadata from Python packages"
 optional = false
 python-versions = ">=3.9"
-groups = ["main", "dev"]
+groups = ["dev"]
 files = [
     {file = "importlib_metadata-8.7.0-py3-none-any.whl", hash = "sha256:e5dd1551894c77868a30651cef00984d50e1002d06942a7101d34870c5f02afd"},
     {file = "importlib_metadata-8.7.0.tar.gz", hash = "sha256:d13b81ad223b890aa16c5471f2ac3056cf76c5f10f82d6f9292f0b415f389000"},
@@ -1447,45 +1462,82 @@ files = [
 
 [[package]]
 name = "opentelemetry-api"
-version = "1.41.1"
+version = "1.45.3"
 description = "OpenTelemetry Python API"
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_api-1.41.1-py3-none-any.whl", hash = "sha256:a22df900e75c76dc08440710e51f52f1aa6b451b429298896023e60db5b3139f"},
-    {file = "opentelemetry_api-1.41.1.tar.gz", hash = "sha256:0ad1814d73b875f84494387dae86ce0b12c68556331ce6ce8fe789197c949621"},
+    {file = "opentelemetry_api-1.45.3-py3-none-any.whl", hash = "sha256:7b9fcabfdfda5167446caa86641f085915fc1eb7ea9cbd23038c861f6a3c02bf"},
+    {file = "opentelemetry_api-1.45.3.tar.gz", hash = "sha256:3b8b2769fffe5118a310c93639da9c02cbbcfde488866c721b0e7bc0d67a4ab5"},
 ]
 
 [package.dependencies]
-importlib-metadata = ">=6.0,<8.8.0"
 typing-extensions = ">=4.5.0"
 
 [[package]]
-name = "opentelemetry-exporter-otlp-proto-common"
-version = "1.41.1"
-description = "OpenTelemetry Protobuf encoding"
+name = "opentelemetry-exporter-http-transport"
+version = "0.66b3"
+description = "OpenTelemetry Exporters HTTP transport"
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_exporter_otlp_proto_common-1.41.1-py3-none-any.whl", hash = "sha256:10da74dad6a49344b9b7b21b6182e3060373a235fde1528616d5f01f92e66aa9"},
-    {file = "opentelemetry_exporter_otlp_proto_common-1.41.1.tar.gz", hash = "sha256:0e253156ea9c36b0bd3d2440c5c9ba7dd1f3fb64ba7a08fc85fbac536b56e1fb"},
+    {file = "opentelemetry_exporter_http_transport-0.66b3-py3-none-any.whl", hash = "sha256:6816f65f30d5ea6e3d89ead9d17a5e3f7553cb45af2e820c42d16a19f6ec59ed"},
+    {file = "opentelemetry_exporter_http_transport-0.66b3.tar.gz", hash = "sha256:1db30107f4d09d3bec11b00136f476123b4905ae4a7dc2aa2e20c1c30270c67f"},
 ]
 
 [package.dependencies]
-opentelemetry-proto = "1.41.1"
+opentelemetry-api = ">=1.15,<2.0"
+requests = {version = ">=2.25,<3.0", optional = true, markers = "extra == \"requests\""}
+
+[package.extras]
+requests = ["requests (>=2.25,<3.0)"]
+urllib3 = ["urllib3 (>=1.26)"]
+
+[[package]]
+name = "opentelemetry-exporter-otlp-common"
+version = "0.66b3"
+description = "OpenTelemetry OTLP HTTP export utilities"
+optional = false
+python-versions = ">=3.10"
+groups = ["main"]
+files = [
+    {file = "opentelemetry_exporter_otlp_common-0.66b3-py3-none-any.whl", hash = "sha256:3e0e1880e48b709352b0f902034d8c557ffb3258540f2337fb00e37281fbcac0"},
+    {file = "opentelemetry_exporter_otlp_common-0.66b3.tar.gz", hash = "sha256:c63d3f4a7721c7df7753437ff85d8ea17d30e3b3274e15292dee99caa70531b1"},
+]
+
+[package.dependencies]
+opentelemetry-sdk = ">=1.45.3,<1.46.0"
+
+[package.extras]
+http = ["opentelemetry-exporter-http-transport (==0.66b3)"]
+
+[[package]]
+name = "opentelemetry-exporter-otlp-proto-common"
+version = "1.45.3"
+description = "OpenTelemetry Protobuf encoding"
+optional = false
+python-versions = ">=3.10"
+groups = ["main"]
+files = [
+    {file = "opentelemetry_exporter_otlp_proto_common-1.45.3-py3-none-any.whl", hash = "sha256:6e063da136fe9a1df233eebcb528146c09c887d7e3a17df3c60c68d7d3dca3d3"},
+    {file = "opentelemetry_exporter_otlp_proto_common-1.45.3.tar.gz", hash = "sha256:5ddb45dd134ed63078f04f687de87959d20f8933248530f607b5e2d6fc6530c7"},
+]
+
+[package.dependencies]
+opentelemetry-proto = "1.45.3"
 
 [[package]]
 name = "opentelemetry-exporter-otlp-proto-grpc"
-version = "1.41.1"
+version = "1.45.3"
 description = "OpenTelemetry Collector Protobuf over gRPC Exporter"
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_exporter_otlp_proto_grpc-1.41.1-py3-none-any.whl", hash = "sha256:537926dcef951136992479af1d9cd88f25e33d56c530e9f020ed57774dca2f94"},
-    {file = "opentelemetry_exporter_otlp_proto_grpc-1.41.1.tar.gz", hash = "sha256:b05df8fa1333dc9a3fda36b676b96b5095ab6016d3f0c3296d430d629ba1443b"},
+    {file = "opentelemetry_exporter_otlp_proto_grpc-1.45.3-py3-none-any.whl", hash = "sha256:636cc0eea9e89e747e555e47a36f5f32e0ed15d331b7e16df4f4e53a197ad378"},
+    {file = "opentelemetry_exporter_otlp_proto_grpc-1.45.3.tar.gz", hash = "sha256:4f81254adc85c63a2119477483c49b1fdaaaa01f42391d6850273bae6424d69f"},
 ]
 
 [package.dependencies]
@@ -1496,9 +1548,10 @@ grpcio = [
     {version = ">=1.75.1,<2.0.0", markers = "python_version >= \"3.14\""},
 ]
 opentelemetry-api = ">=1.15,<2.0"
-opentelemetry-exporter-otlp-proto-common = "1.41.1"
-opentelemetry-proto = "1.41.1"
-opentelemetry-sdk = ">=1.41.1,<1.42.0"
+opentelemetry-exporter-otlp-common = "0.66b3"
+opentelemetry-exporter-otlp-proto-common = "1.45.3"
+opentelemetry-proto = "1.45.3"
+opentelemetry-sdk = ">=1.45.3,<1.46.0"
 typing-extensions = ">=4.6.0"
 
 [package.extras]
@@ -1506,62 +1559,65 @@ gcp-auth = ["opentelemetry-exporter-credential-provider-gcp (>=0.59b0)"]
 
 [[package]]
 name = "opentelemetry-exporter-otlp-proto-http"
-version = "1.41.1"
+version = "1.45.3"
 description = "OpenTelemetry Collector Protobuf over HTTP Exporter"
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_exporter_otlp_proto_http-1.41.1-py3-none-any.whl", hash = "sha256:1a21e8f49c7a946d935551e90947d6c3eb39236723c6624401da0f33d68edcb4"},
-    {file = "opentelemetry_exporter_otlp_proto_http-1.41.1.tar.gz", hash = "sha256:4747a9604c8550ab38c6fd6180e2fcb80de3267060bef2c306bad3cb443302bc"},
+    {file = "opentelemetry_exporter_otlp_proto_http-1.45.3-py3-none-any.whl", hash = "sha256:47ab5cfa0957f9fb606c02700d32fb7d76c93a95ed2a4ed3acacb477ff5743d6"},
+    {file = "opentelemetry_exporter_otlp_proto_http-1.45.3.tar.gz", hash = "sha256:d1d2a4eacd8c68de8c884ec90c6980e69c8dd206b9bf0c82356adee47e26f936"},
 ]
 
 [package.dependencies]
 googleapis-common-protos = ">=1.52,<2.0"
 opentelemetry-api = ">=1.15,<2.0"
-opentelemetry-exporter-otlp-proto-common = "1.41.1"
-opentelemetry-proto = "1.41.1"
-opentelemetry-sdk = ">=1.41.1,<1.42.0"
+opentelemetry-exporter-http-transport = {version = "0.66b3", extras = ["requests"]}
+opentelemetry-exporter-otlp-common = "0.66b3"
+opentelemetry-exporter-otlp-proto-common = "1.45.3"
+opentelemetry-proto = "1.45.3"
+opentelemetry-sdk = ">=1.45.3,<1.46.0"
 requests = ">=2.7,<3.0"
 typing-extensions = ">=4.5.0"
 
 [package.extras]
 gcp-auth = ["opentelemetry-exporter-credential-provider-gcp (>=0.59b0)"]
+requests = ["opentelemetry-exporter-http-transport[requests] (==0.66b3)", "requests (>=2.7,<3.0)"]
 
 [[package]]
 name = "opentelemetry-instrumentation"
-version = "0.62b1"
+version = "0.66b3"
 description = "Instrumentation Tools & Auto Instrumentation for OpenTelemetry Python"
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation-0.62b1-py3-none-any.whl", hash = "sha256:976fc6e640f2006599e97429c949e622c108d0c17c2059347d1e6c93c707f257"},
-    {file = "opentelemetry_instrumentation-0.62b1.tar.gz", hash = "sha256:90e92a905ba4f84db06ac3aec96701df6c079b2d66e9379f8739f0a1bdcc7f45"},
+    {file = "opentelemetry_instrumentation-0.66b3-py3-none-any.whl", hash = "sha256:fed05fca3f372e28ef6d66e0ae128c33cdd822b6926fd9d6ca2a24948b0d3447"},
+    {file = "opentelemetry_instrumentation-0.66b3.tar.gz", hash = "sha256:1b180c16b783b9ad0ffbe95f5a31867df3a2957d4b79b7128e152b6fd31fff87"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.4,<2.0"
-opentelemetry-semantic-conventions = "0.62b1"
+opentelemetry-semantic-conventions = "0.66b3"
 packaging = ">=18.0"
 wrapt = ">=1.0.0,<3.0.0"
 
 [[package]]
 name = "opentelemetry-instrumentation-agno"
-version = "0.61.0"
+version = "0.63.1"
 description = "OpenTelemetry Agno instrumentation"
 optional = false
 python-versions = "<4,>=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_agno-0.61.0-py3-none-any.whl", hash = "sha256:5747953710636bc71c820fa62719bce9eea19355c9f0bc07a11539a2ce654f94"},
-    {file = "opentelemetry_instrumentation_agno-0.61.0.tar.gz", hash = "sha256:14bd218c177214632f66207bad8ba162757db083744447d8bdbed1967b5b82ca"},
+    {file = "opentelemetry_instrumentation_agno-0.63.1-py3-none-any.whl", hash = "sha256:456e28100d23fc3f63ba4fbdce5daca294e16eb0dcf7ca9de07b381352a0ed29"},
+    {file = "opentelemetry_instrumentation_agno-0.63.1.tar.gz", hash = "sha256:fabc22114358673bb2bc6fa70788df3553d087ea47f42d414a5574be887e3626"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.28.0,<2"
 opentelemetry-instrumentation = ">=0.59b0"
-opentelemetry-semantic-conventions = ">=0.59b0"
+opentelemetry-semantic-conventions = ">=0.63b1"
 opentelemetry-semantic-conventions-ai = ">=0.5.1,<0.6.0"
 
 [package.extras]
@@ -1569,41 +1625,42 @@ instruments = ["agno"]
 
 [[package]]
 name = "opentelemetry-instrumentation-aio-pika"
-version = "0.62b1"
+version = "0.66b3"
 description = "OpenTelemetry Aio-pika instrumentation"
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_aio_pika-0.62b1-py3-none-any.whl", hash = "sha256:c42ca63c74b2d56f47647aa923e5db4b37edabdc34e34df04ee3d07ced587ddd"},
-    {file = "opentelemetry_instrumentation_aio_pika-0.62b1.tar.gz", hash = "sha256:9167b0f8f91d311eb6f2488841b659e186edb6fb3a84e68eefa884cfc5fd761c"},
+    {file = "opentelemetry_instrumentation_aio_pika-0.66b3-py3-none-any.whl", hash = "sha256:ad20c1892471dbc76a2fa96bd049d990eca5e85fe9c83de1e882c26b653dccec"},
+    {file = "opentelemetry_instrumentation_aio_pika-0.66b3.tar.gz", hash = "sha256:1b7478eb4aa8bf64f1c95e61f0b8b260452a5d40f1105e966d7f5e4ac4b362d9"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.5,<2.0"
-opentelemetry-instrumentation = "0.62b1"
+opentelemetry-instrumentation = "0.66b3"
+opentelemetry-semantic-conventions = "0.66b3"
 wrapt = ">=1.0.0,<3.0.0"
 
 [package.extras]
-instruments = ["aio-pika (>=7.2.0,<10.0.0)"]
+instruments = ["aio-pika (>=7.2.0,<11.0.0)"]
 
 [[package]]
 name = "opentelemetry-instrumentation-aiohttp-client"
-version = "0.62b1"
+version = "0.66b3"
 description = "OpenTelemetry aiohttp client instrumentation"
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_aiohttp_client-0.62b1-py3-none-any.whl", hash = "sha256:e0fbf5489e4c5e08928de25ae9efcceb6f94c2a8e9f5e9529e3434a50aacfd01"},
-    {file = "opentelemetry_instrumentation_aiohttp_client-0.62b1.tar.gz", hash = "sha256:602c52358fdf56841ded98025593298f93de5c98fc8ab7799f5282e227bd9487"},
+    {file = "opentelemetry_instrumentation_aiohttp_client-0.66b3-py3-none-any.whl", hash = "sha256:49b9fbe5b3f29d72cfe1ca878a262ace32a4685b1f13c74a5bc67fb8e6ef1074"},
+    {file = "opentelemetry_instrumentation_aiohttp_client-0.66b3.tar.gz", hash = "sha256:c2d62e668ff9a50cd44608835e3e20ca246f5bf9a04d47234a3b7a629003c074"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.12,<2.0"
-opentelemetry-instrumentation = "0.62b1"
-opentelemetry-semantic-conventions = "0.62b1"
-opentelemetry-util-http = "0.62b1"
+opentelemetry-instrumentation = "0.66b3"
+opentelemetry-semantic-conventions = "0.66b3"
+opentelemetry-util-http = "0.66b3"
 wrapt = ">=1.0.0,<3.0.0"
 
 [package.extras]
@@ -1611,20 +1668,20 @@ instruments = ["aiohttp (>=3.0,<4.0)"]
 
 [[package]]
 name = "opentelemetry-instrumentation-aiokafka"
-version = "0.62b1"
+version = "0.66b3"
 description = "OpenTelemetry aiokafka instrumentation"
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_aiokafka-0.62b1-py3-none-any.whl", hash = "sha256:9d6a5c9ced762e66b3445a2b828b67a2c693989646413be911a6464a3c3adc46"},
-    {file = "opentelemetry_instrumentation_aiokafka-0.62b1.tar.gz", hash = "sha256:1331ff8fd21f3a8afba4c8571a35468cd0f037e6a9a2c44fc7dd902d35423d81"},
+    {file = "opentelemetry_instrumentation_aiokafka-0.66b3-py3-none-any.whl", hash = "sha256:817de445cd17802652c0a4b49e7a59c0b6dc014f333409ea25f160c782ffd040"},
+    {file = "opentelemetry_instrumentation_aiokafka-0.66b3.tar.gz", hash = "sha256:dad8fca39f36e15eb3d472fc791f9737bbb019bd3bc0405506be06254a1ba3e6"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.27,<2.0"
-opentelemetry-instrumentation = "0.62b1"
-opentelemetry-semantic-conventions = "0.62b1"
+opentelemetry-instrumentation = "0.66b3"
+opentelemetry-semantic-conventions = "0.66b3"
 typing-extensions = ">=4.1,<5.0"
 
 [package.extras]
@@ -1632,20 +1689,20 @@ instruments = ["aiokafka (>=0.8,<1.0)"]
 
 [[package]]
 name = "opentelemetry-instrumentation-aiopg"
-version = "0.62b1"
+version = "0.66b3"
 description = "OpenTelemetry aiopg instrumentation"
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_aiopg-0.62b1-py3-none-any.whl", hash = "sha256:a526ae16d32df4dafdd95eb1bb4936aa6181ee67f981ea67ffd3a4e057c5c8db"},
-    {file = "opentelemetry_instrumentation_aiopg-0.62b1.tar.gz", hash = "sha256:7ae8c3ee85f50701aecacd940118dbca0fbb1e83933e635cd170aa76fc92dd0c"},
+    {file = "opentelemetry_instrumentation_aiopg-0.66b3-py3-none-any.whl", hash = "sha256:87b3949a0c044af132d09f7e9d7b6a86cfb8812e7686e60507a9ec7f9fcd2575"},
+    {file = "opentelemetry_instrumentation_aiopg-0.66b3.tar.gz", hash = "sha256:18502ebecc822ff07d34c969c4ebff8e1d1829174cc670b046217e946eee8f98"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.12,<2.0"
-opentelemetry-instrumentation = "0.62b1"
-opentelemetry-instrumentation-dbapi = "0.62b1"
+opentelemetry-instrumentation = "0.66b3"
+opentelemetry-instrumentation-dbapi = "0.66b3"
 wrapt = ">=1.0.0,<3.0.0"
 
 [package.extras]
@@ -1653,20 +1710,20 @@ instruments = ["aiopg (>=0.13.0,<2.0.0)"]
 
 [[package]]
 name = "opentelemetry-instrumentation-alephalpha"
-version = "0.61.0"
+version = "0.63.1"
 description = "OpenTelemetry Aleph Alpha instrumentation"
 optional = false
 python-versions = "<4,>=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_alephalpha-0.61.0-py3-none-any.whl", hash = "sha256:240de019d3e89f1b6ebbd5c9cd547ede84342b3fda3b8f3d378e1d318101a626"},
-    {file = "opentelemetry_instrumentation_alephalpha-0.61.0.tar.gz", hash = "sha256:cc37782ba331efaf33a9e7c7eebb722b2400f20b045de94a4105ede158f78198"},
+    {file = "opentelemetry_instrumentation_alephalpha-0.63.1-py3-none-any.whl", hash = "sha256:be2b9e1caa41a3258a8aea675fdacfa796ee687d8cfd204173d978fe0f710837"},
+    {file = "opentelemetry_instrumentation_alephalpha-0.63.1.tar.gz", hash = "sha256:2dc3366ba2b338fd4236fcca0ab74ecfa5daa78aba82bef4fce63e40fde369e8"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.38.0,<2"
 opentelemetry-instrumentation = ">=0.59b0"
-opentelemetry-semantic-conventions = ">=0.59b0"
+opentelemetry-semantic-conventions = ">=0.63b1"
 opentelemetry-semantic-conventions-ai = ">=0.5.1,<0.6.0"
 
 [package.extras]
@@ -1674,20 +1731,20 @@ instruments = ["aleph-alpha-client"]
 
 [[package]]
 name = "opentelemetry-instrumentation-anthropic"
-version = "0.61.0"
+version = "0.63.1"
 description = "OpenTelemetry Anthropic instrumentation"
 optional = false
 python-versions = "<4,>=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_anthropic-0.61.0-py3-none-any.whl", hash = "sha256:f260aa8ee70862d1c79fbe72cc66bb187774fef0931b3ab7da894ecc5fed6bb0"},
-    {file = "opentelemetry_instrumentation_anthropic-0.61.0.tar.gz", hash = "sha256:695f2841d357047a85ed9c8d68a34d1f8bef7925af66758822bf2f5951f28238"},
+    {file = "opentelemetry_instrumentation_anthropic-0.63.1-py3-none-any.whl", hash = "sha256:0a5faeebdc43f8f8b256107443c8be714d03a0fffed0609f051b452541dc9fea"},
+    {file = "opentelemetry_instrumentation_anthropic-0.63.1.tar.gz", hash = "sha256:7f3c4b5827d9136c39a412b6c5c81caa5a3fa0385381e9c60e15126ebfbe3f54"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.38.0,<2"
 opentelemetry-instrumentation = ">=0.59b0"
-opentelemetry-semantic-conventions = ">=0.59b0"
+opentelemetry-semantic-conventions = ">=0.63b1"
 opentelemetry-semantic-conventions-ai = ">=0.5.1,<0.6.0"
 
 [package.extras]
@@ -1695,42 +1752,42 @@ instruments = ["anthropic"]
 
 [[package]]
 name = "opentelemetry-instrumentation-asgi"
-version = "0.62b1"
+version = "0.66b3"
 description = "ASGI instrumentation for OpenTelemetry"
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_asgi-0.62b1-py3-none-any.whl", hash = "sha256:b7f89be48528512619bd54fa2459f72afb1695ba71d7024d382ad96d467e7fa8"},
-    {file = "opentelemetry_instrumentation_asgi-0.62b1.tar.gz", hash = "sha256:7cf5f5d5c493bbb1edd2bd6d51fa879d964e94048904017258a32ffa47329310"},
+    {file = "opentelemetry_instrumentation_asgi-0.66b3-py3-none-any.whl", hash = "sha256:fdd1a1f84845b4d12114443b05c6e513468ab37f26aa9f16c1cabdcd5057a2a7"},
+    {file = "opentelemetry_instrumentation_asgi-0.66b3.tar.gz", hash = "sha256:ebc0fcbbc51e2cc6946b68e2ea8fdd85d7aa439d3dca01aad34b997f362b4559"},
 ]
 
 [package.dependencies]
 asgiref = ">=3.0,<4.0"
 opentelemetry-api = ">=1.12,<2.0"
-opentelemetry-instrumentation = "0.62b1"
-opentelemetry-semantic-conventions = "0.62b1"
-opentelemetry-util-http = "0.62b1"
+opentelemetry-instrumentation = "0.66b3"
+opentelemetry-semantic-conventions = "0.66b3"
+opentelemetry-util-http = "0.66b3"
 
 [package.extras]
 instruments = ["asgiref (>=3.0,<4.0)"]
 
 [[package]]
 name = "opentelemetry-instrumentation-asyncclick"
-version = "0.62b1"
+version = "0.66b3"
 description = "Async Click instrumentation for OpenTelemetry"
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_asyncclick-0.62b1-py3-none-any.whl", hash = "sha256:de4af5e7c833e5ab2249d66e4186f4844964f62660f8dffb6cdaaf4d39d17523"},
-    {file = "opentelemetry_instrumentation_asyncclick-0.62b1.tar.gz", hash = "sha256:94685b07374c918038a0daa14edf6bd53187a43a62a005e77f230c77b0e41927"},
+    {file = "opentelemetry_instrumentation_asyncclick-0.66b3-py3-none-any.whl", hash = "sha256:0a04c496e29e70512acf65241abe4d296a90f338dff1d5ce946bab5d7b3e6c5a"},
+    {file = "opentelemetry_instrumentation_asyncclick-0.66b3.tar.gz", hash = "sha256:e8595daef6c9c12a1cb27d363ac144254bb3019d774b5183d2a6c9a33d581e00"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.12,<2.0"
-opentelemetry-instrumentation = "0.62b1"
-opentelemetry-semantic-conventions = "0.62b1"
+opentelemetry-instrumentation = "0.66b3"
+opentelemetry-semantic-conventions = "0.66b3"
 typing-extensions = ">=4.12,<5.0"
 wrapt = ">=1.0,<2.0"
 
@@ -1739,75 +1796,76 @@ instruments = ["asyncclick (>=8.0,<9.0)"]
 
 [[package]]
 name = "opentelemetry-instrumentation-asyncio"
-version = "0.62b1"
+version = "0.66b3"
 description = "OpenTelemetry instrumentation for asyncio"
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_asyncio-0.62b1-py3-none-any.whl", hash = "sha256:99a4f745d7208194681149efcead1fbe50166361a581d731187cd82fdf730445"},
-    {file = "opentelemetry_instrumentation_asyncio-0.62b1.tar.gz", hash = "sha256:92261d8d7c2c2a8235acc856ed3914a240dbd6c39984f472be27280b36924964"},
+    {file = "opentelemetry_instrumentation_asyncio-0.66b3-py3-none-any.whl", hash = "sha256:8075ede8e557743e14aa9835ff793fa5197143463912192b3c31a63e2afc48cd"},
+    {file = "opentelemetry_instrumentation_asyncio-0.66b3.tar.gz", hash = "sha256:0fcd8f8c96fd6f3ca90bb73851b6f1e79086183f32def3658b49e362703381aa"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.14,<2.0"
-opentelemetry-instrumentation = "0.62b1"
-opentelemetry-semantic-conventions = "0.62b1"
+opentelemetry-instrumentation = "0.66b3"
+opentelemetry-semantic-conventions = "0.66b3"
 wrapt = ">=1.0.0,<3.0.0"
 
 [[package]]
 name = "opentelemetry-instrumentation-asyncpg"
-version = "0.62b1"
+version = "0.66b3"
 description = "OpenTelemetry instrumentation for AsyncPG"
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_asyncpg-0.62b1-py3-none-any.whl", hash = "sha256:d58a3b2da6d41faba3e47613b0dfe739e639af5a7c74c2715e06730a0f57f81e"},
-    {file = "opentelemetry_instrumentation_asyncpg-0.62b1.tar.gz", hash = "sha256:6bd7fdcd8116ff400abe12503d43b89c076ded9df1db0638050351504d59b907"},
+    {file = "opentelemetry_instrumentation_asyncpg-0.66b3-py3-none-any.whl", hash = "sha256:0dd76332f43efbcf679364fa3b54c1d6eebc6d26c92907455d1796cd03cf674d"},
+    {file = "opentelemetry_instrumentation_asyncpg-0.66b3.tar.gz", hash = "sha256:bf331ecc01bbb71e84b5a82a126ceb9ae499ee91c071e6b426c27c197712ecea"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.12,<2.0"
-opentelemetry-instrumentation = "0.62b1"
-opentelemetry-semantic-conventions = "0.62b1"
+opentelemetry-instrumentation = "0.66b3"
+opentelemetry-semantic-conventions = "0.66b3"
 
 [package.extras]
 instruments = ["asyncpg (>=0.12.0)"]
 
 [[package]]
 name = "opentelemetry-instrumentation-aws-lambda"
-version = "0.62b1"
+version = "0.66b3"
 description = "OpenTelemetry AWS Lambda instrumentation"
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_aws_lambda-0.62b1-py3-none-any.whl", hash = "sha256:37f149f49f69b1545de485f72c1b192813d3a79f181e1fadc80cedf227d20917"},
-    {file = "opentelemetry_instrumentation_aws_lambda-0.62b1.tar.gz", hash = "sha256:747da1f8a9c61ee9ace776a425327e40a43c6beee8f18154f7cf2f7c1994550c"},
+    {file = "opentelemetry_instrumentation_aws_lambda-0.66b3-py3-none-any.whl", hash = "sha256:a7e6f685762211fa54ccf48fbc3b423851c0ef2f63745396e1b35181b3f66fe0"},
+    {file = "opentelemetry_instrumentation_aws_lambda-0.66b3.tar.gz", hash = "sha256:1e1f84aeddef661470527c7350ed40fde6f89ce1dfdc48e2c126fa2008921b60"},
 ]
 
 [package.dependencies]
-opentelemetry-instrumentation = "0.62b1"
+opentelemetry-instrumentation = "0.66b3"
 opentelemetry-propagator-aws-xray = ">=1.0,<2.0"
-opentelemetry-semantic-conventions = "0.62b1"
+opentelemetry-semantic-conventions = "0.66b3"
+opentelemetry-util-http = "0.66b3"
 
 [[package]]
 name = "opentelemetry-instrumentation-bedrock"
-version = "0.61.0"
+version = "0.63.1"
 description = "OpenTelemetry Bedrock instrumentation"
 optional = false
 python-versions = "<4,>=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_bedrock-0.61.0-py3-none-any.whl", hash = "sha256:6c2bb41899677242290b89de1889c1e3ba66e4562cb0e459d827e738ef862ec8"},
-    {file = "opentelemetry_instrumentation_bedrock-0.61.0.tar.gz", hash = "sha256:59c972d7b6ee3764a89a9a831fbc0688f4b98f8bfb4ea686ee8606b161901949"},
+    {file = "opentelemetry_instrumentation_bedrock-0.63.1-py3-none-any.whl", hash = "sha256:c2a737f1f434e33261ae4d23fd7df5999369aa9635a2923e58846cd2d8f302f2"},
+    {file = "opentelemetry_instrumentation_bedrock-0.63.1.tar.gz", hash = "sha256:bec48d687bd96c9b07d57a74138f2f0f569be28c455b9b346d9bbeaaa8c6c26a"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.38.0,<2"
 opentelemetry-instrumentation = ">=0.59b0"
-opentelemetry-semantic-conventions = ">=0.59b0"
+opentelemetry-semantic-conventions = ">=0.63b1"
 opentelemetry-semantic-conventions-ai = ">=0.5.1,<0.6.0"
 
 [package.extras]
@@ -1816,20 +1874,20 @@ instruments = ["boto3"]
 
 [[package]]
 name = "opentelemetry-instrumentation-boto3sqs"
-version = "0.62b1"
+version = "0.66b3"
 description = "Boto3 SQS service tracing for OpenTelemetry"
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_boto3sqs-0.62b1-py3-none-any.whl", hash = "sha256:fc75997a8ecf4259c716874f624dcf77948f0e8cdc62b8fce4a6d6dfb56a4fac"},
-    {file = "opentelemetry_instrumentation_boto3sqs-0.62b1.tar.gz", hash = "sha256:c5040c1f1ca2d4d717cceffc52055776092a20fd034cfb8f38a975f5b65a43ef"},
+    {file = "opentelemetry_instrumentation_boto3sqs-0.66b3-py3-none-any.whl", hash = "sha256:a6696dbdaae24e667ce7210afa2a16318cda885d28ec0c1ed3eca2cc9191c8f8"},
+    {file = "opentelemetry_instrumentation_boto3sqs-0.66b3.tar.gz", hash = "sha256:de03b416adf245dec2793d98a902477f82a8b3297e6f2caa678101ce89c49901"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.12,<2.0"
-opentelemetry-instrumentation = "0.62b1"
-opentelemetry-semantic-conventions = "0.62b1"
+opentelemetry-instrumentation = "0.66b3"
+opentelemetry-semantic-conventions = "0.66b3"
 wrapt = ">=1.0.0,<3.0.0"
 
 [package.extras]
@@ -1837,42 +1895,42 @@ instruments = ["boto3 (>=1.0,<2.0)"]
 
 [[package]]
 name = "opentelemetry-instrumentation-botocore"
-version = "0.62b1"
+version = "0.66b3"
 description = "OpenTelemetry Botocore instrumentation"
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_botocore-0.62b1-py3-none-any.whl", hash = "sha256:7768cc2650b979649fe3475238baa7779e4194e25997d164b7eca276db559d43"},
-    {file = "opentelemetry_instrumentation_botocore-0.62b1.tar.gz", hash = "sha256:2191ebfbb9cd6354ef1de6c0dd127c1cc847fabb7c9c25b8d000e766ce1b5671"},
+    {file = "opentelemetry_instrumentation_botocore-0.66b3-py3-none-any.whl", hash = "sha256:e9ddd9b49d28daf6443db0247997bb22f4e2d2a60cd6cf511975e5567062e7c0"},
+    {file = "opentelemetry_instrumentation_botocore-0.66b3.tar.gz", hash = "sha256:fd27c41cd145a890f1c903cbf1f8ae976cd1335c3738fb24ceae42a617d11bd5"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.37,<2.0"
-opentelemetry-instrumentation = "0.62b1"
+opentelemetry-instrumentation = "0.66b3"
 opentelemetry-propagator-aws-xray = ">=1.0,<2.0"
-opentelemetry-semantic-conventions = "0.62b1"
+opentelemetry-semantic-conventions = "0.66b3"
 wrapt = ">=1.0.0,<3.0.0"
 
 [package.extras]
-instruments-any = ["aiobotocore (>=2.0,<3.0)", "botocore (>=1.0,<2.0)"]
+instruments-any = ["aiobotocore (>=2.0,<4.0)", "botocore (>=1.0,<2.0)"]
 
 [[package]]
 name = "opentelemetry-instrumentation-cassandra"
-version = "0.62b1"
+version = "0.66b3"
 description = "OpenTelemetry Cassandra instrumentation"
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_cassandra-0.62b1-py3-none-any.whl", hash = "sha256:3056e6fca6fe7881bdfae0a409a115fe2a40c1146bf66265b5798f3a4a64683c"},
-    {file = "opentelemetry_instrumentation_cassandra-0.62b1.tar.gz", hash = "sha256:609123baa07d18ecddb983578b249b5f774c2c811c44a1be443a15a4922b7741"},
+    {file = "opentelemetry_instrumentation_cassandra-0.66b3-py3-none-any.whl", hash = "sha256:e9da2b59467028543a016394258f8be96332d710bf573022dbb35bbc0cdc798d"},
+    {file = "opentelemetry_instrumentation_cassandra-0.66b3.tar.gz", hash = "sha256:39489d43cd76a97ce8f854e2121bf287741886cf24d9f77af0537e15189b7a9e"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.12,<2.0"
-opentelemetry-instrumentation = "0.62b1"
-opentelemetry-semantic-conventions = "0.62b1"
+opentelemetry-instrumentation = "0.66b3"
+opentelemetry-semantic-conventions = "0.66b3"
 wrapt = ">=1.0.0,<3.0.0"
 
 [package.extras]
@@ -1880,40 +1938,40 @@ instruments-any = ["cassandra-driver (>=3.25,<4.0)", "scylla-driver (>=3.25,<4.0
 
 [[package]]
 name = "opentelemetry-instrumentation-celery"
-version = "0.62b1"
+version = "0.66b3"
 description = "OpenTelemetry Celery Instrumentation"
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_celery-0.62b1-py3-none-any.whl", hash = "sha256:50567a47b7adc4ea552d09709de4d73fea7b4ff24ab0e9d38739d03fcd3f95ef"},
-    {file = "opentelemetry_instrumentation_celery-0.62b1.tar.gz", hash = "sha256:f0035abd464a2989414a9c5ecdd79a25c87bd8c43f96c7f39e07000c6f25dfef"},
+    {file = "opentelemetry_instrumentation_celery-0.66b3-py3-none-any.whl", hash = "sha256:a764a2f1ebabfdbe467b818e1fb69738e475822a165ef2d14f75c9a5764b6bf5"},
+    {file = "opentelemetry_instrumentation_celery-0.66b3.tar.gz", hash = "sha256:b957202ef106017700e3b16b8d73d9cf3083a4204f2ab2a3d8259fd831c89c97"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.12,<2.0"
-opentelemetry-instrumentation = "0.62b1"
-opentelemetry-semantic-conventions = "0.62b1"
+opentelemetry-instrumentation = "0.66b3"
+opentelemetry-semantic-conventions = "0.66b3"
 
 [package.extras]
 instruments = ["celery (>=4.0,<6.0)"]
 
 [[package]]
 name = "opentelemetry-instrumentation-chromadb"
-version = "0.61.0"
+version = "0.63.1"
 description = "OpenTelemetry Chroma DB instrumentation"
 optional = false
 python-versions = "<4,>=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_chromadb-0.61.0-py3-none-any.whl", hash = "sha256:49e7a973b82672de97f144b0cc237a8a2220755d0f45fc78ef6f8a01300a8f73"},
-    {file = "opentelemetry_instrumentation_chromadb-0.61.0.tar.gz", hash = "sha256:e22000ca773fbe101d667d219e9416e45ebf80e30ad998c85eff3b370d9a871b"},
+    {file = "opentelemetry_instrumentation_chromadb-0.63.1-py3-none-any.whl", hash = "sha256:86d63e27490a02f4ae15b64a89746424ffb4ae9db283fd697225597499d498ca"},
+    {file = "opentelemetry_instrumentation_chromadb-0.63.1.tar.gz", hash = "sha256:6dcda82d3120c16bab444fe27287efba2150f7617a774bbabadaf72902847184"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.38.0,<2"
 opentelemetry-instrumentation = ">=0.59b0"
-opentelemetry-semantic-conventions = ">=0.59b0"
+opentelemetry-semantic-conventions = ">=0.63b1"
 opentelemetry-semantic-conventions-ai = ">=0.5.1,<0.6.0"
 
 [package.extras]
@@ -1921,20 +1979,20 @@ instruments = ["chromadb"]
 
 [[package]]
 name = "opentelemetry-instrumentation-click"
-version = "0.62b1"
+version = "0.66b3"
 description = "Click instrumentation for OpenTelemetry"
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_click-0.62b1-py3-none-any.whl", hash = "sha256:2b438fdc81f7e7a19a7bac027fca4b3d183cdf0a30b4de4929ff17a7bb01b525"},
-    {file = "opentelemetry_instrumentation_click-0.62b1.tar.gz", hash = "sha256:d16b11ffec31ac209139cdb9de1bc32d43108a09bc29cef9986594f048c43078"},
+    {file = "opentelemetry_instrumentation_click-0.66b3-py3-none-any.whl", hash = "sha256:3c1176ad83047deaaccc2e46b508da0faf46235591fe9eb7eb4caf8e80f80795"},
+    {file = "opentelemetry_instrumentation_click-0.66b3.tar.gz", hash = "sha256:36fd323937e39f64da53f00e943f7408806f92c669b01a863795a10a2a5627d9"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.12,<2.0"
-opentelemetry-instrumentation = "0.62b1"
-opentelemetry-semantic-conventions = "0.62b1"
+opentelemetry-instrumentation = "0.66b3"
+opentelemetry-semantic-conventions = "0.66b3"
 wrapt = ">=1.0.0,<3.0.0"
 
 [package.extras]
@@ -1942,20 +2000,20 @@ instruments = ["click (>=8.1.3,<9.0.0)"]
 
 [[package]]
 name = "opentelemetry-instrumentation-cohere"
-version = "0.61.0"
+version = "0.63.1"
 description = "OpenTelemetry Cohere instrumentation"
 optional = false
 python-versions = "<4,>=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_cohere-0.61.0-py3-none-any.whl", hash = "sha256:fb3c99c52c5b0b653283a2db04161c4708d6e5a24c6664d1c624b460815c09c5"},
-    {file = "opentelemetry_instrumentation_cohere-0.61.0.tar.gz", hash = "sha256:0ad45843f0cdaa705a37b62aa82e70dfb8478de1594deac629c68b1b1f99b5c0"},
+    {file = "opentelemetry_instrumentation_cohere-0.63.1-py3-none-any.whl", hash = "sha256:77bcfb73e3e9fb75725ec28df9630539a445fc8d46dc3a0b88e11603c0fc2fe9"},
+    {file = "opentelemetry_instrumentation_cohere-0.63.1.tar.gz", hash = "sha256:2c935a9645ab991f376970992b385dc3702bb751889e8715cdac76cf413a253f"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.38.0,<2"
 opentelemetry-instrumentation = ">=0.59b0"
-opentelemetry-semantic-conventions = ">=0.59b0"
+opentelemetry-semantic-conventions = ">=0.63b1"
 opentelemetry-semantic-conventions-ai = ">=0.5.1,<0.6.0"
 
 [package.extras]
@@ -1963,19 +2021,20 @@ instruments = ["cohere"]
 
 [[package]]
 name = "opentelemetry-instrumentation-confluent-kafka"
-version = "0.62b1"
+version = "0.66b3"
 description = "OpenTelemetry Confluent Kafka instrumentation"
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_confluent_kafka-0.62b1-py3-none-any.whl", hash = "sha256:9f3c518706797161e7ebd0bc036b906c5779d574e01c41ef942a30a4da2df732"},
-    {file = "opentelemetry_instrumentation_confluent_kafka-0.62b1.tar.gz", hash = "sha256:057f42de82470e59a1f4b406cb5b38caf9c277d5b9ef8e0fdcee1f255c22831c"},
+    {file = "opentelemetry_instrumentation_confluent_kafka-0.66b3-py3-none-any.whl", hash = "sha256:d4c1125ca302f0a7efa351c61136a15afee631b5ca6c76ceb4de4f1ed04bed9d"},
+    {file = "opentelemetry_instrumentation_confluent_kafka-0.66b3.tar.gz", hash = "sha256:892dc5545e3a5f3f19a1f7300e5246d9e21433d2bee0d617a9f205f1b872cc3d"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.12,<2.0"
-opentelemetry-instrumentation = "0.62b1"
+opentelemetry-instrumentation = "0.66b3"
+opentelemetry-semantic-conventions = "0.66b3"
 wrapt = ">=1.0.0,<3.0.0"
 
 [package.extras]
@@ -1983,20 +2042,20 @@ instruments = ["confluent-kafka (>=1.8.2,<3.0.0)"]
 
 [[package]]
 name = "opentelemetry-instrumentation-crewai"
-version = "0.61.0"
+version = "0.63.1"
 description = "OpenTelemetry crewAI instrumentation"
 optional = false
 python-versions = "<4,>=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_crewai-0.61.0-py3-none-any.whl", hash = "sha256:195276ab9b1c4e089ccf43f89f206cc2318201a9b4576f5a1ed8e7397e4e1908"},
-    {file = "opentelemetry_instrumentation_crewai-0.61.0.tar.gz", hash = "sha256:c862fd8f7cb5a29b387a40619c4516fb76c289187ce7a0d17bad311ec1a62d3f"},
+    {file = "opentelemetry_instrumentation_crewai-0.63.1-py3-none-any.whl", hash = "sha256:8661b4acac07f1abbddc838d3976fcebb9cd2bb79ec8251c0a4eb1d50797a31d"},
+    {file = "opentelemetry_instrumentation_crewai-0.63.1.tar.gz", hash = "sha256:f8f9f0c6986432212ac679b0f54069ab1d447e4a89c81f9f200d5e5028be232b"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.38.0,<2"
 opentelemetry-instrumentation = ">=0.59b0"
-opentelemetry-semantic-conventions = ">=0.59b0"
+opentelemetry-semantic-conventions = ">=0.63b1"
 opentelemetry-semantic-conventions-ai = ">=0.5.1,<0.6.0"
 
 [package.extras]
@@ -2004,84 +2063,63 @@ instruments = ["crewai (>=1.0.0,<2)"]
 
 [[package]]
 name = "opentelemetry-instrumentation-dbapi"
-version = "0.62b1"
+version = "0.66b3"
 description = "OpenTelemetry Database API instrumentation"
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_dbapi-0.62b1-py3-none-any.whl", hash = "sha256:dd2cc4085e832a708835218833b839a88ef0ace66851d14debefe6b2ef363a3c"},
-    {file = "opentelemetry_instrumentation_dbapi-0.62b1.tar.gz", hash = "sha256:82755a0f013980b2c000a10452fb91ab5135b937a8afe37c45f34e62ecc7a2b8"},
+    {file = "opentelemetry_instrumentation_dbapi-0.66b3-py3-none-any.whl", hash = "sha256:75ce8c6c1207a544d04b1894fa69b92e1f4bc94871ad9318c791be257e6ec38f"},
+    {file = "opentelemetry_instrumentation_dbapi-0.66b3.tar.gz", hash = "sha256:12fc75da43841db40830cbd69636bc09ef2c9150f06167356ec973d7d1e1f920"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.12,<2.0"
-opentelemetry-instrumentation = "0.62b1"
-opentelemetry-semantic-conventions = "0.62b1"
+opentelemetry-instrumentation = "0.66b3"
+opentelemetry-semantic-conventions = "0.66b3"
 wrapt = ">=1.0.0,<3.0.0"
 
 [[package]]
 name = "opentelemetry-instrumentation-django"
-version = "0.62b1"
+version = "0.66b3"
 description = "OpenTelemetry Instrumentation for Django"
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_django-0.62b1-py3-none-any.whl", hash = "sha256:5ac96ef25019fbea5e2739c9b4b7ce17e4379e2b1ec9fdce6b696a5c09ceabbe"},
-    {file = "opentelemetry_instrumentation_django-0.62b1.tar.gz", hash = "sha256:268c9b3d234510ab835acea0524ba65361389f6e2c291b495ba8072c7bb59003"},
+    {file = "opentelemetry_instrumentation_django-0.66b3-py3-none-any.whl", hash = "sha256:72556dd195e6d9343bb4b689aabf778112f762b51e9be34aaef5521a56af13a3"},
+    {file = "opentelemetry_instrumentation_django-0.66b3.tar.gz", hash = "sha256:dcddbc7c0a0d94195b6f06c2f40015629ea838fc1560700d2e180392aae63d49"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.12,<2.0"
-opentelemetry-instrumentation = "0.62b1"
-opentelemetry-instrumentation-wsgi = "0.62b1"
-opentelemetry-semantic-conventions = "0.62b1"
-opentelemetry-util-http = "0.62b1"
+opentelemetry-instrumentation = "0.66b3"
+opentelemetry-instrumentation-wsgi = "0.66b3"
+opentelemetry-semantic-conventions = "0.66b3"
+opentelemetry-util-http = "0.66b3"
 
 [package.extras]
-asgi = ["opentelemetry-instrumentation-asgi (==0.62b1)"]
+asgi = ["opentelemetry-instrumentation-asgi (==0.66b3)"]
 instruments = ["django (>=2.0)"]
 
 [[package]]
-name = "opentelemetry-instrumentation-elasticsearch"
-version = "0.62b1"
-description = "OpenTelemetry elasticsearch instrumentation"
-optional = false
-python-versions = ">=3.9"
-groups = ["main"]
-files = [
-    {file = "opentelemetry_instrumentation_elasticsearch-0.62b1-py3-none-any.whl", hash = "sha256:c24858eba399c9fc5856f9ea8b82aa9129ec22858396182607319519ee031818"},
-    {file = "opentelemetry_instrumentation_elasticsearch-0.62b1.tar.gz", hash = "sha256:79c5a6bd0ac62acbacbe8aafbb361a2f0c58e07288f65f5495bce6c03f521d6d"},
-]
-
-[package.dependencies]
-opentelemetry-api = ">=1.12,<2.0"
-opentelemetry-instrumentation = "0.62b1"
-opentelemetry-semantic-conventions = "0.62b1"
-wrapt = ">=1.0.0,<3.0.0"
-
-[package.extras]
-instruments = ["elasticsearch (>=6.0)"]
-
-[[package]]
 name = "opentelemetry-instrumentation-falcon"
-version = "0.62b1"
+version = "0.66b3"
 description = "Falcon instrumentation for OpenTelemetry"
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_falcon-0.62b1-py3-none-any.whl", hash = "sha256:b730982d1f2b1805177ce93d134e3798c89cc166591640e0544c37b58a59978e"},
-    {file = "opentelemetry_instrumentation_falcon-0.62b1.tar.gz", hash = "sha256:d957148471fa55f4ad5a811906857ca6732f5e2205e642ba60a49928b6d99fc9"},
+    {file = "opentelemetry_instrumentation_falcon-0.66b3-py3-none-any.whl", hash = "sha256:c18ad4d9851a9c6e8f6b074463943acdbab3c341665ed8b1bb2a538e600bf946"},
+    {file = "opentelemetry_instrumentation_falcon-0.66b3.tar.gz", hash = "sha256:2ce72e0e30e9b28f488e35979c8e8665c5cb03ba9ce6cddb643c957388db8af7"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.12,<2.0"
-opentelemetry-instrumentation = "0.62b1"
-opentelemetry-instrumentation-wsgi = "0.62b1"
-opentelemetry-semantic-conventions = "0.62b1"
-opentelemetry-util-http = "0.62b1"
+opentelemetry-instrumentation = "0.66b3"
+opentelemetry-instrumentation-wsgi = "0.66b3"
+opentelemetry-semantic-conventions = "0.66b3"
+opentelemetry-util-http = "0.66b3"
 packaging = ">=20.0"
 
 [package.extras]
@@ -2089,44 +2127,44 @@ instruments = ["falcon (>=1.4.1,<5.0.0)"]
 
 [[package]]
 name = "opentelemetry-instrumentation-fastapi"
-version = "0.62b1"
+version = "0.66b3"
 description = "OpenTelemetry FastAPI Instrumentation"
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_fastapi-0.62b1-py3-none-any.whl", hash = "sha256:93fa9cc4f315819aee5f4fceb6196c1e5b0fbd789c5520c631de228bd3e5285b"},
-    {file = "opentelemetry_instrumentation_fastapi-0.62b1.tar.gz", hash = "sha256:b377d4ba32868fb1ff0f64da3fcdd3aa154d698fc83d65f5d380ea21bf31ee19"},
+    {file = "opentelemetry_instrumentation_fastapi-0.66b3-py3-none-any.whl", hash = "sha256:ed3cc921b8f6aef6f74d505cf619c6cbb221d2a53ec655d60d0cb589190fd950"},
+    {file = "opentelemetry_instrumentation_fastapi-0.66b3.tar.gz", hash = "sha256:fed9b49f183a0f205475c3dcf8d3b516726e93153bf7f3eba562b1dd95b6c9c7"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.12,<2.0"
-opentelemetry-instrumentation = "0.62b1"
-opentelemetry-instrumentation-asgi = "0.62b1"
-opentelemetry-semantic-conventions = "0.62b1"
-opentelemetry-util-http = "0.62b1"
+opentelemetry-instrumentation = "0.66b3"
+opentelemetry-instrumentation-asgi = "0.66b3"
+opentelemetry-semantic-conventions = "0.66b3"
+opentelemetry-util-http = "0.66b3"
 
 [package.extras]
 instruments = ["fastapi (>=0.92,<1.0)"]
 
 [[package]]
 name = "opentelemetry-instrumentation-flask"
-version = "0.62b1"
+version = "0.66b3"
 description = "Flask instrumentation for OpenTelemetry"
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_flask-0.62b1-py3-none-any.whl", hash = "sha256:6df32684a7dd5dab5feb499c0748a4628b3fd139bffd8171326fb479aa525367"},
-    {file = "opentelemetry_instrumentation_flask-0.62b1.tar.gz", hash = "sha256:37662ad159570dab1e3017a2a415193c014a5798fc32d33f3bdd254469e8c69a"},
+    {file = "opentelemetry_instrumentation_flask-0.66b3-py3-none-any.whl", hash = "sha256:1d15af827cf1a6d72bf62f91edd3dff89ea9772d099446e7a167374feb2f93e8"},
+    {file = "opentelemetry_instrumentation_flask-0.66b3.tar.gz", hash = "sha256:5223f1d58ced3eba15db9540a43f5bdd18950fe4099cc3a83b23e26c38adfe9f"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.12,<2.0"
-opentelemetry-instrumentation = "0.62b1"
-opentelemetry-instrumentation-wsgi = "0.62b1"
-opentelemetry-semantic-conventions = "0.62b1"
-opentelemetry-util-http = "0.62b1"
+opentelemetry-instrumentation = "0.66b3"
+opentelemetry-instrumentation-wsgi = "0.66b3"
+opentelemetry-semantic-conventions = "0.66b3"
+opentelemetry-util-http = "0.66b3"
 packaging = ">=21.0"
 
 [package.extras]
@@ -2134,20 +2172,20 @@ instruments = ["flask (>=1.0)"]
 
 [[package]]
 name = "opentelemetry-instrumentation-google-generativeai"
-version = "0.61.0"
+version = "0.63.1"
 description = "OpenTelemetry Google Generative AI instrumentation"
 optional = false
 python-versions = "<4,>=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_google_generativeai-0.61.0-py3-none-any.whl", hash = "sha256:9b372a42c6466e2e2f63a771ae1945d9d4dbe45f83fc75de05b67dfce1f5e457"},
-    {file = "opentelemetry_instrumentation_google_generativeai-0.61.0.tar.gz", hash = "sha256:604bc4c7c220e7187b8131a74636aa55d7fa89abd2faade84cb17c0c91156d18"},
+    {file = "opentelemetry_instrumentation_google_generativeai-0.63.1-py3-none-any.whl", hash = "sha256:3e389f2d0ab7bdc61b90cb49c8cda8f6d112ac507c22ee76fdf4d42d6fecaf03"},
+    {file = "opentelemetry_instrumentation_google_generativeai-0.63.1.tar.gz", hash = "sha256:7a121aa95d8fdd4be1066790d2ced18c08b815b4680c02b7933e4ab86ec3ff8f"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.38.0,<2"
 opentelemetry-instrumentation = ">=0.59b0"
-opentelemetry-semantic-conventions = ">=0.59b0"
+opentelemetry-semantic-conventions = ">=0.63b1"
 opentelemetry-semantic-conventions-ai = ">=0.5.1,<0.6.0"
 
 [package.extras]
@@ -2155,20 +2193,20 @@ instruments = ["google-genai"]
 
 [[package]]
 name = "opentelemetry-instrumentation-groq"
-version = "0.61.0"
+version = "0.63.1"
 description = "OpenTelemetry Groq instrumentation"
 optional = false
 python-versions = "<4,>=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_groq-0.61.0-py3-none-any.whl", hash = "sha256:b6e187fffeda9ea6601a5bb2d80706f2cf71a7114bcdedd5413911924e429ffe"},
-    {file = "opentelemetry_instrumentation_groq-0.61.0.tar.gz", hash = "sha256:ef65db762b651ef9208bc2be8dde473bf51cad1b22ee8b8999d5d2dcb84af424"},
+    {file = "opentelemetry_instrumentation_groq-0.63.1-py3-none-any.whl", hash = "sha256:0d0990d5ec94c7cdb003c4c6ddf105a49d5d5820f46f3cc11838efcb0a52800e"},
+    {file = "opentelemetry_instrumentation_groq-0.63.1.tar.gz", hash = "sha256:af6bd9228b413941c8ae333b4442d3f7f7c75c22ad9300b7704ca417796931ae"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.38.0,<2"
 opentelemetry-instrumentation = ">=0.59b0"
-opentelemetry-semantic-conventions = ">=0.59b0"
+opentelemetry-semantic-conventions = ">=0.63b1"
 opentelemetry-semantic-conventions-ai = ">=0.5.1,<0.6.0"
 
 [package.extras]
@@ -2176,20 +2214,20 @@ instruments = ["groq"]
 
 [[package]]
 name = "opentelemetry-instrumentation-grpc"
-version = "0.62b1"
+version = "0.66b3"
 description = "OpenTelemetry gRPC instrumentation"
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_grpc-0.62b1-py3-none-any.whl", hash = "sha256:3cff62d91d9ab32f9440343cf4b99d0fa589563e839dfb81fb5480e63b0888f0"},
-    {file = "opentelemetry_instrumentation_grpc-0.62b1.tar.gz", hash = "sha256:dabd3dfd30714e857b2beca05db8ea0059a32ecefad096eedc9aa3db7ee463d0"},
+    {file = "opentelemetry_instrumentation_grpc-0.66b3-py3-none-any.whl", hash = "sha256:d2cc1a68587013dd82a8ec8d6a15aa5763e85d07b81ff2d11f997188834d40ca"},
+    {file = "opentelemetry_instrumentation_grpc-0.66b3.tar.gz", hash = "sha256:7d667bd69bbcb8862ad3de24a616fedf7a36e293328eb80f5af8fe79a0f9b2d5"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.12,<2.0"
-opentelemetry-instrumentation = "0.62b1"
-opentelemetry-semantic-conventions = "0.62b1"
+opentelemetry-instrumentation = "0.66b3"
+opentelemetry-semantic-conventions = "0.66b3"
 wrapt = ">=1.0.0,<3.0.0"
 
 [package.extras]
@@ -2197,20 +2235,20 @@ instruments = ["grpcio (>=1.42.0)"]
 
 [[package]]
 name = "opentelemetry-instrumentation-haystack"
-version = "0.61.0"
+version = "0.63.1"
 description = "OpenTelemetry Haystack instrumentation"
 optional = false
 python-versions = "<4,>=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_haystack-0.61.0-py3-none-any.whl", hash = "sha256:ad93bf2d2ddb21a9581d6d900d9df15d30e11d40b93a1266e041c5b9d7621b41"},
-    {file = "opentelemetry_instrumentation_haystack-0.61.0.tar.gz", hash = "sha256:8651f1d22a75e358d5c74853f39632eae9eb3f4d6438c3fa5f1680d4fb4891db"},
+    {file = "opentelemetry_instrumentation_haystack-0.63.1-py3-none-any.whl", hash = "sha256:640e5c45f4ea095492033cbf1ff9cab75caf928c742d9cf61b334a7cbc0121fe"},
+    {file = "opentelemetry_instrumentation_haystack-0.63.1.tar.gz", hash = "sha256:cb39357d5ebc2c36bcce72dc2cb655bf14869528ca95dbf34641b73596aae976"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.38.0,<2"
 opentelemetry-instrumentation = ">=0.59b0"
-opentelemetry-semantic-conventions = ">=0.59b0"
+opentelemetry-semantic-conventions = ">=0.63b1"
 opentelemetry-semantic-conventions-ai = ">=0.5.1,<0.6.0"
 
 [package.extras]
@@ -2218,41 +2256,41 @@ instruments = ["haystack-ai"]
 
 [[package]]
 name = "opentelemetry-instrumentation-httpx"
-version = "0.62b1"
+version = "0.66b3"
 description = "OpenTelemetry HTTPX Instrumentation"
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_httpx-0.62b1-py3-none-any.whl", hash = "sha256:88614015df451d61bc7e73f22524e6f223611f80b6caad2f6bdcbe05fa0df653"},
-    {file = "opentelemetry_instrumentation_httpx-0.62b1.tar.gz", hash = "sha256:a1fac9bcc3a6ef5996a7990563f1af0798468b2c146de535fd598369383fba7e"},
+    {file = "opentelemetry_instrumentation_httpx-0.66b3-py3-none-any.whl", hash = "sha256:9ca18f5398e7478c5ef604641d8c592824150bcc80876ea276ade22bd2ce988a"},
+    {file = "opentelemetry_instrumentation_httpx-0.66b3.tar.gz", hash = "sha256:4927fa374401814395c07433abd77cf85c16fe3f699003efee438161e1412393"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.12,<2.0"
-opentelemetry-instrumentation = "0.62b1"
-opentelemetry-semantic-conventions = "0.62b1"
-opentelemetry-util-http = "0.62b1"
+opentelemetry-instrumentation = "0.66b3"
+opentelemetry-semantic-conventions = "0.66b3"
+opentelemetry-util-http = "0.66b3"
 wrapt = ">=1.0.0,<3.0.0"
 
 [package.extras]
-instruments = ["httpx (>=0.18.0)"]
+instruments-any = ["httpx (>=0.18.0)", "httpx2 (>=2.0.0)"]
 
 [[package]]
 name = "opentelemetry-instrumentation-jinja2"
-version = "0.62b1"
+version = "0.66b3"
 description = "OpenTelemetry jinja2 instrumentation"
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_jinja2-0.62b1-py3-none-any.whl", hash = "sha256:7f00ee35a5bf0b9f4eff1532a12b1dfec875ea7412fd89d0b45126f9bad8ee58"},
-    {file = "opentelemetry_instrumentation_jinja2-0.62b1.tar.gz", hash = "sha256:5730bfda211eea1267152cf97dfa1cd58cd3a607ee959534dc63f7d730bffc5e"},
+    {file = "opentelemetry_instrumentation_jinja2-0.66b3-py3-none-any.whl", hash = "sha256:1a455b8f92651ccb5e3a26d98ee9f935e9162b87e10d2c9b1d1a50e5bd4db728"},
+    {file = "opentelemetry_instrumentation_jinja2-0.66b3.tar.gz", hash = "sha256:ab3b580d4dac13a2ec040d9dff0238ecedbf35494b7876d4aa02c5c9feda72a1"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.12,<2.0"
-opentelemetry-instrumentation = "0.62b1"
+opentelemetry-instrumentation = "0.66b3"
 wrapt = ">=1.0.0,<3.0.0"
 
 [package.extras]
@@ -2260,40 +2298,40 @@ instruments = ["jinja2 (>=2.7,<4.0)"]
 
 [[package]]
 name = "opentelemetry-instrumentation-kafka-python"
-version = "0.62b1"
+version = "0.66b3"
 description = "OpenTelemetry Kafka-Python instrumentation"
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_kafka_python-0.62b1-py3-none-any.whl", hash = "sha256:7e9140e1e7ff0990916524046a5e599f73cc4ae60ce9bb64ea0519eb1a504390"},
-    {file = "opentelemetry_instrumentation_kafka_python-0.62b1.tar.gz", hash = "sha256:3dcba1fff5bbdb8c9489876e5f879f930c29e93eca114d2ca22c57a8d769c15b"},
+    {file = "opentelemetry_instrumentation_kafka_python-0.66b3-py3-none-any.whl", hash = "sha256:e3160240a0369bed274cfefe436be6c1ec0ec295ccae283c740d141008b5bb2d"},
+    {file = "opentelemetry_instrumentation_kafka_python-0.66b3.tar.gz", hash = "sha256:513d045f56e46edb786c0fe9f834cf6afb1322101e76df6807568c1b792a25ab"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.5,<2.0"
-opentelemetry-instrumentation = "0.62b1"
-opentelemetry-semantic-conventions = "0.62b1"
+opentelemetry-instrumentation = "0.66b3"
+opentelemetry-semantic-conventions = "0.66b3"
 
 [package.extras]
-instruments-any = ["kafka-python (>=2.0,<3.0)", "kafka-python-ng (>=2.0,<3.0)"]
+instruments = ["kafka-python (>=2.0,<4.0)"]
 
 [[package]]
 name = "opentelemetry-instrumentation-lancedb"
-version = "0.61.0"
+version = "0.63.1"
 description = "OpenTelemetry Lancedb instrumentation"
 optional = false
 python-versions = "<4,>=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_lancedb-0.61.0-py3-none-any.whl", hash = "sha256:3c36f02774b282a4a9c31b36b9b64eb764d554856aa649d79fc191b32dc6e971"},
-    {file = "opentelemetry_instrumentation_lancedb-0.61.0.tar.gz", hash = "sha256:a0cb88f9de70225cb222c413aff39e1a11014e7777cec88c9b3ec59974c32bb7"},
+    {file = "opentelemetry_instrumentation_lancedb-0.63.1-py3-none-any.whl", hash = "sha256:3f914876b1fae3c17e3cb977423c2f1e44048a32915215be548cf91d94a0832c"},
+    {file = "opentelemetry_instrumentation_lancedb-0.63.1.tar.gz", hash = "sha256:a549cfd54676fb1b7b32bc1daebdfa8375f9981e2eb6469c7de20d244870cdc7"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.38.0,<2"
 opentelemetry-instrumentation = ">=0.59b0"
-opentelemetry-semantic-conventions = ">=0.59b0"
+opentelemetry-semantic-conventions = ">=0.63b1"
 opentelemetry-semantic-conventions-ai = ">=0.5.1,<0.6.0"
 
 [package.extras]
@@ -2301,42 +2339,63 @@ instruments = ["lancedb"]
 
 [[package]]
 name = "opentelemetry-instrumentation-langchain"
-version = "0.61.0"
+version = "0.63.1"
 description = "OpenTelemetry Langchain instrumentation"
 optional = false
 python-versions = "<4,>=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_langchain-0.61.0-py3-none-any.whl", hash = "sha256:8f8ee3d17e9dd1c5555da5c25d10e62238cadfd67ec30288d7361afffe6c6945"},
-    {file = "opentelemetry_instrumentation_langchain-0.61.0.tar.gz", hash = "sha256:d67106f7a49560ba6e809f419befee36eb506a0dac203437cfd8c59a7501aa41"},
+    {file = "opentelemetry_instrumentation_langchain-0.63.1-py3-none-any.whl", hash = "sha256:b529b78df5be22f04732f5a7d2fa2ed67d4f447101b20a4e65d3a185de48730b"},
+    {file = "opentelemetry_instrumentation_langchain-0.63.1.tar.gz", hash = "sha256:0be00397e77e524d55b2d1b5a0978d538cc69b4cd3be527c49926194f898a1e1"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.38.0,<2"
 opentelemetry-instrumentation = ">=0.59b0"
-opentelemetry-semantic-conventions = ">=0.59b0"
+opentelemetry-semantic-conventions = ">=0.63b1"
 opentelemetry-semantic-conventions-ai = ">=0.5.1,<0.6.0"
 
 [package.extras]
 instruments = ["langchain"]
 
 [[package]]
+name = "opentelemetry-instrumentation-litellm"
+version = "0.63.1"
+description = "OpenTelemetry LiteLLM instrumentation"
+optional = false
+python-versions = "<4,>=3.10"
+groups = ["main"]
+files = [
+    {file = "opentelemetry_instrumentation_litellm-0.63.1-py3-none-any.whl", hash = "sha256:8a91dcb5228d23e5283433a6379465f04ca983fd64989ff3b941c5644f9fada3"},
+    {file = "opentelemetry_instrumentation_litellm-0.63.1.tar.gz", hash = "sha256:4700ca0ad0400a2b3e6595b22e5d633f9b0769635396d9f922bd78160344058d"},
+]
+
+[package.dependencies]
+opentelemetry-api = ">=1.38.0,<2"
+opentelemetry-instrumentation = ">=0.59b0"
+opentelemetry-semantic-conventions = ">=0.63b1"
+opentelemetry-semantic-conventions-ai = ">=0.5.1,<0.6.0"
+
+[package.extras]
+instruments = ["litellm"]
+
+[[package]]
 name = "opentelemetry-instrumentation-llamaindex"
-version = "0.61.0"
+version = "0.63.1"
 description = "OpenTelemetry LlamaIndex instrumentation"
 optional = false
 python-versions = "<4,>=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_llamaindex-0.61.0-py3-none-any.whl", hash = "sha256:94ad30750ae66750ec3bc63fc36b66beac90faa8298facc9992b0ba0a4f91320"},
-    {file = "opentelemetry_instrumentation_llamaindex-0.61.0.tar.gz", hash = "sha256:79699f81e565027f48560b861158093bb83823f896c78981ad109b51875a315b"},
+    {file = "opentelemetry_instrumentation_llamaindex-0.63.1-py3-none-any.whl", hash = "sha256:5e3e5cebaf7b8356050ae9b6f2ee1e8405988527811c444ab9fe7fa93530bc82"},
+    {file = "opentelemetry_instrumentation_llamaindex-0.63.1.tar.gz", hash = "sha256:e6927b9613a58f02a9247b0270221438ab6d5c36ddfcabaee4b0d384cf29717b"},
 ]
 
 [package.dependencies]
 inflection = ">=0.5.1,<0.6.0"
 opentelemetry-api = ">=1.38.0,<2"
 opentelemetry-instrumentation = ">=0.59b0"
-opentelemetry-semantic-conventions = ">=0.59b0"
+opentelemetry-semantic-conventions = ">=0.63b1"
 opentelemetry-semantic-conventions-ai = ">=0.5.1,<0.6.0"
 
 [package.extras]
@@ -2345,36 +2404,37 @@ llamaparse = ["llama-parse"]
 
 [[package]]
 name = "opentelemetry-instrumentation-logging"
-version = "0.62b1"
+version = "0.66b3"
 description = "OpenTelemetry Logging instrumentation"
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_logging-0.62b1-py3-none-any.whl", hash = "sha256:969330216d1ae02f4e10f1a030566ae758114caead020817192e6a02c6d1a0e1"},
-    {file = "opentelemetry_instrumentation_logging-0.62b1.tar.gz", hash = "sha256:997359d29ce06cb3768677387469431d0484b2450b5c35d7f02361431d3de338"},
+    {file = "opentelemetry_instrumentation_logging-0.66b3-py3-none-any.whl", hash = "sha256:be774857e9cca1cfa07afbd8310fbf80746b410c4c298e0774d3722cc016b363"},
+    {file = "opentelemetry_instrumentation_logging-0.66b3.tar.gz", hash = "sha256:d57b5bf6736f64ffe517647cba93be9d2e76b88178395e375fa887c903bbe78d"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.12,<2.0"
-opentelemetry-instrumentation = "0.62b1"
+opentelemetry-instrumentation = "0.66b3"
+opentelemetry-semantic-conventions = "0.66b3"
 
 [[package]]
 name = "opentelemetry-instrumentation-marqo"
-version = "0.61.0"
+version = "0.63.1"
 description = "OpenTelemetry Marqo instrumentation"
 optional = false
 python-versions = "<4,>=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_marqo-0.61.0-py3-none-any.whl", hash = "sha256:4e3ec47e920836f2bd8bbe228739108e05f85e3be466b592646e6b34242b1d5e"},
-    {file = "opentelemetry_instrumentation_marqo-0.61.0.tar.gz", hash = "sha256:c82a304a495573f3ed75699dcb8358e30a041f86a694a367634d5ca08d6540ad"},
+    {file = "opentelemetry_instrumentation_marqo-0.63.1-py3-none-any.whl", hash = "sha256:8cd628a34a65ee45afc692672e8e2454975613fad22b0a920ee1bf95ce81d677"},
+    {file = "opentelemetry_instrumentation_marqo-0.63.1.tar.gz", hash = "sha256:4406ac778dfef6417e7bcb07ddd9f19375e125da74329bab2d1ebb13bdcc6b1f"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.38.0,<2"
 opentelemetry-instrumentation = ">=0.59b0"
-opentelemetry-semantic-conventions = ">=0.59b0"
+opentelemetry-semantic-conventions = ">=0.63b1"
 opentelemetry-semantic-conventions-ai = ">=0.5.1,<0.6.0"
 
 [package.extras]
@@ -2382,20 +2442,20 @@ instruments = ["marqo"]
 
 [[package]]
 name = "opentelemetry-instrumentation-mcp"
-version = "0.61.0"
+version = "0.63.1"
 description = "OpenTelemetry mcp instrumentation"
 optional = false
 python-versions = "<4,>=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_mcp-0.61.0-py3-none-any.whl", hash = "sha256:30db132e0ce6ab597f3b85c60591ee3534c1008e58cd129f2fefba149281babd"},
-    {file = "opentelemetry_instrumentation_mcp-0.61.0.tar.gz", hash = "sha256:53406c765b2eda859fd4aeb6429ddcfa0d50344098351f720567b26d39df6e43"},
+    {file = "opentelemetry_instrumentation_mcp-0.63.1-py3-none-any.whl", hash = "sha256:1692bbbdb6f06201f246c0bebf725e47bf1689b28bf5d6b870a8c06572a51ee9"},
+    {file = "opentelemetry_instrumentation_mcp-0.63.1.tar.gz", hash = "sha256:c87f328351b1869296def7bf9d307f58cd81e208fccde0ec2d9a5029c6ecf9aa"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.38.0,<2"
 opentelemetry-instrumentation = ">=0.59b0"
-opentelemetry-semantic-conventions = ">=0.59b0"
+opentelemetry-semantic-conventions = ">=0.63b1"
 opentelemetry-semantic-conventions-ai = ">=0.5.1,<0.6.0"
 
 [package.extras]
@@ -2424,20 +2484,20 @@ instruments = ["pymilvus"]
 
 [[package]]
 name = "opentelemetry-instrumentation-mistralai"
-version = "0.61.0"
+version = "0.63.1"
 description = "OpenTelemetry Mistral AI instrumentation"
 optional = false
 python-versions = "<4,>=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_mistralai-0.61.0-py3-none-any.whl", hash = "sha256:f4ee2d89548334cb6468031afdae59d4e4cc9f6bdb438e3d5430f608c00710ad"},
-    {file = "opentelemetry_instrumentation_mistralai-0.61.0.tar.gz", hash = "sha256:d3923fb1ce78db37a419411e173c9e6d7aa9f7181da341e1ac7ad41774edfdfc"},
+    {file = "opentelemetry_instrumentation_mistralai-0.63.1-py3-none-any.whl", hash = "sha256:d512b365e8e9774ebf437466a0a196857dbfee9cb4fc02374b91e5478dbdad62"},
+    {file = "opentelemetry_instrumentation_mistralai-0.63.1.tar.gz", hash = "sha256:903a59f1d05504357d0b2294830581bcdb4cd0a0ae452a766bd0405a2610b025"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.38.0,<2"
 opentelemetry-instrumentation = ">=0.59b0"
-opentelemetry-semantic-conventions = ">=0.59b0"
+opentelemetry-semantic-conventions = ">=0.63b1"
 opentelemetry-semantic-conventions-ai = ">=0.5.1,<0.6.0"
 
 [package.extras]
@@ -2445,60 +2505,60 @@ instruments = ["mistralai"]
 
 [[package]]
 name = "opentelemetry-instrumentation-mysql"
-version = "0.62b1"
+version = "0.66b3"
 description = "OpenTelemetry MySQL instrumentation"
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_mysql-0.62b1-py3-none-any.whl", hash = "sha256:20fa553c19d2512f17fda2baa70ac707f14326f3a4d28ad88ff8fb3b0eb6425e"},
-    {file = "opentelemetry_instrumentation_mysql-0.62b1.tar.gz", hash = "sha256:ce78d729690f92fa08ffa8385338e7909b023fb747481e1d28c1681f853ba4fd"},
+    {file = "opentelemetry_instrumentation_mysql-0.66b3-py3-none-any.whl", hash = "sha256:f3b8ea6e2c675dd66a0adbd52b27a43760e68fb441912c9bbaaa00faef1de5da"},
+    {file = "opentelemetry_instrumentation_mysql-0.66b3.tar.gz", hash = "sha256:dfada34561a64c0ebb3627024038e00338e2e23c8a507ea2cde0beb0466e891b"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.12,<2.0"
-opentelemetry-instrumentation = "0.62b1"
-opentelemetry-instrumentation-dbapi = "0.62b1"
+opentelemetry-instrumentation = "0.66b3"
+opentelemetry-instrumentation-dbapi = "0.66b3"
 
 [package.extras]
-instruments = ["mysql-connector-python (>=8.0,<10.0)"]
+instruments = ["mysql-connector-python (>=8.0)"]
 
 [[package]]
 name = "opentelemetry-instrumentation-mysqlclient"
-version = "0.62b1"
+version = "0.66b3"
 description = "OpenTelemetry mysqlclient instrumentation"
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_mysqlclient-0.62b1-py3-none-any.whl", hash = "sha256:7c94a79343e8af66012c0ccab600f070ff57a4142cdcacfe468832a97ef394d6"},
-    {file = "opentelemetry_instrumentation_mysqlclient-0.62b1.tar.gz", hash = "sha256:f5ed7a437e7c8c2da687b82e0c9d2449d64a84defffd8a22040b907960929482"},
+    {file = "opentelemetry_instrumentation_mysqlclient-0.66b3-py3-none-any.whl", hash = "sha256:4cdf93ceba47b90a5f08fc92498f46898df4972007778da1cbc58190d9114394"},
+    {file = "opentelemetry_instrumentation_mysqlclient-0.66b3.tar.gz", hash = "sha256:4d173adafada0e1e90c59bb7170fcc897e3e52367aac72243724d6816ad066e8"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.12,<2.0"
-opentelemetry-instrumentation = "0.62b1"
-opentelemetry-instrumentation-dbapi = "0.62b1"
+opentelemetry-instrumentation = "0.66b3"
+opentelemetry-instrumentation-dbapi = "0.66b3"
 
 [package.extras]
 instruments = ["mysqlclient (<3)"]
 
 [[package]]
 name = "opentelemetry-instrumentation-ollama"
-version = "0.61.0"
+version = "0.63.1"
 description = "OpenTelemetry Ollama instrumentation"
 optional = false
 python-versions = "<4,>=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_ollama-0.61.0-py3-none-any.whl", hash = "sha256:3812fbd20597a4e11a3eb0f430531478acedae93cb81df8ce200e11549884743"},
-    {file = "opentelemetry_instrumentation_ollama-0.61.0.tar.gz", hash = "sha256:2ac4bdef7d02d6bd3b0d769fcdb53a6c30afbae6486c62a938e969c52d432fa2"},
+    {file = "opentelemetry_instrumentation_ollama-0.63.1-py3-none-any.whl", hash = "sha256:eb9899eaa1219f3a4c34ae99e1b2815ccb8172bf6245b90b78e66ac07e1afe11"},
+    {file = "opentelemetry_instrumentation_ollama-0.63.1.tar.gz", hash = "sha256:ee20bd1383eacebadd2bc7cbb41a70f5b30dbcdad98b3e92915313609715d640"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.38.0,<2"
 opentelemetry-instrumentation = ">=0.59b0"
-opentelemetry-semantic-conventions = ">=0.59b0"
+opentelemetry-semantic-conventions = ">=0.63b1"
 opentelemetry-semantic-conventions-ai = ">=0.5.1,<0.6.0"
 
 [package.extras]
@@ -2506,20 +2566,20 @@ instruments = ["ollama"]
 
 [[package]]
 name = "opentelemetry-instrumentation-openai"
-version = "0.61.0"
+version = "0.63.1"
 description = "OpenTelemetry OpenAI instrumentation"
 optional = false
 python-versions = "<4,>=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_openai-0.61.0-py3-none-any.whl", hash = "sha256:3b1c37f53527dfca14bdff3da438aeae7a7f3477fc43c5a94e50f99137c277b9"},
-    {file = "opentelemetry_instrumentation_openai-0.61.0.tar.gz", hash = "sha256:f1bec3d5afa2430295dfd4e82f6d8a51079b220005e45d53b60de808fd7450bf"},
+    {file = "opentelemetry_instrumentation_openai-0.63.1-py3-none-any.whl", hash = "sha256:f8614a2f1aa2a4b3cd92e77b6136b593fd0a73d7b1e925b9cf9dc4791de663dd"},
+    {file = "opentelemetry_instrumentation_openai-0.63.1.tar.gz", hash = "sha256:ea027b12957a7b6cdc4fbf8b0940aafe882487401bf55319137329451cdd25bf"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.38.0,<2"
 opentelemetry-instrumentation = ">=0.59b0"
-opentelemetry-semantic-conventions = ">=0.59b0"
+opentelemetry-semantic-conventions = ">=0.63b1"
 opentelemetry-semantic-conventions-ai = ">=0.5.1,<0.6.0"
 
 [package.extras]
@@ -2527,20 +2587,20 @@ instruments = ["openai"]
 
 [[package]]
 name = "opentelemetry-instrumentation-openai-agents"
-version = "0.61.0"
+version = "0.63.1"
 description = "OpenTelemetry OpenAI Agents instrumentation"
 optional = false
 python-versions = "<4,>=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_openai_agents-0.61.0-py3-none-any.whl", hash = "sha256:bc70fd0e06670294ce981d6f39d4bde19125671bdd0b548110f5f3c99b6cf7db"},
-    {file = "opentelemetry_instrumentation_openai_agents-0.61.0.tar.gz", hash = "sha256:895429dc74d73db991bb178bb936c26f4ca5ba7fde15b3fa9b35b76065655f4c"},
+    {file = "opentelemetry_instrumentation_openai_agents-0.63.1-py3-none-any.whl", hash = "sha256:4989c94f1be934bd8bcb417adc617a152947e9bba4596a4fe1b0f562447431e0"},
+    {file = "opentelemetry_instrumentation_openai_agents-0.63.1.tar.gz", hash = "sha256:4d0b8cd50a2d1c2cb89ef51e7490aa788a4a159890369953235ac3cf46c12140"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.38.0,<2"
 opentelemetry-instrumentation = ">=0.59b0"
-opentelemetry-semantic-conventions = ">=0.62b1"
+opentelemetry-semantic-conventions = ">=0.63b1"
 opentelemetry-semantic-conventions-ai = ">=0.5.1,<0.6.0"
 
 [package.extras]
@@ -2548,19 +2608,20 @@ instruments = ["openai-agents"]
 
 [[package]]
 name = "opentelemetry-instrumentation-pika"
-version = "0.62b1"
+version = "0.66b3"
 description = "OpenTelemetry pika instrumentation"
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_pika-0.62b1-py3-none-any.whl", hash = "sha256:e25f4260cad7225fe6d9dd7cd49eac1cccf1ad4cef3f3b8164fa193a0b0bfc54"},
-    {file = "opentelemetry_instrumentation_pika-0.62b1.tar.gz", hash = "sha256:c8b0af556d8092f03644682424e261d07839f71fd6ffa180d91423fc164a9fbb"},
+    {file = "opentelemetry_instrumentation_pika-0.66b3-py3-none-any.whl", hash = "sha256:b47a8f016489f93a11c77c23cbc7275a7b03ca96dcc1f8bd27f914893908ad98"},
+    {file = "opentelemetry_instrumentation_pika-0.66b3.tar.gz", hash = "sha256:7cfc9613d85a07e140d8303be60211dbf009cd1930144b55eb633ba5e3c8a3e5"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.5,<2.0"
-opentelemetry-instrumentation = "0.62b1"
+opentelemetry-instrumentation = "0.66b3"
+opentelemetry-semantic-conventions = "0.66b3"
 packaging = ">=20.0"
 wrapt = ">=1.0.0,<3.0.0"
 
@@ -2590,60 +2651,60 @@ instruments = ["pinecone (>=5.1.0,<9)"]
 
 [[package]]
 name = "opentelemetry-instrumentation-psycopg"
-version = "0.62b1"
+version = "0.66b3"
 description = "OpenTelemetry psycopg instrumentation"
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_psycopg-0.62b1-py3-none-any.whl", hash = "sha256:61c8a1794d6e11c7bca1735c2b87ef8c04b5d7202e962409d66d204f84c01be1"},
-    {file = "opentelemetry_instrumentation_psycopg-0.62b1.tar.gz", hash = "sha256:f08e843e81656271ddc8c8194a54a5f3c8ebe0cb137e3166af9a2ff014978b5e"},
+    {file = "opentelemetry_instrumentation_psycopg-0.66b3-py3-none-any.whl", hash = "sha256:56c6a82a2cf2f28a899ce028966e407901da1658acc7cbe8500fd5daab92bcb0"},
+    {file = "opentelemetry_instrumentation_psycopg-0.66b3.tar.gz", hash = "sha256:0cde7804a56be6bb84f069ebff1f461cf55f5e434650ddf7d16f607b950df0ae"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.12,<2.0"
-opentelemetry-instrumentation = "0.62b1"
-opentelemetry-instrumentation-dbapi = "0.62b1"
+opentelemetry-instrumentation = "0.66b3"
+opentelemetry-instrumentation-dbapi = "0.66b3"
 
 [package.extras]
 instruments = ["psycopg (>=3.1.0)"]
 
 [[package]]
 name = "opentelemetry-instrumentation-psycopg2"
-version = "0.62b1"
+version = "0.66b3"
 description = "OpenTelemetry psycopg2 instrumentation"
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_psycopg2-0.62b1-py3-none-any.whl", hash = "sha256:b1de5da4b300504dbe52145d3098092b5caab2b50373809cf11506e0adddd0eb"},
-    {file = "opentelemetry_instrumentation_psycopg2-0.62b1.tar.gz", hash = "sha256:0f756c7e00babb04429c528e8cd0054b348a8458a7a986a6807c0d413222f45c"},
+    {file = "opentelemetry_instrumentation_psycopg2-0.66b3-py3-none-any.whl", hash = "sha256:6a087d3d46d3f69ce51946e61f7998ff7fd17d8e945d47ab3a70147d2382eeea"},
+    {file = "opentelemetry_instrumentation_psycopg2-0.66b3.tar.gz", hash = "sha256:7352f849788a11951ea6115b6dcdb07751f97210809974d394e2b9456ebe6bf2"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.12,<2.0"
-opentelemetry-instrumentation = "0.62b1"
-opentelemetry-instrumentation-dbapi = "0.62b1"
+opentelemetry-instrumentation = "0.66b3"
+opentelemetry-instrumentation-dbapi = "0.66b3"
 
 [package.extras]
 instruments-any = ["psycopg2 (>=2.7.3.1)", "psycopg2-binary (>=2.7.3.1)"]
 
 [[package]]
 name = "opentelemetry-instrumentation-pymemcache"
-version = "0.62b1"
+version = "0.66b3"
 description = "OpenTelemetry pymemcache instrumentation"
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_pymemcache-0.62b1-py3-none-any.whl", hash = "sha256:0c8cc712c4271ffd999c7a25ab9c172487fe02e2092dbaf78bafc70bbf2f3f0a"},
-    {file = "opentelemetry_instrumentation_pymemcache-0.62b1.tar.gz", hash = "sha256:2bde30e7ec65d11ee0181a4d814a278903263d877921aac5451a435cc0aec539"},
+    {file = "opentelemetry_instrumentation_pymemcache-0.66b3-py3-none-any.whl", hash = "sha256:14c52f82684a07969fabdc166eadd38d4ceaa0f7dd74c008e9a7d3e4fbc4e1cf"},
+    {file = "opentelemetry_instrumentation_pymemcache-0.66b3.tar.gz", hash = "sha256:832a956589745eaf336e727b3fbe1e4411a95b45ee9b9233b9b6833bbeb9b432"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.12,<2.0"
-opentelemetry-instrumentation = "0.62b1"
-opentelemetry-semantic-conventions = "0.62b1"
+opentelemetry-instrumentation = "0.66b3"
+opentelemetry-semantic-conventions = "0.66b3"
 wrapt = ">=1.0.0,<3.0.0"
 
 [package.extras]
@@ -2651,80 +2712,80 @@ instruments = ["pymemcache (>=1.3.5,<5)"]
 
 [[package]]
 name = "opentelemetry-instrumentation-pymongo"
-version = "0.62b1"
+version = "0.66b3"
 description = "OpenTelemetry pymongo instrumentation"
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_pymongo-0.62b1-py3-none-any.whl", hash = "sha256:a91061dfb30fdfffbcc5df618519e6228914b2e2276c951d504afc3e7721c3df"},
-    {file = "opentelemetry_instrumentation_pymongo-0.62b1.tar.gz", hash = "sha256:9b6dbe927101e9634119b54930b0f0e18b6b29574e54cb0f058733f60f9f6d97"},
+    {file = "opentelemetry_instrumentation_pymongo-0.66b3-py3-none-any.whl", hash = "sha256:5dc8b62c6b70733fc5df8e816aef4474206a7c9e69e16c29e14ee353e43ac1be"},
+    {file = "opentelemetry_instrumentation_pymongo-0.66b3.tar.gz", hash = "sha256:c66148d1a70fe31a31626b3aae876fa3c12781ebcac580f2a7cea4c71c6b2fa6"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.12,<2.0"
-opentelemetry-instrumentation = "0.62b1"
-opentelemetry-semantic-conventions = "0.62b1"
+opentelemetry-instrumentation = "0.66b3"
+opentelemetry-semantic-conventions = "0.66b3"
 
 [package.extras]
 instruments = ["pymongo (>=3.1,<5.0)"]
 
 [[package]]
 name = "opentelemetry-instrumentation-pymssql"
-version = "0.62b1"
+version = "0.66b3"
 description = "OpenTelemetry pymssql instrumentation"
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_pymssql-0.62b1-py3-none-any.whl", hash = "sha256:d333b78cd2c3900cc1f38d956c64b9c74cbe8ca4f3c5dbf119e512402d74b4ee"},
-    {file = "opentelemetry_instrumentation_pymssql-0.62b1.tar.gz", hash = "sha256:01aadffbc8bc806767b280ebe3deb15e1a05ab85030787022b5fea895bcbc6bb"},
+    {file = "opentelemetry_instrumentation_pymssql-0.66b3-py3-none-any.whl", hash = "sha256:795e7e7f8c0b16d8e60098f480f72450bda9c70a05bf666af35d291b7ef0ed08"},
+    {file = "opentelemetry_instrumentation_pymssql-0.66b3.tar.gz", hash = "sha256:2456021cc6e1a1e8acdac7df93e4602eae6931ccc176384f9e9d75ba2c5ef4c6"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.12,<2.0"
-opentelemetry-instrumentation = "0.62b1"
-opentelemetry-instrumentation-dbapi = "0.62b1"
+opentelemetry-instrumentation = "0.66b3"
+opentelemetry-instrumentation-dbapi = "0.66b3"
 
 [package.extras]
 instruments = ["pymssql (>=2.1.5,<3)"]
 
 [[package]]
 name = "opentelemetry-instrumentation-pymysql"
-version = "0.62b1"
+version = "0.66b3"
 description = "OpenTelemetry PyMySQL instrumentation"
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_pymysql-0.62b1-py3-none-any.whl", hash = "sha256:12e42f891978a3a41bc564bb81e2299d3654659589f705064a4bb10e93e493f8"},
-    {file = "opentelemetry_instrumentation_pymysql-0.62b1.tar.gz", hash = "sha256:50d2efdde1bd8d826cbceffe5b3ce0ffd421349d609200eab0f3e632945cd304"},
+    {file = "opentelemetry_instrumentation_pymysql-0.66b3-py3-none-any.whl", hash = "sha256:943e13381685328eef2f67bc329efd47ae694cc64c34c341ef19d8cc78dbeb34"},
+    {file = "opentelemetry_instrumentation_pymysql-0.66b3.tar.gz", hash = "sha256:4c54db1705e5015d55ce1d7366bf7b7d39b4d0888b5a39d15b416072aaacef31"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.12,<2.0"
-opentelemetry-instrumentation = "0.62b1"
-opentelemetry-instrumentation-dbapi = "0.62b1"
+opentelemetry-instrumentation = "0.66b3"
+opentelemetry-instrumentation-dbapi = "0.66b3"
 
 [package.extras]
 instruments = ["pymysql (<2)"]
 
 [[package]]
 name = "opentelemetry-instrumentation-qdrant"
-version = "0.61.0"
+version = "0.63.1"
 description = "OpenTelemetry Qdrant instrumentation"
 optional = false
-python-versions = "<4,>=3.9"
+python-versions = "<4,>=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_qdrant-0.61.0-py3-none-any.whl", hash = "sha256:24828c06448798a3e3ef90eeb05020f91c90077bc59a2a75f844c589e4b37a65"},
-    {file = "opentelemetry_instrumentation_qdrant-0.61.0.tar.gz", hash = "sha256:48efd9506261d789bdfa29a01fa69dc9ba554748a493b938c61ac9059cdf1d14"},
+    {file = "opentelemetry_instrumentation_qdrant-0.63.1-py3-none-any.whl", hash = "sha256:f8fe0c6742061a8aebc4026754f0ed77455234a400dc2d9ea9d14f139274ae84"},
+    {file = "opentelemetry_instrumentation_qdrant-0.63.1.tar.gz", hash = "sha256:0642cf07ced0a72edc102ea3a2da27bc25f5def332f72a1c479d53d3ed41846a"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.38.0,<2"
 opentelemetry-instrumentation = ">=0.59b0"
-opentelemetry-semantic-conventions = ">=0.59b0"
+opentelemetry-semantic-conventions = ">=0.63b1"
 opentelemetry-semantic-conventions-ai = ">=0.5.1,<0.6.0"
 
 [package.extras]
@@ -2732,20 +2793,20 @@ instruments = ["qdrant-client"]
 
 [[package]]
 name = "opentelemetry-instrumentation-redis"
-version = "0.62b1"
+version = "0.66b3"
 description = "OpenTelemetry Redis instrumentation"
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_redis-0.62b1-py3-none-any.whl", hash = "sha256:9aedd02c1acf631251d1d676634db47da9da04e0a626cd0c7d83fe0eb791d165"},
-    {file = "opentelemetry_instrumentation_redis-0.62b1.tar.gz", hash = "sha256:2d3c421d95e05ade075bee5becbe34e743b1cdf5bdee2085cb524f88c4f13dcb"},
+    {file = "opentelemetry_instrumentation_redis-0.66b3-py3-none-any.whl", hash = "sha256:16eb186a76f62d1d2641ad625d1b0db5de604a7070bc585518de3cf061993df1"},
+    {file = "opentelemetry_instrumentation_redis-0.66b3.tar.gz", hash = "sha256:213e63ce196c96c7f831fc6e45377001a6e7866d5a5095286cead789d49fd8f9"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.12,<2.0"
-opentelemetry-instrumentation = "0.62b1"
-opentelemetry-semantic-conventions = "0.62b1"
+opentelemetry-instrumentation = "0.66b3"
+opentelemetry-semantic-conventions = "0.66b3"
 wrapt = ">=1.12.1"
 
 [package.extras]
@@ -2753,40 +2814,40 @@ instruments = ["redis (>=2.6)"]
 
 [[package]]
 name = "opentelemetry-instrumentation-remoulade"
-version = "0.62b1"
+version = "0.66b3"
 description = "OpenTelemetry Remoulade instrumentation"
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_remoulade-0.62b1-py3-none-any.whl", hash = "sha256:fceaaf137dc9a4f3133dbc492b9ff73fbf2fcf755d2f7ca4ae6b14101c80b01e"},
-    {file = "opentelemetry_instrumentation_remoulade-0.62b1.tar.gz", hash = "sha256:e4efe5c642df0e8e7021841a91548398cac59ee948a18280164ace8d5bc0c785"},
+    {file = "opentelemetry_instrumentation_remoulade-0.66b3-py3-none-any.whl", hash = "sha256:52b11fd72d7807b91f670ef4e2569793868b174dfbdcd6ce0b0f290edb7b95e1"},
+    {file = "opentelemetry_instrumentation_remoulade-0.66b3.tar.gz", hash = "sha256:9af2f12eab5e2f8cd2d617d7873eff69c33b112dbbf806de5e63328c39278fbe"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.12,<2.0"
-opentelemetry-instrumentation = "0.62b1"
-opentelemetry-semantic-conventions = "0.62b1"
+opentelemetry-instrumentation = "0.66b3"
+opentelemetry-semantic-conventions = "0.66b3"
 
 [package.extras]
 instruments = ["remoulade (>=0.50)"]
 
 [[package]]
 name = "opentelemetry-instrumentation-replicate"
-version = "0.61.0"
+version = "0.63.1"
 description = "OpenTelemetry Replicate instrumentation"
 optional = false
 python-versions = "<4,>=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_replicate-0.61.0-py3-none-any.whl", hash = "sha256:6d0e4feaf0e66ce820670f70b403a2429a970177bd8d1205ba9616af1864c107"},
-    {file = "opentelemetry_instrumentation_replicate-0.61.0.tar.gz", hash = "sha256:5e50d4c1b61e16ddf73db7e669dc8647aa9483cd4efaca3b0f5f8ef03429860d"},
+    {file = "opentelemetry_instrumentation_replicate-0.63.1-py3-none-any.whl", hash = "sha256:a0556589998acf55407ff218f824a2693a133aed41436df5f225f12116dde23e"},
+    {file = "opentelemetry_instrumentation_replicate-0.63.1.tar.gz", hash = "sha256:13eb9afec6236993086826a0bf91e582f04f3466a0279b7fd0675612f929e2b3"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.38.0,<2"
 opentelemetry-instrumentation = ">=0.59b0"
-opentelemetry-semantic-conventions = ">=0.59b0"
+opentelemetry-semantic-conventions = ">=0.63b1"
 opentelemetry-semantic-conventions-ai = ">=0.5.1,<0.6.0"
 
 [package.extras]
@@ -2794,41 +2855,41 @@ instruments = ["replicate"]
 
 [[package]]
 name = "opentelemetry-instrumentation-requests"
-version = "0.62b1"
+version = "0.66b3"
 description = "OpenTelemetry requests instrumentation"
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_requests-0.62b1-py3-none-any.whl", hash = "sha256:ca348f2f51b715c21e86d82106d784f7069ae849c3e636ab37e34dc0ba510b8c"},
-    {file = "opentelemetry_instrumentation_requests-0.62b1.tar.gz", hash = "sha256:67a79c4b67e2192445c1cf03d62126fa623065688d8bd1a9f87f858b0e5f0286"},
+    {file = "opentelemetry_instrumentation_requests-0.66b3-py3-none-any.whl", hash = "sha256:746e127859cd9ed72289cf195c3ee5400d490f7e9f03062ee52605d09e1b5651"},
+    {file = "opentelemetry_instrumentation_requests-0.66b3.tar.gz", hash = "sha256:c1dd855258154330f40fbe75112ede14eab30c8ecaace5c582928984ba21398e"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.12,<2.0"
-opentelemetry-instrumentation = "0.62b1"
-opentelemetry-semantic-conventions = "0.62b1"
-opentelemetry-util-http = "0.62b1"
+opentelemetry-instrumentation = "0.66b3"
+opentelemetry-semantic-conventions = "0.66b3"
+opentelemetry-util-http = "0.66b3"
 
 [package.extras]
 instruments = ["requests (>=2.0,<3.0)"]
 
 [[package]]
 name = "opentelemetry-instrumentation-sagemaker"
-version = "0.61.0"
+version = "0.63.1"
 description = "OpenTelemetry SageMaker instrumentation"
 optional = false
 python-versions = "<4,>=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_sagemaker-0.61.0-py3-none-any.whl", hash = "sha256:6637a991c655a9087c8363dd9c92bf65800aeccde369d6006eb4982ed3c86999"},
-    {file = "opentelemetry_instrumentation_sagemaker-0.61.0.tar.gz", hash = "sha256:2b390a95b723472d61b57127783b5a1bd948597703a4b7ed0eb2bee0eb20aba6"},
+    {file = "opentelemetry_instrumentation_sagemaker-0.63.1-py3-none-any.whl", hash = "sha256:e6d9f4606cfabf5d603407f90411fde0b73b89927dc8701404150aae05b5c068"},
+    {file = "opentelemetry_instrumentation_sagemaker-0.63.1.tar.gz", hash = "sha256:c19f7220b124519300d3042c35acc06469fe996bc164987fbbcfa87492a12606"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.38.0,<2"
 opentelemetry-instrumentation = ">=0.59b0"
-opentelemetry-semantic-conventions = ">=0.59b0"
+opentelemetry-semantic-conventions = ">=0.63b1"
 opentelemetry-semantic-conventions-ai = ">=0.5.1,<0.6.0"
 
 [package.extras]
@@ -2836,20 +2897,20 @@ instruments = ["boto3"]
 
 [[package]]
 name = "opentelemetry-instrumentation-sqlalchemy"
-version = "0.62b1"
+version = "0.66b3"
 description = "OpenTelemetry SQLAlchemy instrumentation"
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_sqlalchemy-0.62b1-py3-none-any.whl", hash = "sha256:613542ecd52aabeec83d8813b5c287a3fb6c9ac3cd660694c94c0571f066e972"},
-    {file = "opentelemetry_instrumentation_sqlalchemy-0.62b1.tar.gz", hash = "sha256:bdeac015351a1de057e8ea39f1fe26c9e60ea6bedbf1d5ad6a8262a516b3dc7d"},
+    {file = "opentelemetry_instrumentation_sqlalchemy-0.66b3-py3-none-any.whl", hash = "sha256:2249a35d7f63f576a7d90ee73c2f3f96f738dac05af2e5c6ccb53d70d2107434"},
+    {file = "opentelemetry_instrumentation_sqlalchemy-0.66b3.tar.gz", hash = "sha256:f4a19f52f169640bfe3705cb6bd84e9b4184e1df3da152334df377c87da59bf9"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.12,<2.0"
-opentelemetry-instrumentation = "0.62b1"
-opentelemetry-semantic-conventions = "0.62b1"
+opentelemetry-instrumentation = "0.66b3"
+opentelemetry-semantic-conventions = "0.66b3"
 packaging = ">=21.0"
 wrapt = ">=1.11.2"
 
@@ -2858,58 +2919,59 @@ instruments = ["sqlalchemy (>=1.0.0,<2.1.0)"]
 
 [[package]]
 name = "opentelemetry-instrumentation-sqlite3"
-version = "0.62b1"
+version = "0.66b3"
 description = "OpenTelemetry SQLite3 instrumentation"
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_sqlite3-0.62b1-py3-none-any.whl", hash = "sha256:3ab0d614bab9956126ce81a22315bf58d56d653a65675a66e8b525f880ec3016"},
-    {file = "opentelemetry_instrumentation_sqlite3-0.62b1.tar.gz", hash = "sha256:14ba18aed35a01e1d89bb814e49f7d6dd90bb68b2034ccf047801ca4659dba27"},
+    {file = "opentelemetry_instrumentation_sqlite3-0.66b3-py3-none-any.whl", hash = "sha256:9a1ab91684d29d9ca6d8ac257f87ce524deaaee25e68a4f471f81c8ced3f7219"},
+    {file = "opentelemetry_instrumentation_sqlite3-0.66b3.tar.gz", hash = "sha256:1382914337cde3c24988b521f9af34f0f16306285b8fe6368ee1bf2e0fcadf7d"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.12,<2.0"
-opentelemetry-instrumentation = "0.62b1"
-opentelemetry-instrumentation-dbapi = "0.62b1"
+opentelemetry-instrumentation = "0.66b3"
+opentelemetry-instrumentation-dbapi = "0.66b3"
 
 [[package]]
 name = "opentelemetry-instrumentation-starlette"
-version = "0.62b1"
+version = "0.66b3"
 description = "OpenTelemetry Starlette Instrumentation"
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_starlette-0.62b1-py3-none-any.whl", hash = "sha256:cef8901660d5742d867327fada336e7465abbda31933377edc20d07fa0475920"},
-    {file = "opentelemetry_instrumentation_starlette-0.62b1.tar.gz", hash = "sha256:fb990e4540cba45142e159397f6143de27e71494b8d12bbddef5a2ab5d10ea2b"},
+    {file = "opentelemetry_instrumentation_starlette-0.66b3-py3-none-any.whl", hash = "sha256:fd8d75869d3e16eea2dea1cb1105af6b9c102c7b554240173a6af51424c95f0d"},
+    {file = "opentelemetry_instrumentation_starlette-0.66b3.tar.gz", hash = "sha256:d44a8efe8e1926557f292fcbc81d0e7d7ee7a8c26b2cc2fe1a434920a970ce74"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.12,<2.0"
-opentelemetry-instrumentation = "0.62b1"
-opentelemetry-instrumentation-asgi = "0.62b1"
-opentelemetry-semantic-conventions = "0.62b1"
-opentelemetry-util-http = "0.62b1"
+opentelemetry-instrumentation = "0.66b3"
+opentelemetry-instrumentation-asgi = "0.66b3"
+opentelemetry-semantic-conventions = "0.66b3"
+opentelemetry-util-http = "0.66b3"
 
 [package.extras]
 instruments = ["starlette (>=0.13)"]
 
 [[package]]
 name = "opentelemetry-instrumentation-system-metrics"
-version = "0.62b1"
+version = "0.66b3"
 description = "OpenTelemetry System Metrics Instrumentation"
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_system_metrics-0.62b1-py3-none-any.whl", hash = "sha256:b8097e0d3747102fa545723bb67f50f572a7618b6479359fa6533007d2f621aa"},
-    {file = "opentelemetry_instrumentation_system_metrics-0.62b1.tar.gz", hash = "sha256:260130cb63e3028290305d8f25b744fb3a279677769dd65287ce60086cc11d32"},
+    {file = "opentelemetry_instrumentation_system_metrics-0.66b3-py3-none-any.whl", hash = "sha256:e66e94fc91abade5523690ad26c48a9f653082dd76f15f2139741fe45ebfb7ca"},
+    {file = "opentelemetry_instrumentation_system_metrics-0.66b3.tar.gz", hash = "sha256:58fd7b915d6c12ab643b1575df64429e0b267fd266bccaa074fffaaef744ce61"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.11,<2.0"
-opentelemetry-instrumentation = "0.62b1"
+opentelemetry-instrumentation = "0.66b3"
+opentelemetry-semantic-conventions = "0.66b3"
 psutil = ">=5.9.0,<8"
 
 [package.extras]
@@ -2917,37 +2979,37 @@ instruments = ["psutil (>=5)"]
 
 [[package]]
 name = "opentelemetry-instrumentation-threading"
-version = "0.62b1"
+version = "0.66b3"
 description = "Thread context propagation support for OpenTelemetry"
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_threading-0.62b1-py3-none-any.whl", hash = "sha256:4596e79c47de122eb2e85877c1a8bfed1cd6ab06bd2c29d120ebcf8a708a433a"},
-    {file = "opentelemetry_instrumentation_threading-0.62b1.tar.gz", hash = "sha256:4b3c876907657e3b8b977bfe15d248f2c02db56302c51883724e7ac2f8ce26d2"},
+    {file = "opentelemetry_instrumentation_threading-0.66b3-py3-none-any.whl", hash = "sha256:09fa1112d55752c3f79d6a1d1c770bdb09ec40c32f400f3c08726609802d8457"},
+    {file = "opentelemetry_instrumentation_threading-0.66b3.tar.gz", hash = "sha256:8046e6d8cf8e7d2fce6589428380594e5d371484990cca68653b336a840ee512"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.12,<2.0"
-opentelemetry-instrumentation = "0.62b1"
+opentelemetry-instrumentation = "0.66b3"
 wrapt = ">=1.0.0,<3.0.0"
 
 [[package]]
 name = "opentelemetry-instrumentation-together"
-version = "0.61.0"
+version = "0.63.1"
 description = "OpenTelemetry Together AI instrumentation"
 optional = false
 python-versions = "<4,>=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_together-0.61.0-py3-none-any.whl", hash = "sha256:03fbab9f38cf94ee20a8c786914b7344f67710c9fd5984161df8581ec4df9bb0"},
-    {file = "opentelemetry_instrumentation_together-0.61.0.tar.gz", hash = "sha256:bd9c397465f98eca1d0280405e836fa99558a3b0c9f34ee0264020652ab45732"},
+    {file = "opentelemetry_instrumentation_together-0.63.1-py3-none-any.whl", hash = "sha256:1f068047216eca62cb9602f3e1242adf51386fa3f882cdaa9c7fec7c1500f9b5"},
+    {file = "opentelemetry_instrumentation_together-0.63.1.tar.gz", hash = "sha256:aed18ff63d02bc1401066d6d8730e44281ab99a37cafcd1da9f26eaede73a078"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.38.0,<2"
 opentelemetry-instrumentation = ">=0.59b0"
-opentelemetry-semantic-conventions = ">=0.59b0"
+opentelemetry-semantic-conventions = ">=0.63b1"
 opentelemetry-semantic-conventions-ai = ">=0.5.1,<0.6.0"
 
 [package.extras]
@@ -2955,61 +3017,61 @@ instruments = ["together"]
 
 [[package]]
 name = "opentelemetry-instrumentation-tornado"
-version = "0.62b1"
+version = "0.66b3"
 description = "Tornado instrumentation for OpenTelemetry"
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_tornado-0.62b1-py3-none-any.whl", hash = "sha256:7ef2b1b5a6f26df65d8db4933d5d3a1b85cdc75d709d8e34623fac22410d453f"},
-    {file = "opentelemetry_instrumentation_tornado-0.62b1.tar.gz", hash = "sha256:41105b5dc5d9e435a37f72d7bc91fd354c230820987e92a5e9fdcf7cadd979c0"},
+    {file = "opentelemetry_instrumentation_tornado-0.66b3-py3-none-any.whl", hash = "sha256:461c18217255bfe436e36af1ec270919b203a09de1d47c67b9f5e6c2846198a9"},
+    {file = "opentelemetry_instrumentation_tornado-0.66b3.tar.gz", hash = "sha256:2dd642a9b69c87aab9557cab48581e81a0e3294125cadacab7ec75a1599bf3d0"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.12,<2.0"
-opentelemetry-instrumentation = "0.62b1"
-opentelemetry-semantic-conventions = "0.62b1"
-opentelemetry-util-http = "0.62b1"
+opentelemetry-instrumentation = "0.66b3"
+opentelemetry-semantic-conventions = "0.66b3"
+opentelemetry-util-http = "0.66b3"
 
 [package.extras]
 instruments = ["tornado (>=5.1.1)"]
 
 [[package]]
 name = "opentelemetry-instrumentation-tortoiseorm"
-version = "0.62b1"
+version = "0.66b3"
 description = "OpenTelemetry Instrumentation for Tortoise ORM"
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_tortoiseorm-0.62b1-py3-none-any.whl", hash = "sha256:ccb7bdb22611954c7864fbb3f74b1dceb16a3a38f221d2c3ff6641b11db2852a"},
-    {file = "opentelemetry_instrumentation_tortoiseorm-0.62b1.tar.gz", hash = "sha256:08f7915f933a624d5321360442d37ad137bd68190a81a5a48ab1c690e4fe6bbd"},
+    {file = "opentelemetry_instrumentation_tortoiseorm-0.66b3-py3-none-any.whl", hash = "sha256:ca8c6510d97b39841ddeec75ce48873afcbf7d17806f2451281ef1ddf6c6cb86"},
+    {file = "opentelemetry_instrumentation_tortoiseorm-0.66b3.tar.gz", hash = "sha256:94571cc900e488176bf94ea7dcc73eb9651b4198687027bc074c72148398c0ae"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.12,<2.0"
-opentelemetry-instrumentation = "0.62b1"
-opentelemetry-semantic-conventions = "0.62b1"
+opentelemetry-instrumentation = "0.66b3"
+opentelemetry-semantic-conventions = "0.66b3"
 
 [package.extras]
 instruments = ["pydantic (>=1.10.2)", "tortoise-orm (>=0.17.0)"]
 
 [[package]]
 name = "opentelemetry-instrumentation-transformers"
-version = "0.61.0"
+version = "0.63.1"
 description = "OpenTelemetry transformers instrumentation"
 optional = false
 python-versions = "<4,>=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_transformers-0.61.0-py3-none-any.whl", hash = "sha256:5fb377cdb76da5f0c7d324a63db6b4504fc3c78ccb5cb271a4b7d892e7a0eb5d"},
-    {file = "opentelemetry_instrumentation_transformers-0.61.0.tar.gz", hash = "sha256:7969e9c1380f1d66285841c6284fc982c70c412924978746d96ebba4ec546ebf"},
+    {file = "opentelemetry_instrumentation_transformers-0.63.1-py3-none-any.whl", hash = "sha256:8a8d8d535ce258e6d0b873ef93767f7f9a84d08a55da1d5a141d0df3e28633ee"},
+    {file = "opentelemetry_instrumentation_transformers-0.63.1.tar.gz", hash = "sha256:95e5fe59993873f9750af8c0d581f386ff908762c5fbfcbd36f5465468ece1ae"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.38.0,<2"
 opentelemetry-instrumentation = ">=0.59b0"
-opentelemetry-semantic-conventions = ">=0.59b0"
+opentelemetry-semantic-conventions = ">=0.63b1"
 opentelemetry-semantic-conventions-ai = ">=0.5.1,<0.6.0"
 
 [package.extras]
@@ -3017,39 +3079,39 @@ instruments = ["transformers"]
 
 [[package]]
 name = "opentelemetry-instrumentation-urllib"
-version = "0.62b1"
+version = "0.66b3"
 description = "OpenTelemetry urllib instrumentation"
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_urllib-0.62b1-py3-none-any.whl", hash = "sha256:e0dfb7bd614eae3b8782f795732f3f0679015dea7a0559675e9de70cabff73cb"},
-    {file = "opentelemetry_instrumentation_urllib-0.62b1.tar.gz", hash = "sha256:5e588f8e5fecfb39aad0fb8ae2d90881ca3c2429c09f272eec4a03d02a6c0de8"},
+    {file = "opentelemetry_instrumentation_urllib-0.66b3-py3-none-any.whl", hash = "sha256:5d58144a6acad3c7a7e067cc4db0035f0012637088a4181f6faf193a40817c62"},
+    {file = "opentelemetry_instrumentation_urllib-0.66b3.tar.gz", hash = "sha256:d5426e0922f84293e39f34aa57cecb0360ad4eaf53bae071360d4e296da40a77"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.12,<2.0"
-opentelemetry-instrumentation = "0.62b1"
-opentelemetry-semantic-conventions = "0.62b1"
-opentelemetry-util-http = "0.62b1"
+opentelemetry-instrumentation = "0.66b3"
+opentelemetry-semantic-conventions = "0.66b3"
+opentelemetry-util-http = "0.66b3"
 
 [[package]]
 name = "opentelemetry-instrumentation-urllib3"
-version = "0.62b1"
+version = "0.66b3"
 description = "OpenTelemetry urllib3 instrumentation"
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_urllib3-0.62b1-py3-none-any.whl", hash = "sha256:26ee1760c08628167e3e7e7599314851ee3e4282461d3cd93d26976df35217c6"},
-    {file = "opentelemetry_instrumentation_urllib3-0.62b1.tar.gz", hash = "sha256:1aff2f16292efd9b11eae5850cfb09ec5f7111ae2fe8c3ac223251ed468f13a1"},
+    {file = "opentelemetry_instrumentation_urllib3-0.66b3-py3-none-any.whl", hash = "sha256:070e51bd15b33b2d3a00ddf68350288788af39b16c9e03cf8318e3800b49dc6a"},
+    {file = "opentelemetry_instrumentation_urllib3-0.66b3.tar.gz", hash = "sha256:ab832df4b08c5c169d7efb3fb99c416ca2bf3e64d03bf0502b22d90462305ae5"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.12,<2.0"
-opentelemetry-instrumentation = "0.62b1"
-opentelemetry-semantic-conventions = "0.62b1"
-opentelemetry-util-http = "0.62b1"
+opentelemetry-instrumentation = "0.66b3"
+opentelemetry-semantic-conventions = "0.66b3"
+opentelemetry-util-http = "0.66b3"
 wrapt = ">=1.0.0,<3.0.0"
 
 [package.extras]
@@ -3057,20 +3119,20 @@ instruments = ["urllib3 (>=1.0.0,<3.0.0)"]
 
 [[package]]
 name = "opentelemetry-instrumentation-vertexai"
-version = "0.61.0"
+version = "0.63.1"
 description = "OpenTelemetry Vertex AI instrumentation"
 optional = false
 python-versions = "<4,>=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_vertexai-0.61.0-py3-none-any.whl", hash = "sha256:0066daccea8c9c061d7a9ca96376bdf2ceb575d6eb5c2d2a81ee68f2a5e9f5a6"},
-    {file = "opentelemetry_instrumentation_vertexai-0.61.0.tar.gz", hash = "sha256:cfda3e2dcc9d0c869fccf1898440f728334df52b280faddd7947da2f2514e3af"},
+    {file = "opentelemetry_instrumentation_vertexai-0.63.1-py3-none-any.whl", hash = "sha256:2454955cb9786e7c432cb9095867f90cb76af453b0e9e6c1dbfb573e9c310c7f"},
+    {file = "opentelemetry_instrumentation_vertexai-0.63.1.tar.gz", hash = "sha256:3ba6e228b23f62e772b7f1d52b5b05e14e2f8a762de2ee383fed548b94572f89"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.38.0,<2"
 opentelemetry-instrumentation = ">=0.59b0"
-opentelemetry-semantic-conventions = ">=0.59b0"
+opentelemetry-semantic-conventions = ">=0.63b1"
 opentelemetry-semantic-conventions-ai = ">=0.5.1,<0.6.0"
 
 [package.extras]
@@ -3078,20 +3140,20 @@ instruments = ["google-cloud-aiplatform"]
 
 [[package]]
 name = "opentelemetry-instrumentation-voyageai"
-version = "0.61.0"
+version = "0.63.1"
 description = "OpenTelemetry Voyage AI instrumentation"
 optional = false
 python-versions = "<4,>=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_voyageai-0.61.0-py3-none-any.whl", hash = "sha256:7f47d12e172c50362db6c8c466ce721ff71d16083e50018e69f2547ed5357146"},
-    {file = "opentelemetry_instrumentation_voyageai-0.61.0.tar.gz", hash = "sha256:3567333513f9c8e938ae7057f3ea17ca077819b70660c324f22d8cd34092f536"},
+    {file = "opentelemetry_instrumentation_voyageai-0.63.1-py3-none-any.whl", hash = "sha256:2cc140fd44de4484d857fd97857581926dc3b087da5176d9b22f0a96a9562e28"},
+    {file = "opentelemetry_instrumentation_voyageai-0.63.1.tar.gz", hash = "sha256:20b1c9294eebed711578432ada933233ed7deb0181960a556ffe93843321f270"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.38.0,<2"
 opentelemetry-instrumentation = ">=0.59b0"
-opentelemetry-semantic-conventions = ">=0.59b0"
+opentelemetry-semantic-conventions = ">=0.63b1"
 opentelemetry-semantic-conventions-ai = ">=0.5.1,<0.6.0"
 
 [package.extras]
@@ -3099,20 +3161,20 @@ instruments = ["voyageai"]
 
 [[package]]
 name = "opentelemetry-instrumentation-watsonx"
-version = "0.61.0"
+version = "0.63.1"
 description = "OpenTelemetry IBM Watsonx Instrumentation"
 optional = false
 python-versions = "<4,>=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_watsonx-0.61.0-py3-none-any.whl", hash = "sha256:56c618a2483d88aef451920711bc596e88ed37ef8984b9cea3f0838ec4dda5f3"},
-    {file = "opentelemetry_instrumentation_watsonx-0.61.0.tar.gz", hash = "sha256:ae819e4fe21ac146d7bfd22afb4d403b85599c8a0370922021a68961503ef4c0"},
+    {file = "opentelemetry_instrumentation_watsonx-0.63.1-py3-none-any.whl", hash = "sha256:e793a76540ffc80151a342223a477cbd8983db77274ecd42d8ff57e60f0e9680"},
+    {file = "opentelemetry_instrumentation_watsonx-0.63.1.tar.gz", hash = "sha256:fbd780d96e9eaf649e939670f515d987ffb67d41e616d3d4abcd39932034f666"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.38.0,<2"
 opentelemetry-instrumentation = ">=0.59b0"
-opentelemetry-semantic-conventions = ">=0.59b0"
+opentelemetry-semantic-conventions = ">=0.63b1"
 opentelemetry-semantic-conventions-ai = ">=0.5.1,<0.6.0"
 
 [package.extras]
@@ -3120,20 +3182,20 @@ instruments = ["ibm-watson-machine-learning"]
 
 [[package]]
 name = "opentelemetry-instrumentation-weaviate"
-version = "0.61.0"
+version = "0.63.1"
 description = "OpenTelemetry Weaviate instrumentation"
 optional = false
 python-versions = "<4,>=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_weaviate-0.61.0-py3-none-any.whl", hash = "sha256:6ccdc4326f75021b51692e7d6412838127d389a41485291d524c4546b4a3c19c"},
-    {file = "opentelemetry_instrumentation_weaviate-0.61.0.tar.gz", hash = "sha256:9ad4db756eaf3b8d1eb25583b62f2679fe2810ecbf0841cdb7c8d4dcf219cb1e"},
+    {file = "opentelemetry_instrumentation_weaviate-0.63.1-py3-none-any.whl", hash = "sha256:d28718f8fec2c7ddef266fe121361a2358b7040d28d05ccefff728c1c30f94ee"},
+    {file = "opentelemetry_instrumentation_weaviate-0.63.1.tar.gz", hash = "sha256:6030b4b4168b607d42a81154e87c4ef839728aa469550fe009907564e836b6ce"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.38.0,<2"
 opentelemetry-instrumentation = ">=0.59b0"
-opentelemetry-semantic-conventions = ">=0.59b0"
+opentelemetry-semantic-conventions = ">=0.63b1"
 opentelemetry-semantic-conventions-ai = ">=0.5.1,<0.6.0"
 
 [package.extras]
@@ -3141,20 +3203,20 @@ instruments = ["weaviate-client"]
 
 [[package]]
 name = "opentelemetry-instrumentation-writer"
-version = "0.61.0"
+version = "0.63.1"
 description = "OpenTelemetry Writer instrumentation"
 optional = false
 python-versions = "<4,>=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_writer-0.61.0-py3-none-any.whl", hash = "sha256:d0f1bba51d02f713042db315cb30b80a9cd578375b4135d5c22c447dc9bb728f"},
-    {file = "opentelemetry_instrumentation_writer-0.61.0.tar.gz", hash = "sha256:27024b5b616a668a377677b594de7313dd1a3f48d4e9a456ccf0d1bc5adf7f53"},
+    {file = "opentelemetry_instrumentation_writer-0.63.1-py3-none-any.whl", hash = "sha256:796f483ea8443a657b143845369ce348134f4e897eb45505434424a02f798e6f"},
+    {file = "opentelemetry_instrumentation_writer-0.63.1.tar.gz", hash = "sha256:06b8e08bfc2003830026a9ac5455d3ea3ba48cac3adb49289be441a3260e8290"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.38.0,<2"
 opentelemetry-instrumentation = ">=0.59b0"
-opentelemetry-semantic-conventions = ">=0.59b0"
+opentelemetry-semantic-conventions = ">=0.63b1"
 opentelemetry-semantic-conventions-ai = ">=0.5.1,<0.6.0"
 
 [package.extras]
@@ -3162,21 +3224,21 @@ instruments = ["writer"]
 
 [[package]]
 name = "opentelemetry-instrumentation-wsgi"
-version = "0.62b1"
+version = "0.66b3"
 description = "WSGI Middleware for OpenTelemetry"
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_instrumentation_wsgi-0.62b1-py3-none-any.whl", hash = "sha256:a2df11de0113f504043e2b0fa0288238a93ee49ff607bd5100cb2d3a75bc771f"},
-    {file = "opentelemetry_instrumentation_wsgi-0.62b1.tar.gz", hash = "sha256:02a364fd9c940a46b19c825c5bfe386b007d5292ef91573894164836953fe831"},
+    {file = "opentelemetry_instrumentation_wsgi-0.66b3-py3-none-any.whl", hash = "sha256:485907a02836c23163311107544069f0f3aa89805a918670fd6a2f54f7a6996c"},
+    {file = "opentelemetry_instrumentation_wsgi-0.66b3.tar.gz", hash = "sha256:829ec87ab46bd36da4cab51eb1bb1fb7878becd1bd05dd4d56acdf2872ccc917"},
 ]
 
 [package.dependencies]
 opentelemetry-api = ">=1.12,<2.0"
-opentelemetry-instrumentation = "0.62b1"
-opentelemetry-semantic-conventions = "0.62b1"
-opentelemetry-util-http = "0.62b1"
+opentelemetry-instrumentation = "0.66b3"
+opentelemetry-semantic-conventions = "0.66b3"
+opentelemetry-util-http = "0.66b3"
 
 [[package]]
 name = "opentelemetry-propagator-aws-xray"
@@ -3195,53 +3257,53 @@ opentelemetry-api = ">=1.12,<2.0"
 
 [[package]]
 name = "opentelemetry-proto"
-version = "1.41.1"
+version = "1.45.3"
 description = "OpenTelemetry Python Proto"
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_proto-1.41.1-py3-none-any.whl", hash = "sha256:0496713b804d127a4147e32849fbaf5683fac8ee98550e8e7679cd706c289720"},
-    {file = "opentelemetry_proto-1.41.1.tar.gz", hash = "sha256:4b9d2eb631237ea43b80e16c073af438554e32bc7e9e3f8ca4a9582f900020e5"},
+    {file = "opentelemetry_proto-1.45.3-py3-none-any.whl", hash = "sha256:2d73eba02afff4d353d07b6c185762cdbf7af8376dd9a6674296e32a9992e6d2"},
+    {file = "opentelemetry_proto-1.45.3.tar.gz", hash = "sha256:5dcb9235a521ad06cdcf0931aa4c2bd51e620967925b567311a92180b79c9b49"},
 ]
 
 [package.dependencies]
-protobuf = ">=5.0,<7.0"
+protobuf = ">=5.0,<8.0"
 
 [[package]]
 name = "opentelemetry-sdk"
-version = "1.41.1"
+version = "1.45.3"
 description = "OpenTelemetry Python SDK"
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_sdk-1.41.1-py3-none-any.whl", hash = "sha256:edee379c126c1bce952b0c812b48fe8ff35b30df0eecf17e98afa4d598b7d85d"},
-    {file = "opentelemetry_sdk-1.41.1.tar.gz", hash = "sha256:724b615e1215b5aeacda0abb8a6a8922c9a1853068948bd0bd225a56d0c792e6"},
+    {file = "opentelemetry_sdk-1.45.3-py3-none-any.whl", hash = "sha256:0d6b4bbcdbc9ef2c1bda5dfcbdd7a57e9a7d2ed36318e31ac7df48bfb46f235d"},
+    {file = "opentelemetry_sdk-1.45.3.tar.gz", hash = "sha256:59c446f0e5468b6b009abc6b256514a19fab8f1e57c876b21f7576392979c37e"},
 ]
 
 [package.dependencies]
-opentelemetry-api = "1.41.1"
-opentelemetry-semantic-conventions = "0.62b1"
+opentelemetry-api = "1.45.3"
+opentelemetry-semantic-conventions = "0.66b3"
 typing-extensions = ">=4.5.0"
 
 [package.extras]
-file-configuration = ["jsonschema (>=4.0)", "pyyaml (>=6.0)"]
+file-configuration = ["opentelemetry-configuration (==0.66b3)"]
 
 [[package]]
 name = "opentelemetry-semantic-conventions"
-version = "0.62b1"
+version = "0.66b3"
 description = "OpenTelemetry Semantic Conventions"
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_semantic_conventions-0.62b1-py3-none-any.whl", hash = "sha256:cf506938103d331fbb78eded0d9788095f7fd59016f2bda813c3324e5a74a93c"},
-    {file = "opentelemetry_semantic_conventions-0.62b1.tar.gz", hash = "sha256:c5cc6e04a7f8c7cdd30be2ed81499fa4e75bfbd52c9cb70d40af1f9cd3619802"},
+    {file = "opentelemetry_semantic_conventions-0.66b3-py3-none-any.whl", hash = "sha256:49efda5c92de23ea4e4b52307ec920eebbcab5b77a1b036321371f5a6f75f005"},
+    {file = "opentelemetry_semantic_conventions-0.66b3.tar.gz", hash = "sha256:4577d01d9310ac84eba75eee1a5d8ed8ba98c5381606b5eed8d463a095971fb1"},
 ]
 
 [package.dependencies]
-opentelemetry-api = "1.41.1"
+opentelemetry-api = "1.45.3"
 typing-extensions = ">=4.5.0"
 
 [[package]]
@@ -3262,14 +3324,14 @@ opentelemetry-semantic-conventions = ">=0.59b0"
 
 [[package]]
 name = "opentelemetry-util-http"
-version = "0.62b1"
+version = "0.66b3"
 description = "Web util for OpenTelemetry"
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_util_http-0.62b1-py3-none-any.whl", hash = "sha256:c57e8a6c19fc422c288e6074e882f506f85030b69b7376182f74f9257b9261f0"},
-    {file = "opentelemetry_util_http-0.62b1.tar.gz", hash = "sha256:adf6facbb89aef8f8bc566e2f04624942ba08a7b678b3479a91051a8f4dc70a3"},
+    {file = "opentelemetry_util_http-0.66b3-py3-none-any.whl", hash = "sha256:cc8ac5b422e1f4d999b97818f5c3a7818735a6bc1010c53279cdc2bfd835a62c"},
+    {file = "opentelemetry_util_http-0.66b3.tar.gz", hash = "sha256:c5ae22cea7c05784cd903b2fabc51e8b2c7d7dea96dc5c1def8976e42d3d1326"},
 ]
 
 [[package]]
@@ -3964,21 +4026,22 @@ files = [
 
 [[package]]
 name = "traceloop-sdk"
-version = "0.60.0"
+version = "0.63.1"
 description = "Traceloop Software Development Kit (SDK) for Python"
 optional = false
 python-versions = "<4,>=3.10"
 groups = ["main"]
 files = [
-    {file = "traceloop_sdk-0.60.0-py3-none-any.whl", hash = "sha256:8d242feee537a783331211e0fbaa92cbd2ef4c08ac1dd8e8eecb4e2ef414ddba"},
-    {file = "traceloop_sdk-0.60.0.tar.gz", hash = "sha256:f7a36307b38132aa5185b8bdc985a6f1d16b2b969705249612223e6524741e5c"},
+    {file = "traceloop_sdk-0.63.1-py3-none-any.whl", hash = "sha256:d7eee0522fdcb6c724abd2a47c30eb47a325551d8f4b490ab817bc83e10560fd"},
+    {file = "traceloop_sdk-0.63.1.tar.gz", hash = "sha256:775504eaad85372c8bcbda730f6982917c3541dbd1a0fbe4a05e04fce54d9393"},
 ]
 
 [package.dependencies]
 aiohttp = ">=3.11.11,<4"
 colorama = ">=0.4.6,<0.5.0"
-cuid = ">=0.4,<0.5"
+cuid2 = ">=2.0.1,<3"
 deprecated = ">=1.2.14,<2"
+httpx = ">=0.23.0,<1"
 jinja2 = ">=3.1.5,<4"
 opentelemetry-api = ">=1.38.0,<2"
 opentelemetry-exporter-otlp-proto-grpc = ">=1.38.0,<2"
@@ -3995,6 +4058,7 @@ opentelemetry-instrumentation-groq = "*"
 opentelemetry-instrumentation-haystack = "*"
 opentelemetry-instrumentation-lancedb = "*"
 opentelemetry-instrumentation-langchain = "*"
+opentelemetry-instrumentation-litellm = "*"
 opentelemetry-instrumentation-llamaindex = "*"
 opentelemetry-instrumentation-logging = ">=0.59b0"
 opentelemetry-instrumentation-marqo = "*"
@@ -4023,6 +4087,7 @@ opentelemetry-instrumentation-writer = "*"
 opentelemetry-sdk = ">=1.38.0,<2"
 opentelemetry-semantic-conventions-ai = ">=0.5.1,<0.6.0"
 pydantic = ">=1"
+requests = ">=2.31.0,<3"
 tenacity = ">=8.2.3,<10.0"
 
 [package.extras]
@@ -4108,91 +4173,93 @@ files = [
 
 [[package]]
 name = "wrapt"
-version = "1.17.2"
+version = "1.17.3"
 description = "Module for decorators, wrappers and monkey patching."
 optional = false
 python-versions = ">=3.8"
 groups = ["main"]
 files = [
-    {file = "wrapt-1.17.2-cp310-cp310-macosx_10_9_universal2.whl", hash = "sha256:3d57c572081fed831ad2d26fd430d565b76aa277ed1d30ff4d40670b1c0dd984"},
-    {file = "wrapt-1.17.2-cp310-cp310-macosx_10_9_x86_64.whl", hash = "sha256:b5e251054542ae57ac7f3fba5d10bfff615b6c2fb09abeb37d2f1463f841ae22"},
-    {file = "wrapt-1.17.2-cp310-cp310-macosx_11_0_arm64.whl", hash = "sha256:80dd7db6a7cb57ffbc279c4394246414ec99537ae81ffd702443335a61dbf3a7"},
-    {file = "wrapt-1.17.2-cp310-cp310-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:0a6e821770cf99cc586d33833b2ff32faebdbe886bd6322395606cf55153246c"},
-    {file = "wrapt-1.17.2-cp310-cp310-manylinux_2_5_i686.manylinux1_i686.manylinux_2_17_i686.manylinux2014_i686.whl", hash = "sha256:b60fb58b90c6d63779cb0c0c54eeb38941bae3ecf7a73c764c52c88c2dcb9d72"},
-    {file = "wrapt-1.17.2-cp310-cp310-manylinux_2_5_x86_64.manylinux1_x86_64.manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:b870b5df5b71d8c3359d21be8f0d6c485fa0ebdb6477dda51a1ea54a9b558061"},
-    {file = "wrapt-1.17.2-cp310-cp310-musllinux_1_2_aarch64.whl", hash = "sha256:4011d137b9955791f9084749cba9a367c68d50ab8d11d64c50ba1688c9b457f2"},
-    {file = "wrapt-1.17.2-cp310-cp310-musllinux_1_2_i686.whl", hash = "sha256:1473400e5b2733e58b396a04eb7f35f541e1fb976d0c0724d0223dd607e0f74c"},
-    {file = "wrapt-1.17.2-cp310-cp310-musllinux_1_2_x86_64.whl", hash = "sha256:3cedbfa9c940fdad3e6e941db7138e26ce8aad38ab5fe9dcfadfed9db7a54e62"},
-    {file = "wrapt-1.17.2-cp310-cp310-win32.whl", hash = "sha256:582530701bff1dec6779efa00c516496968edd851fba224fbd86e46cc6b73563"},
-    {file = "wrapt-1.17.2-cp310-cp310-win_amd64.whl", hash = "sha256:58705da316756681ad3c9c73fd15499aa4d8c69f9fd38dc8a35e06c12468582f"},
-    {file = "wrapt-1.17.2-cp311-cp311-macosx_10_9_universal2.whl", hash = "sha256:ff04ef6eec3eee8a5efef2401495967a916feaa353643defcc03fc74fe213b58"},
-    {file = "wrapt-1.17.2-cp311-cp311-macosx_10_9_x86_64.whl", hash = "sha256:4db983e7bca53819efdbd64590ee96c9213894272c776966ca6306b73e4affda"},
-    {file = "wrapt-1.17.2-cp311-cp311-macosx_11_0_arm64.whl", hash = "sha256:9abc77a4ce4c6f2a3168ff34b1da9b0f311a8f1cfd694ec96b0603dff1c79438"},
-    {file = "wrapt-1.17.2-cp311-cp311-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:0b929ac182f5ace000d459c59c2c9c33047e20e935f8e39371fa6e3b85d56f4a"},
-    {file = "wrapt-1.17.2-cp311-cp311-manylinux_2_5_i686.manylinux1_i686.manylinux_2_17_i686.manylinux2014_i686.whl", hash = "sha256:f09b286faeff3c750a879d336fb6d8713206fc97af3adc14def0cdd349df6000"},
-    {file = "wrapt-1.17.2-cp311-cp311-manylinux_2_5_x86_64.manylinux1_x86_64.manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:1a7ed2d9d039bd41e889f6fb9364554052ca21ce823580f6a07c4ec245c1f5d6"},
-    {file = "wrapt-1.17.2-cp311-cp311-musllinux_1_2_aarch64.whl", hash = "sha256:129a150f5c445165ff941fc02ee27df65940fcb8a22a61828b1853c98763a64b"},
-    {file = "wrapt-1.17.2-cp311-cp311-musllinux_1_2_i686.whl", hash = "sha256:1fb5699e4464afe5c7e65fa51d4f99e0b2eadcc176e4aa33600a3df7801d6662"},
-    {file = "wrapt-1.17.2-cp311-cp311-musllinux_1_2_x86_64.whl", hash = "sha256:9a2bce789a5ea90e51a02dfcc39e31b7f1e662bc3317979aa7e5538e3a034f72"},
-    {file = "wrapt-1.17.2-cp311-cp311-win32.whl", hash = "sha256:4afd5814270fdf6380616b321fd31435a462019d834f83c8611a0ce7484c7317"},
-    {file = "wrapt-1.17.2-cp311-cp311-win_amd64.whl", hash = "sha256:acc130bc0375999da18e3d19e5a86403667ac0c4042a094fefb7eec8ebac7cf3"},
-    {file = "wrapt-1.17.2-cp312-cp312-macosx_10_13_universal2.whl", hash = "sha256:d5e2439eecc762cd85e7bd37161d4714aa03a33c5ba884e26c81559817ca0925"},
-    {file = "wrapt-1.17.2-cp312-cp312-macosx_10_13_x86_64.whl", hash = "sha256:3fc7cb4c1c744f8c05cd5f9438a3caa6ab94ce8344e952d7c45a8ed59dd88392"},
-    {file = "wrapt-1.17.2-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:8fdbdb757d5390f7c675e558fd3186d590973244fab0c5fe63d373ade3e99d40"},
-    {file = "wrapt-1.17.2-cp312-cp312-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:5bb1d0dbf99411f3d871deb6faa9aabb9d4e744d67dcaaa05399af89d847a91d"},
-    {file = "wrapt-1.17.2-cp312-cp312-manylinux_2_5_i686.manylinux1_i686.manylinux_2_17_i686.manylinux2014_i686.whl", hash = "sha256:d18a4865f46b8579d44e4fe1e2bcbc6472ad83d98e22a26c963d46e4c125ef0b"},
-    {file = "wrapt-1.17.2-cp312-cp312-manylinux_2_5_x86_64.manylinux1_x86_64.manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:bc570b5f14a79734437cb7b0500376b6b791153314986074486e0b0fa8d71d98"},
-    {file = "wrapt-1.17.2-cp312-cp312-musllinux_1_2_aarch64.whl", hash = "sha256:6d9187b01bebc3875bac9b087948a2bccefe464a7d8f627cf6e48b1bbae30f82"},
-    {file = "wrapt-1.17.2-cp312-cp312-musllinux_1_2_i686.whl", hash = "sha256:9e8659775f1adf02eb1e6f109751268e493c73716ca5761f8acb695e52a756ae"},
-    {file = "wrapt-1.17.2-cp312-cp312-musllinux_1_2_x86_64.whl", hash = "sha256:e8b2816ebef96d83657b56306152a93909a83f23994f4b30ad4573b00bd11bb9"},
-    {file = "wrapt-1.17.2-cp312-cp312-win32.whl", hash = "sha256:468090021f391fe0056ad3e807e3d9034e0fd01adcd3bdfba977b6fdf4213ea9"},
-    {file = "wrapt-1.17.2-cp312-cp312-win_amd64.whl", hash = "sha256:ec89ed91f2fa8e3f52ae53cd3cf640d6feff92ba90d62236a81e4e563ac0e991"},
-    {file = "wrapt-1.17.2-cp313-cp313-macosx_10_13_universal2.whl", hash = "sha256:6ed6ffac43aecfe6d86ec5b74b06a5be33d5bb9243d055141e8cabb12aa08125"},
-    {file = "wrapt-1.17.2-cp313-cp313-macosx_10_13_x86_64.whl", hash = "sha256:35621ae4c00e056adb0009f8e86e28eb4a41a4bfa8f9bfa9fca7d343fe94f998"},
-    {file = "wrapt-1.17.2-cp313-cp313-macosx_11_0_arm64.whl", hash = "sha256:a604bf7a053f8362d27eb9fefd2097f82600b856d5abe996d623babd067b1ab5"},
-    {file = "wrapt-1.17.2-cp313-cp313-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:5cbabee4f083b6b4cd282f5b817a867cf0b1028c54d445b7ec7cfe6505057cf8"},
-    {file = "wrapt-1.17.2-cp313-cp313-manylinux_2_5_i686.manylinux1_i686.manylinux_2_17_i686.manylinux2014_i686.whl", hash = "sha256:49703ce2ddc220df165bd2962f8e03b84c89fee2d65e1c24a7defff6f988f4d6"},
-    {file = "wrapt-1.17.2-cp313-cp313-manylinux_2_5_x86_64.manylinux1_x86_64.manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:8112e52c5822fc4253f3901b676c55ddf288614dc7011634e2719718eaa187dc"},
-    {file = "wrapt-1.17.2-cp313-cp313-musllinux_1_2_aarch64.whl", hash = "sha256:9fee687dce376205d9a494e9c121e27183b2a3df18037f89d69bd7b35bcf59e2"},
-    {file = "wrapt-1.17.2-cp313-cp313-musllinux_1_2_i686.whl", hash = "sha256:18983c537e04d11cf027fbb60a1e8dfd5190e2b60cc27bc0808e653e7b218d1b"},
-    {file = "wrapt-1.17.2-cp313-cp313-musllinux_1_2_x86_64.whl", hash = "sha256:703919b1633412ab54bcf920ab388735832fdcb9f9a00ae49387f0fe67dad504"},
-    {file = "wrapt-1.17.2-cp313-cp313-win32.whl", hash = "sha256:abbb9e76177c35d4e8568e58650aa6926040d6a9f6f03435b7a522bf1c487f9a"},
-    {file = "wrapt-1.17.2-cp313-cp313-win_amd64.whl", hash = "sha256:69606d7bb691b50a4240ce6b22ebb319c1cfb164e5f6569835058196e0f3a845"},
-    {file = "wrapt-1.17.2-cp313-cp313t-macosx_10_13_universal2.whl", hash = "sha256:4a721d3c943dae44f8e243b380cb645a709ba5bd35d3ad27bc2ed947e9c68192"},
-    {file = "wrapt-1.17.2-cp313-cp313t-macosx_10_13_x86_64.whl", hash = "sha256:766d8bbefcb9e00c3ac3b000d9acc51f1b399513f44d77dfe0eb026ad7c9a19b"},
-    {file = "wrapt-1.17.2-cp313-cp313t-macosx_11_0_arm64.whl", hash = "sha256:e496a8ce2c256da1eb98bd15803a79bee00fc351f5dfb9ea82594a3f058309e0"},
-    {file = "wrapt-1.17.2-cp313-cp313t-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:40d615e4fe22f4ad3528448c193b218e077656ca9ccb22ce2cb20db730f8d306"},
-    {file = "wrapt-1.17.2-cp313-cp313t-manylinux_2_5_i686.manylinux1_i686.manylinux_2_17_i686.manylinux2014_i686.whl", hash = "sha256:a5aaeff38654462bc4b09023918b7f21790efb807f54c000a39d41d69cf552cb"},
-    {file = "wrapt-1.17.2-cp313-cp313t-manylinux_2_5_x86_64.manylinux1_x86_64.manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:9a7d15bbd2bc99e92e39f49a04653062ee6085c0e18b3b7512a4f2fe91f2d681"},
-    {file = "wrapt-1.17.2-cp313-cp313t-musllinux_1_2_aarch64.whl", hash = "sha256:e3890b508a23299083e065f435a492b5435eba6e304a7114d2f919d400888cc6"},
-    {file = "wrapt-1.17.2-cp313-cp313t-musllinux_1_2_i686.whl", hash = "sha256:8c8b293cd65ad716d13d8dd3624e42e5a19cc2a2f1acc74b30c2c13f15cb61a6"},
-    {file = "wrapt-1.17.2-cp313-cp313t-musllinux_1_2_x86_64.whl", hash = "sha256:4c82b8785d98cdd9fed4cac84d765d234ed3251bd6afe34cb7ac523cb93e8b4f"},
-    {file = "wrapt-1.17.2-cp313-cp313t-win32.whl", hash = "sha256:13e6afb7fe71fe7485a4550a8844cc9ffbe263c0f1a1eea569bc7091d4898555"},
-    {file = "wrapt-1.17.2-cp313-cp313t-win_amd64.whl", hash = "sha256:eaf675418ed6b3b31c7a989fd007fa7c3be66ce14e5c3b27336383604c9da85c"},
-    {file = "wrapt-1.17.2-cp38-cp38-macosx_10_9_universal2.whl", hash = "sha256:5c803c401ea1c1c18de70a06a6f79fcc9c5acfc79133e9869e730ad7f8ad8ef9"},
-    {file = "wrapt-1.17.2-cp38-cp38-macosx_10_9_x86_64.whl", hash = "sha256:f917c1180fdb8623c2b75a99192f4025e412597c50b2ac870f156de8fb101119"},
-    {file = "wrapt-1.17.2-cp38-cp38-macosx_11_0_arm64.whl", hash = "sha256:ecc840861360ba9d176d413a5489b9a0aff6d6303d7e733e2c4623cfa26904a6"},
-    {file = "wrapt-1.17.2-cp38-cp38-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:bb87745b2e6dc56361bfde481d5a378dc314b252a98d7dd19a651a3fa58f24a9"},
-    {file = "wrapt-1.17.2-cp38-cp38-manylinux_2_5_i686.manylinux1_i686.manylinux_2_17_i686.manylinux2014_i686.whl", hash = "sha256:58455b79ec2661c3600e65c0a716955adc2410f7383755d537584b0de41b1d8a"},
-    {file = "wrapt-1.17.2-cp38-cp38-manylinux_2_5_x86_64.manylinux1_x86_64.manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:b4e42a40a5e164cbfdb7b386c966a588b1047558a990981ace551ed7e12ca9c2"},
-    {file = "wrapt-1.17.2-cp38-cp38-musllinux_1_2_aarch64.whl", hash = "sha256:91bd7d1773e64019f9288b7a5101f3ae50d3d8e6b1de7edee9c2ccc1d32f0c0a"},
-    {file = "wrapt-1.17.2-cp38-cp38-musllinux_1_2_i686.whl", hash = "sha256:bb90fb8bda722a1b9d48ac1e6c38f923ea757b3baf8ebd0c82e09c5c1a0e7a04"},
-    {file = "wrapt-1.17.2-cp38-cp38-musllinux_1_2_x86_64.whl", hash = "sha256:08e7ce672e35efa54c5024936e559469436f8b8096253404faeb54d2a878416f"},
-    {file = "wrapt-1.17.2-cp38-cp38-win32.whl", hash = "sha256:410a92fefd2e0e10d26210e1dfb4a876ddaf8439ef60d6434f21ef8d87efc5b7"},
-    {file = "wrapt-1.17.2-cp38-cp38-win_amd64.whl", hash = "sha256:95c658736ec15602da0ed73f312d410117723914a5c91a14ee4cdd72f1d790b3"},
-    {file = "wrapt-1.17.2-cp39-cp39-macosx_10_9_universal2.whl", hash = "sha256:99039fa9e6306880572915728d7f6c24a86ec57b0a83f6b2491e1d8ab0235b9a"},
-    {file = "wrapt-1.17.2-cp39-cp39-macosx_10_9_x86_64.whl", hash = "sha256:2696993ee1eebd20b8e4ee4356483c4cb696066ddc24bd70bcbb80fa56ff9061"},
-    {file = "wrapt-1.17.2-cp39-cp39-macosx_11_0_arm64.whl", hash = "sha256:612dff5db80beef9e649c6d803a8d50c409082f1fedc9dbcdfde2983b2025b82"},
-    {file = "wrapt-1.17.2-cp39-cp39-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:62c2caa1585c82b3f7a7ab56afef7b3602021d6da34fbc1cf234ff139fed3cd9"},
-    {file = "wrapt-1.17.2-cp39-cp39-manylinux_2_5_i686.manylinux1_i686.manylinux_2_17_i686.manylinux2014_i686.whl", hash = "sha256:c958bcfd59bacc2d0249dcfe575e71da54f9dcf4a8bdf89c4cb9a68a1170d73f"},
-    {file = "wrapt-1.17.2-cp39-cp39-manylinux_2_5_x86_64.manylinux1_x86_64.manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:fc78a84e2dfbc27afe4b2bd7c80c8db9bca75cc5b85df52bfe634596a1da846b"},
-    {file = "wrapt-1.17.2-cp39-cp39-musllinux_1_2_aarch64.whl", hash = "sha256:ba0f0eb61ef00ea10e00eb53a9129501f52385c44853dbd6c4ad3f403603083f"},
-    {file = "wrapt-1.17.2-cp39-cp39-musllinux_1_2_i686.whl", hash = "sha256:1e1fe0e6ab7775fd842bc39e86f6dcfc4507ab0ffe206093e76d61cde37225c8"},
-    {file = "wrapt-1.17.2-cp39-cp39-musllinux_1_2_x86_64.whl", hash = "sha256:c86563182421896d73858e08e1db93afdd2b947a70064b813d515d66549e15f9"},
-    {file = "wrapt-1.17.2-cp39-cp39-win32.whl", hash = "sha256:f393cda562f79828f38a819f4788641ac7c4085f30f1ce1a68672baa686482bb"},
-    {file = "wrapt-1.17.2-cp39-cp39-win_amd64.whl", hash = "sha256:36ccae62f64235cf8ddb682073a60519426fdd4725524ae38874adf72b5f2aeb"},
-    {file = "wrapt-1.17.2-py3-none-any.whl", hash = "sha256:b18f2d1533a71f069c7f82d524a52599053d4c7166e9dd374ae2136b7f40f7c8"},
-    {file = "wrapt-1.17.2.tar.gz", hash = "sha256:41388e9d4d1522446fe79d3213196bd9e3b301a336965b9e27ca2788ebd122f3"},
+    {file = "wrapt-1.17.3-cp310-cp310-macosx_10_9_universal2.whl", hash = "sha256:88bbae4d40d5a46142e70d58bf664a89b6b4befaea7b2ecc14e03cedb8e06c04"},
+    {file = "wrapt-1.17.3-cp310-cp310-macosx_10_9_x86_64.whl", hash = "sha256:e6b13af258d6a9ad602d57d889f83b9d5543acd471eee12eb51f5b01f8eb1bc2"},
+    {file = "wrapt-1.17.3-cp310-cp310-macosx_11_0_arm64.whl", hash = "sha256:fd341868a4b6714a5962c1af0bd44f7c404ef78720c7de4892901e540417111c"},
+    {file = "wrapt-1.17.3-cp310-cp310-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl", hash = "sha256:f9b2601381be482f70e5d1051a5965c25fb3625455a2bf520b5a077b22afb775"},
+    {file = "wrapt-1.17.3-cp310-cp310-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:343e44b2a8e60e06a7e0d29c1671a0d9951f59174f3709962b5143f60a2a98bd"},
+    {file = "wrapt-1.17.3-cp310-cp310-musllinux_1_2_aarch64.whl", hash = "sha256:33486899acd2d7d3066156b03465b949da3fd41a5da6e394ec49d271baefcf05"},
+    {file = "wrapt-1.17.3-cp310-cp310-musllinux_1_2_x86_64.whl", hash = "sha256:e6f40a8aa5a92f150bdb3e1c44b7e98fb7113955b2e5394122fa5532fec4b418"},
+    {file = "wrapt-1.17.3-cp310-cp310-win32.whl", hash = "sha256:a36692b8491d30a8c75f1dfee65bef119d6f39ea84ee04d9f9311f83c5ad9390"},
+    {file = "wrapt-1.17.3-cp310-cp310-win_amd64.whl", hash = "sha256:afd964fd43b10c12213574db492cb8f73b2f0826c8df07a68288f8f19af2ebe6"},
+    {file = "wrapt-1.17.3-cp310-cp310-win_arm64.whl", hash = "sha256:af338aa93554be859173c39c85243970dc6a289fa907402289eeae7543e1ae18"},
+    {file = "wrapt-1.17.3-cp311-cp311-macosx_10_9_universal2.whl", hash = "sha256:273a736c4645e63ac582c60a56b0acb529ef07f78e08dc6bfadf6a46b19c0da7"},
+    {file = "wrapt-1.17.3-cp311-cp311-macosx_10_9_x86_64.whl", hash = "sha256:5531d911795e3f935a9c23eb1c8c03c211661a5060aab167065896bbf62a5f85"},
+    {file = "wrapt-1.17.3-cp311-cp311-macosx_11_0_arm64.whl", hash = "sha256:0610b46293c59a3adbae3dee552b648b984176f8562ee0dba099a56cfbe4df1f"},
+    {file = "wrapt-1.17.3-cp311-cp311-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl", hash = "sha256:b32888aad8b6e68f83a8fdccbf3165f5469702a7544472bdf41f582970ed3311"},
+    {file = "wrapt-1.17.3-cp311-cp311-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:8cccf4f81371f257440c88faed6b74f1053eef90807b77e31ca057b2db74edb1"},
+    {file = "wrapt-1.17.3-cp311-cp311-musllinux_1_2_aarch64.whl", hash = "sha256:d8a210b158a34164de8bb68b0e7780041a903d7b00c87e906fb69928bf7890d5"},
+    {file = "wrapt-1.17.3-cp311-cp311-musllinux_1_2_x86_64.whl", hash = "sha256:79573c24a46ce11aab457b472efd8d125e5a51da2d1d24387666cd85f54c05b2"},
+    {file = "wrapt-1.17.3-cp311-cp311-win32.whl", hash = "sha256:c31eebe420a9a5d2887b13000b043ff6ca27c452a9a22fa71f35f118e8d4bf89"},
+    {file = "wrapt-1.17.3-cp311-cp311-win_amd64.whl", hash = "sha256:0b1831115c97f0663cb77aa27d381237e73ad4f721391a9bfb2fe8bc25fa6e77"},
+    {file = "wrapt-1.17.3-cp311-cp311-win_arm64.whl", hash = "sha256:5a7b3c1ee8265eb4c8f1b7d29943f195c00673f5ab60c192eba2d4a7eae5f46a"},
+    {file = "wrapt-1.17.3-cp312-cp312-macosx_10_13_universal2.whl", hash = "sha256:ab232e7fdb44cdfbf55fc3afa31bcdb0d8980b9b95c38b6405df2acb672af0e0"},
+    {file = "wrapt-1.17.3-cp312-cp312-macosx_10_13_x86_64.whl", hash = "sha256:9baa544e6acc91130e926e8c802a17f3b16fbea0fd441b5a60f5cf2cc5c3deba"},
+    {file = "wrapt-1.17.3-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:6b538e31eca1a7ea4605e44f81a48aa24c4632a277431a6ed3f328835901f4fd"},
+    {file = "wrapt-1.17.3-cp312-cp312-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl", hash = "sha256:042ec3bb8f319c147b1301f2393bc19dba6e176b7da446853406d041c36c7828"},
+    {file = "wrapt-1.17.3-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:3af60380ba0b7b5aeb329bc4e402acd25bd877e98b3727b0135cb5c2efdaefe9"},
+    {file = "wrapt-1.17.3-cp312-cp312-musllinux_1_2_aarch64.whl", hash = "sha256:0b02e424deef65c9f7326d8c19220a2c9040c51dc165cddb732f16198c168396"},
+    {file = "wrapt-1.17.3-cp312-cp312-musllinux_1_2_x86_64.whl", hash = "sha256:74afa28374a3c3a11b3b5e5fca0ae03bef8450d6aa3ab3a1e2c30e3a75d023dc"},
+    {file = "wrapt-1.17.3-cp312-cp312-win32.whl", hash = "sha256:4da9f45279fff3543c371d5ababc57a0384f70be244de7759c85a7f989cb4ebe"},
+    {file = "wrapt-1.17.3-cp312-cp312-win_amd64.whl", hash = "sha256:e71d5c6ebac14875668a1e90baf2ea0ef5b7ac7918355850c0908ae82bcb297c"},
+    {file = "wrapt-1.17.3-cp312-cp312-win_arm64.whl", hash = "sha256:604d076c55e2fdd4c1c03d06dc1a31b95130010517b5019db15365ec4a405fc6"},
+    {file = "wrapt-1.17.3-cp313-cp313-macosx_10_13_universal2.whl", hash = "sha256:a47681378a0439215912ef542c45a783484d4dd82bac412b71e59cf9c0e1cea0"},
+    {file = "wrapt-1.17.3-cp313-cp313-macosx_10_13_x86_64.whl", hash = "sha256:54a30837587c6ee3cd1a4d1c2ec5d24e77984d44e2f34547e2323ddb4e22eb77"},
+    {file = "wrapt-1.17.3-cp313-cp313-macosx_11_0_arm64.whl", hash = "sha256:16ecf15d6af39246fe33e507105d67e4b81d8f8d2c6598ff7e3ca1b8a37213f7"},
+    {file = "wrapt-1.17.3-cp313-cp313-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl", hash = "sha256:6fd1ad24dc235e4ab88cda009e19bf347aabb975e44fd5c2fb22a3f6e4141277"},
+    {file = "wrapt-1.17.3-cp313-cp313-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:0ed61b7c2d49cee3c027372df5809a59d60cf1b6c2f81ee980a091f3afed6a2d"},
+    {file = "wrapt-1.17.3-cp313-cp313-musllinux_1_2_aarch64.whl", hash = "sha256:423ed5420ad5f5529db9ce89eac09c8a2f97da18eb1c870237e84c5a5c2d60aa"},
+    {file = "wrapt-1.17.3-cp313-cp313-musllinux_1_2_x86_64.whl", hash = "sha256:e01375f275f010fcbf7f643b4279896d04e571889b8a5b3f848423d91bf07050"},
+    {file = "wrapt-1.17.3-cp313-cp313-win32.whl", hash = "sha256:53e5e39ff71b3fc484df8a522c933ea2b7cdd0d5d15ae82e5b23fde87d44cbd8"},
+    {file = "wrapt-1.17.3-cp313-cp313-win_amd64.whl", hash = "sha256:1f0b2f40cf341ee8cc1a97d51ff50dddb9fcc73241b9143ec74b30fc4f44f6cb"},
+    {file = "wrapt-1.17.3-cp313-cp313-win_arm64.whl", hash = "sha256:7425ac3c54430f5fc5e7b6f41d41e704db073309acfc09305816bc6a0b26bb16"},
+    {file = "wrapt-1.17.3-cp314-cp314-macosx_10_13_universal2.whl", hash = "sha256:cf30f6e3c077c8e6a9a7809c94551203c8843e74ba0c960f4a98cd80d4665d39"},
+    {file = "wrapt-1.17.3-cp314-cp314-macosx_10_13_x86_64.whl", hash = "sha256:e228514a06843cae89621384cfe3a80418f3c04aadf8a3b14e46a7be704e4235"},
+    {file = "wrapt-1.17.3-cp314-cp314-macosx_11_0_arm64.whl", hash = "sha256:5ea5eb3c0c071862997d6f3e02af1d055f381b1d25b286b9d6644b79db77657c"},
+    {file = "wrapt-1.17.3-cp314-cp314-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl", hash = "sha256:281262213373b6d5e4bb4353bc36d1ba4084e6d6b5d242863721ef2bf2c2930b"},
+    {file = "wrapt-1.17.3-cp314-cp314-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:dc4a8d2b25efb6681ecacad42fca8859f88092d8732b170de6a5dddd80a1c8fa"},
+    {file = "wrapt-1.17.3-cp314-cp314-musllinux_1_2_aarch64.whl", hash = "sha256:373342dd05b1d07d752cecbec0c41817231f29f3a89aa8b8843f7b95992ed0c7"},
+    {file = "wrapt-1.17.3-cp314-cp314-musllinux_1_2_x86_64.whl", hash = "sha256:d40770d7c0fd5cbed9d84b2c3f2e156431a12c9a37dc6284060fb4bec0b7ffd4"},
+    {file = "wrapt-1.17.3-cp314-cp314-win32.whl", hash = "sha256:fbd3c8319de8e1dc79d346929cd71d523622da527cca14e0c1d257e31c2b8b10"},
+    {file = "wrapt-1.17.3-cp314-cp314-win_amd64.whl", hash = "sha256:e1a4120ae5705f673727d3253de3ed0e016f7cd78dc463db1b31e2463e1f3cf6"},
+    {file = "wrapt-1.17.3-cp314-cp314-win_arm64.whl", hash = "sha256:507553480670cab08a800b9463bdb881b2edeed77dc677b0a5915e6106e91a58"},
+    {file = "wrapt-1.17.3-cp314-cp314t-macosx_10_13_universal2.whl", hash = "sha256:ed7c635ae45cfbc1a7371f708727bf74690daedc49b4dba310590ca0bd28aa8a"},
+    {file = "wrapt-1.17.3-cp314-cp314t-macosx_10_13_x86_64.whl", hash = "sha256:249f88ed15503f6492a71f01442abddd73856a0032ae860de6d75ca62eed8067"},
+    {file = "wrapt-1.17.3-cp314-cp314t-macosx_11_0_arm64.whl", hash = "sha256:5a03a38adec8066d5a37bea22f2ba6bbf39fcdefbe2d91419ab864c3fb515454"},
+    {file = "wrapt-1.17.3-cp314-cp314t-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl", hash = "sha256:5d4478d72eb61c36e5b446e375bbc49ed002430d17cdec3cecb36993398e1a9e"},
+    {file = "wrapt-1.17.3-cp314-cp314t-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:223db574bb38637e8230eb14b185565023ab624474df94d2af18f1cdb625216f"},
+    {file = "wrapt-1.17.3-cp314-cp314t-musllinux_1_2_aarch64.whl", hash = "sha256:e405adefb53a435f01efa7ccdec012c016b5a1d3f35459990afc39b6be4d5056"},
+    {file = "wrapt-1.17.3-cp314-cp314t-musllinux_1_2_x86_64.whl", hash = "sha256:88547535b787a6c9ce4086917b6e1d291aa8ed914fdd3a838b3539dc95c12804"},
+    {file = "wrapt-1.17.3-cp314-cp314t-win32.whl", hash = "sha256:41b1d2bc74c2cac6f9074df52b2efbef2b30bdfe5f40cb78f8ca22963bc62977"},
+    {file = "wrapt-1.17.3-cp314-cp314t-win_amd64.whl", hash = "sha256:73d496de46cd2cdbdbcce4ae4bcdb4afb6a11234a1df9c085249d55166b95116"},
+    {file = "wrapt-1.17.3-cp314-cp314t-win_arm64.whl", hash = "sha256:f38e60678850c42461d4202739f9bf1e3a737c7ad283638251e79cc49effb6b6"},
+    {file = "wrapt-1.17.3-cp38-cp38-macosx_10_9_universal2.whl", hash = "sha256:70d86fa5197b8947a2fa70260b48e400bf2ccacdcab97bb7de47e3d1e6312225"},
+    {file = "wrapt-1.17.3-cp38-cp38-macosx_10_9_x86_64.whl", hash = "sha256:df7d30371a2accfe4013e90445f6388c570f103d61019b6b7c57e0265250072a"},
+    {file = "wrapt-1.17.3-cp38-cp38-macosx_11_0_arm64.whl", hash = "sha256:caea3e9c79d5f0d2c6d9ab96111601797ea5da8e6d0723f77eabb0d4068d2b2f"},
+    {file = "wrapt-1.17.3-cp38-cp38-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl", hash = "sha256:758895b01d546812d1f42204bd443b8c433c44d090248bf22689df673ccafe00"},
+    {file = "wrapt-1.17.3-cp38-cp38-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:02b551d101f31694fc785e58e0720ef7d9a10c4e62c1c9358ce6f63f23e30a56"},
+    {file = "wrapt-1.17.3-cp38-cp38-musllinux_1_2_aarch64.whl", hash = "sha256:656873859b3b50eeebe6db8b1455e99d90c26ab058db8e427046dbc35c3140a5"},
+    {file = "wrapt-1.17.3-cp38-cp38-musllinux_1_2_x86_64.whl", hash = "sha256:a9a2203361a6e6404f80b99234fe7fb37d1fc73487b5a78dc1aa5b97201e0f22"},
+    {file = "wrapt-1.17.3-cp38-cp38-win32.whl", hash = "sha256:55cbbc356c2842f39bcc553cf695932e8b30e30e797f961860afb308e6b1bb7c"},
+    {file = "wrapt-1.17.3-cp38-cp38-win_amd64.whl", hash = "sha256:ad85e269fe54d506b240d2d7b9f5f2057c2aa9a2ea5b32c66f8902f768117ed2"},
+    {file = "wrapt-1.17.3-cp39-cp39-macosx_10_9_universal2.whl", hash = "sha256:30ce38e66630599e1193798285706903110d4f057aab3168a34b7fdc85569afc"},
+    {file = "wrapt-1.17.3-cp39-cp39-macosx_10_9_x86_64.whl", hash = "sha256:65d1d00fbfb3ea5f20add88bbc0f815150dbbde3b026e6c24759466c8b5a9ef9"},
+    {file = "wrapt-1.17.3-cp39-cp39-macosx_11_0_arm64.whl", hash = "sha256:a7c06742645f914f26c7f1fa47b8bc4c91d222f76ee20116c43d5ef0912bba2d"},
+    {file = "wrapt-1.17.3-cp39-cp39-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl", hash = "sha256:7e18f01b0c3e4a07fe6dfdb00e29049ba17eadbc5e7609a2a3a4af83ab7d710a"},
+    {file = "wrapt-1.17.3-cp39-cp39-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:0f5f51a6466667a5a356e6381d362d259125b57f059103dd9fdc8c0cf1d14139"},
+    {file = "wrapt-1.17.3-cp39-cp39-musllinux_1_2_aarch64.whl", hash = "sha256:59923aa12d0157f6b82d686c3fd8e1166fa8cdfb3e17b42ce3b6147ff81528df"},
+    {file = "wrapt-1.17.3-cp39-cp39-musllinux_1_2_x86_64.whl", hash = "sha256:46acc57b331e0b3bcb3e1ca3b421d65637915cfcd65eb783cb2f78a511193f9b"},
+    {file = "wrapt-1.17.3-cp39-cp39-win32.whl", hash = "sha256:3e62d15d3cfa26e3d0788094de7b64efa75f3a53875cdbccdf78547aed547a81"},
+    {file = "wrapt-1.17.3-cp39-cp39-win_amd64.whl", hash = "sha256:1f23fa283f51c890eda8e34e4937079114c74b4c81d2b2f1f1d94948f5cc3d7f"},
+    {file = "wrapt-1.17.3-cp39-cp39-win_arm64.whl", hash = "sha256:24c2ed34dc222ed754247a2702b1e1e89fdbaa4016f324b4b8f1a802d4ffe87f"},
+    {file = "wrapt-1.17.3-py3-none-any.whl", hash = "sha256:7171ae35d2c33d326ac19dd8facb1e82e5fd04ef8c6c0e394d7af55a55051c22"},
+    {file = "wrapt-1.17.3.tar.gz", hash = "sha256:f66eb08feaa410fe4eebd17f2a2c8e2e46d3476e9f8c783daa8e09e0faa666d0"},
 ]
 
 [[package]]
@@ -4354,7 +4421,7 @@ version = "3.23.0"
 description = "Backport of pathlib-compatible object wrapper for zip files"
 optional = false
 python-versions = ">=3.9"
-groups = ["main", "dev"]
+groups = ["dev"]
 files = [
     {file = "zipp-3.23.0-py3-none-any.whl", hash = "sha256:071652d6115ed432f5ce1d34c336c0adfd6a884660d1e9712a256d3d3bd4b14e"},
     {file = "zipp-3.23.0.tar.gz", hash = "sha256:a07157588a12518c9d4034df3fbbee09c814741a33ff63c05fa29d26a2404166"},
@@ -4371,4 +4438,4 @@ type = ["pytest-mypy"]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.10,<4"
-content-hash = "957ffd5656960e51c3697890e450f0969546ea71af602746586ef32207b0c40d"
+content-hash = "fae0e44002440c76fdaa5c872db0148c50bcc5c9f43c63aa1902607bf9d8f816"
