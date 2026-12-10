@@ -6,7 +6,7 @@ from opentelemetry import context as otel_context
 from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor
 
 from netra.netra_logger import get_logger
-from netra.processors.span_attributes import replace_span_attributes
+from netra.processors.utils import replace_span_attributes
 
 logger = get_logger(__name__)
 

@@ -97,7 +97,6 @@ INSTRUMENT_TRIGGERS: dict[InstrumentSet, tuple[str, ...]] = {
     # Databases and caches
     InstrumentSet.ASYNCPG: ("asyncpg",),
     InstrumentSet.CASSANDRA: ("cassandra",),
-    InstrumentSet.ELASTICSEARCH: ("elasticsearch",),
     InstrumentSet.MYSQL: ("mysql.connector",),
     InstrumentSet.MYSQLCLIENT: ("MySQLdb",),
     InstrumentSet.PSYCOPG: ("psycopg",),

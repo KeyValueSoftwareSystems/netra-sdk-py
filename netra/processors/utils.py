@@ -1,4 +1,4 @@
-"""Rewrite the attributes of an ended span on every supported OpenTelemetry version."""
+"""Utilities shared by Netra's span processors."""
 
 from typing import Any, Dict, Mapping
 
