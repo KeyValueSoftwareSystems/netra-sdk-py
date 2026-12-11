@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 The format is based on Keep a Changelog and this project adheres to Semantic Versioning.
 
+## [Unreleased]
+
+### Fixed
+
+- **LangChain tracing no longer adds empty steps to agents built with `create_agent`** - The LangChain instrumentation (from traceloop) wrapped the `before_agent`, `before_model`, `after_model` and `after_agent` hooks, and their async versions, on LangChain's base `AgentMiddleware` class. LangChain adds a graph node only for the hooks a middleware overrides, and the wrapping made every middleware look as if it overrode all of them. So each middleware got a node for every hook, even the ones it never defined. An agent with 9 middlewares grew from 6 nodes to 40, and each model round cost about 20 graph steps instead of 2. Agents hit LangGraph's recursion limit (or their own step budget) after about a tenth of the rounds they managed without tracing. Netra now removes those wrappers right after the LangChain instrumentation is applied, so a traced agent has the same graph as an untraced one. The rest of the LangChain tracing is unchanged, and hooks a middleware defines are still traced as graph nodes. The only spans that go away are the `execute_task <Middleware>.<hook>` spans for hooks a middleware never defined, which did nothing.
+
 ## [1.5.0] - 2026-12-02
 
 ### Added
