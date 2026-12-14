@@ -173,7 +173,6 @@ async def async_span(data):
 - **SQLAlchemy** - SQL toolkit and Object-Relational Mapper
 - **Psycopg** - Modern PostgreSQL database adapter for Python
 - **Pymongo** - Python driver for MongoDB
-- **Elasticsearch** - Distributed, RESTful search and analytics engine
 - **Cassandra** - Distributed NoSQL database
 - **PyMSSQL** - Simple Microsoft SQL Server client
 - **MySQL Connector** - Official MySQL driver

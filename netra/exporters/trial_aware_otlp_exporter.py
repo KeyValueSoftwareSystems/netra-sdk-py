@@ -2,6 +2,7 @@ import logging
 import threading
 from typing import Any, Callable, Optional, Sequence
 
+import requests  # type: ignore[import-untyped, unused-ignore]
 from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.sdk.trace.export import (
     SpanExporter,
@@ -135,33 +136,33 @@ class ResponseInterceptor:
 class TrialAwareOTLPExporter(SpanExporter):  # type: ignore[misc]
     """Wrapper around OTLPSpanExporter that detects trial/quota blocks from backend."""
 
-    def __init__(self, wrapped_exporter: SpanExporter) -> None:
+    def __init__(self, wrapped_exporter: SpanExporter, *, session: Optional[requests.Session] = None) -> None:
         """Initialize with the exporter to wrap.
 
         Args:
             wrapped_exporter: The actual OTLPSpanExporter instance to wrap
+            session: The requests.Session passed to ``OTLPSpanExporter(session=...)``. Its responses are
+                intercepted to detect trial/quota blocks; without it, that detection is skipped.
         """
         self._exporter = wrapped_exporter
         self._interceptor: Optional[ResponseInterceptor] = None
         # OTLPSpanExporter sends synchronously inside export(), on the calling thread, so a
         # thread-local carries the last HTTP response back to export() without racing other exports.
         self._export_state = threading.local()
-        self._setup_response_interception()
+        self._setup_response_interception(session)
         _install_otel_error_filter()
 
-    def _setup_response_interception(self) -> None:
-        """Setup interception of HTTP responses from the OTLP exporter.
+    def _setup_response_interception(self, session: Optional[requests.Session]) -> None:
+        """Wrap the exporter's requests.Session to monitor responses.
 
-        This wraps the internal requests.Session to monitor responses.
+        The session is passed in rather than read from OTLPSpanExporter, which has no ``_session`` from OTel 1.45.
         """
+        if session is None:
+            logger.debug("No session given; HTTP response interception disabled")
+            return
         try:
-            # Access the internal requests.Session from OTLPSpanExporter
-            if hasattr(self._exporter, "_session") and self._exporter._session is not None:
-                session = self._exporter._session
-                self._interceptor = ResponseInterceptor(session, self._on_http_response, self._on_http_request_error)
-                logger.debug("Successfully setup HTTP response interception")
-            else:
-                logger.debug("Could not find _session on OTLPSpanExporter")
+            self._interceptor = ResponseInterceptor(session, self._on_http_response, self._on_http_request_error)
+            logger.debug("Successfully setup HTTP response interception")
         except Exception as e:
             logger.debug("Failed to setup response interception: %s", e)
 

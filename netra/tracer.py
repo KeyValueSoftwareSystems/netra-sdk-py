@@ -1,6 +1,7 @@
 import threading
 from typing import Any, Dict, FrozenSet, Optional, Set
 
+import requests  # type: ignore[import-untyped, unused-ignore]
 from opentelemetry import trace
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 from opentelemetry.sdk import trace as sdk_trace
@@ -91,12 +92,16 @@ class Tracer:
                 logger.notice(MISSING_ENDPOINT_NOTICE)
                 exporter = ConsoleSpanExporter()
             else:
+                # Netra owns the session so TrialAwareOTLPExporter can intercept responses without
+                # reaching into OTLPSpanExporter internals (its _session is gone from OTel 1.45).
+                session = requests.Session()
                 otlp_exporter = OTLPSpanExporter(
                     endpoint=self._format_endpoint(self.cfg.otlp_endpoint),
                     headers=self.cfg.headers,
+                    session=session,
                 )
                 # Wrap with TrialAwareOTLPExporter to intercept response
-                exporter = TrialAwareOTLPExporter(otlp_exporter)
+                exporter = TrialAwareOTLPExporter(otlp_exporter, session=session)
             original_exporter = exporter
             try:
                 patterns = getattr(self.cfg, "blocked_spans", None) or []
