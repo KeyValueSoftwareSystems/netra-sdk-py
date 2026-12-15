@@ -18,6 +18,8 @@ The format is based on Keep a Changelog and this project adheres to Semantic Ver
 - **SDK object content kept** - Message content such as Mistral or Cohere chunk lists is serialised as JSON instead of being dropped.
 - **LiveKit turn registry no longer grows per call** - Ended `user_turn` spans are removed from the registry.
 - **LiveKit greeting no longer becomes the trace input** - An `agent_turn` with no user message (the agent speaking first) gets no `input`, instead of one holding only the system instructions. A turn the user spoke in still reads `[system, user]`.
+- **Mistral response objects recorded** - The response id and output are read from Mistral SDK response objects, not only from dicts.
+- **Scrubbing keeps `input`/`output` valid JSON** - Sensitive values inside JSON `input`/`output` are scrubbed one by one, so the JSON stays parseable; keys inside it don't trigger key-based scrubbing.
 
 ## [1.5.1] - 2026-12-11
 

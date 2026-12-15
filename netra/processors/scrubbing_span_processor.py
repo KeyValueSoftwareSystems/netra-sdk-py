@@ -155,7 +155,10 @@ class ScrubbingSpanProcessor(SpanProcessor):  # type: ignore[misc]
         return scrubbed_value
 
     def _scrub_json_string(self, value: str) -> str:
-        """Scrub the strings inside a JSON value so it stays valid JSON; non-JSON text is scrubbed as a string.
+        """Scrub the values inside a JSON value so it stays valid JSON; non-JSON text is scrubbed as a string.
+
+        Only the values' patterns are scrubbed, as for any other string: keys inside the JSON are user data
+        (function arguments, message fields), so they don't trigger key-based scrubbing.
 
         Args:
             value: The attribute value
@@ -167,8 +170,28 @@ class ScrubbingSpanProcessor(SpanProcessor):  # type: ignore[misc]
             parsed = json.loads(value)
         except ValueError:
             return self._scrub_string_value(value)
-        _, scrubbed = self._scrub_key_value("", parsed)
-        return value if scrubbed == parsed else json.dumps(scrubbed)
+        scrubbed = self._scrub_json_values(parsed)
+        return value if scrubbed == parsed else json.dumps(scrubbed, ensure_ascii=False)
+
+    def _scrub_json_values(self, value: Any) -> Any:
+        """Recursively scrub sensitive patterns from the string and number values of parsed JSON.
+
+        Args:
+            value: The parsed JSON value
+
+        Returns:
+            The value with every matching string or number replaced
+        """
+        if isinstance(value, str):
+            return self._scrub_string_value(value)
+        if isinstance(value, dict):
+            return {key: self._scrub_json_values(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [self._scrub_json_values(item) for item in value]
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            # A number can still be a card or phone number.
+            return value if self._scrub_string_value(str(value)) == str(value) else self.scrub_replacement
+        return value
 
     def _scrub_dict_value(self, value: Dict[str, Any]) -> Dict[str, Any]:
         """Recursively scrub sensitive data from a dictionary value.
