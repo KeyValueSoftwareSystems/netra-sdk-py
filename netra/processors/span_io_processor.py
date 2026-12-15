@@ -1,5 +1,6 @@
 import json
 import re
+from contextlib import suppress
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from opentelemetry import context as otel_context
@@ -25,12 +26,27 @@ _USAGE_PROMPT_TOKENS = "gen_ai.usage.prompt_tokens"
 _USAGE_OUTPUT_TOKENS = "gen_ai.usage.output_tokens"
 _USAGE_COMPLETION_TOKENS = "gen_ai.usage.completion_tokens"
 
+# Folds are dropped in ``on_end``; this bounds the ones of spans that never end (e.g. abandoned streams).
+_MAX_PENDING_FOLDS = 10_000
+
 SetAttributeFunc = Callable[[str, Any], None]
 
 
 def _span_key(context: Any) -> Tuple[int, int]:
     """Identify a span by its trace and span ids (``SpanContext`` itself isn't hashable)."""
     return context.trace_id, context.span_id
+
+
+def _register_fold(
+    pending_folds: Dict[Tuple[int, int], Callable[[Any], None]],
+    span_key: Tuple[int, int],
+    build_folded_messages: Callable[[Any], None],
+) -> None:
+    """Register a span's folded-message writer, dropping the oldest pending one when the limit is reached."""
+    if span_key not in pending_folds and len(pending_folds) >= _MAX_PENDING_FOLDS:
+        with suppress(StopIteration, RuntimeError, KeyError):
+            del pending_folds[next(iter(pending_folds))]
+    pending_folds[span_key] = build_folded_messages
 
 
 def _build_messages(index_map: Dict[int, Dict[str, str]]) -> str:
@@ -256,7 +272,9 @@ class SpanIOProcessor(SpanProcessor):  # type: ignore[misc]
                 # into structured input/output, built in on_end. Never write the indexed key itself.
                 indexed = _INDEXED_MSG_RE.match(key)
                 if indexed:
-                    pending_folds[_span_key(span.get_span_context())] = build_folded_messages
+                    if not span.is_recording():
+                        return
+                    _register_fold(pending_folds, _span_key(span.get_span_context()), build_folded_messages)
                     kind, idx_s, field = indexed.group(1), indexed.group(2), indexed.group(3)
                     idx = int(idx_s)
                     if kind.startswith("prompt"):

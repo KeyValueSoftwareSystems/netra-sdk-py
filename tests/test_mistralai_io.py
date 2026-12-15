@@ -56,3 +56,15 @@ def test_chat_output_encodes_chunk_content_with_finish_reason(mistral):
     assert json.loads(span.attributes["output"]) == [
         {"role": "assistant", "content": json.dumps(chunks), "finish_reason": "stop"}
     ]
+
+
+def test_chat_output_from_response_object(mistral):
+    """A response object (no ``.get``) still yields its id and output."""
+    span = _span()
+    message = SimpleNamespace(role="assistant", content="Hello")
+    response = SimpleNamespace(id="r2", choices=[SimpleNamespace(finish_reason="stop", message=message)])
+
+    mistral._set_response_attributes(span, LLMRequestTypeValues.CHAT, response)
+
+    assert "r2" in span.attributes.values()
+    assert json.loads(span.attributes["output"]) == [{"role": "assistant", "content": "Hello", "finish_reason": "stop"}]

@@ -137,14 +137,16 @@ def _set_input_attributes(
 @dont_throw
 def _set_response_attributes(span: Any, llm_request_type: LLMRequestTypeValues, response: Any) -> None:
     # Handle both object and dict response formats
-    response_id = getattr(response, "id", None) or response.get("id") if hasattr(response, "get") else None
+    response_id = getattr(response, "id", None) or (response.get("id") if hasattr(response, "get") else None)
     _set_span_attribute(span, GEN_AI_RESPONSE_ID, response_id)
 
     if llm_request_type == LLMRequestTypeValues.EMBEDDING:
         return
 
     if should_send_prompts():
-        choices = getattr(response, "choices", None) or response.get("choices", []) if hasattr(response, "get") else []
+        choices = getattr(response, "choices", None) or (
+            response.get("choices", []) if hasattr(response, "get") else []
+        )
         entries = []
         for choice in choices:
             if hasattr(choice, "finish_reason"):

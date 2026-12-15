@@ -389,3 +389,26 @@ class TestScrubbingSpanProcessor:
 
         assert mock_span._attributes["input"] == "[SCRUBBED]"
         assert mock_span._attributes["output"] == clean
+
+    def test_input_json_keys_do_not_trigger_key_scrubbing(self):
+        """Keys inside JSON input are user data: only values matching a pattern are scrubbed."""
+        processor = ScrubbingSpanProcessor()
+        mock_span = Mock()
+        mock_span._attributes = {
+            "input": json.dumps(
+                {"token_count": 5, "monkey": "banana", "author": "Zoë", "contact": "user@company.com"},
+                ensure_ascii=False,
+            ),
+            "output": json.dumps({"card": 4111111111111111, "max_tokens": 256}),
+        }
+
+        processor.on_end(mock_span)
+
+        assert json.loads(mock_span._attributes["input"]) == {
+            "token_count": 5,
+            "monkey": "banana",
+            "author": "Zoë",
+            "contact": "[SCRUBBED]",
+        }
+        assert "Zoë" in mock_span._attributes["input"]
+        assert json.loads(mock_span._attributes["output"]) == {"card": "[SCRUBBED]", "max_tokens": 256}

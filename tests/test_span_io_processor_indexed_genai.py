@@ -142,3 +142,29 @@ def test_folded_tool_call_fields_become_tool_call_entries():
             "tool_call_id": "call_1",
         }
     ]
+
+
+def test_indexed_write_after_end_leaves_no_pending_fold():
+    processor = SpanIOProcessor()
+    provider = TracerProvider()
+    provider.add_span_processor(processor)
+    span = provider.get_tracer("test").start_span("third_party.chat")
+    span.set_attribute("gen_ai.prompt.0.content", "hi")
+    span.end()
+
+    span.set_attribute("gen_ai.completion.0.content", "late")
+
+    assert processor._pending_folds == {}
+
+
+def test_pending_folds_of_spans_that_never_end_are_bounded(monkeypatch):
+    monkeypatch.setattr(span_io_processor, "_MAX_PENDING_FOLDS", 2)
+    processor = SpanIOProcessor()
+    provider = TracerProvider()
+    provider.add_span_processor(processor)
+    tracer = provider.get_tracer("test")
+    spans = [tracer.start_span(f"stream.{i}") for i in range(3)]
+    for span in spans:
+        span.set_attribute("gen_ai.prompt.0.content", "hi")
+
+    assert list(processor._pending_folds) == [span_io_processor._span_key(s.get_span_context()) for s in spans[1:]]
