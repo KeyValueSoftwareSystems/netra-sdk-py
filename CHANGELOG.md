@@ -4,6 +4,23 @@ All notable changes to this project will be documented in this file.
 
 The format is based on Keep a Changelog and this project adheres to Semantic Versioning.
 
+## [1.6.0] - 2026-12-16
+
+### Added
+
+- **Python 3.14 and 3.15 are supported** - `requires-python` was `>=3.10,<3.14`, so pip on Python 3.14 or later would not install `netra-sdk`. It is now `>=3.10` with no upper bound, and the package declares the Python 3.14 and 3.15 classifiers. The lock files were re-resolved so every dependency has a release that installs on these versions. Poetry's own `python` constraint is `>=3.10,<4`, because `traceloop-sdk` declares `<4` and Poetry will not lock a wider range than a dependency's. That constraint applies only to locking and does not change the published package metadata.
+
+### Breaking changes
+
+- **The PII detection and prompt injection detection modules were removed** - These modules are no longer part of the SDK:
+  - `netra.pii` (`PIIDetector`, `RegexPIIDetector`, `PresidioPIIDetector`, `PIIDetectionResult`, `get_default_detector`)
+  - `netra.input_scanner` (`InputScanner`, `ScanResult`, `ScannerType`)
+  - `netra.scanner` (`Scanner`, `PromptInjection`)
+  - `netra.anonymizer` (`Anonymizer`, `AnonymizationResult`)
+  - `netra.exceptions` (`PIIBlockedException`, `InjectionException`)
+
+  The `presidio` extra is gone as well, so `pip install netra-sdk[presidio]` no longer installs `presidio-analyzer`, `presidio-anonymizer`, `transformers` or `stanza`. Code that imports any of these modules now fails with `ModuleNotFoundError`. None of them were exported from the top-level `netra` package, and tracing, `Netra.init()` and the other clients are unchanged. The PII and input scanning examples were removed, and the Cohere and Gemini examples no longer mask PII before calling the model.
+
 ## [1.5.1] - 2026-12-11
 
 ### Fixed
