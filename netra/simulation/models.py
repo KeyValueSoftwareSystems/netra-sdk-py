@@ -85,6 +85,22 @@ class ConversationResponse:
     next_files: list[FileData] = field(default_factory=list)
 
 
+def _validate_output_files(files: Any) -> None:
+    """Raise unless ``files`` is absent or a list of URL strings.
+
+    Netra reads ``output["files"]`` only as a list of strings (the ``{{agent_documents}}`` variable) and
+    refuses any other shape, so a mistake fails here, in the task, instead of in the middle of a run.
+    """
+    if files is None:
+        return
+    expected = 'TaskResult.output["files"] must be a list of file URL strings, e.g. ["https://..."]'
+    if not isinstance(files, (list, tuple)):
+        raise ValueError(f"{expected}; got {type(files).__name__}")
+    for index, file in enumerate(files):
+        if not isinstance(file, str):
+            raise ValueError(f"{expected}; item {index} is {type(file).__name__}")
+
+
 @dataclass(slots=True, frozen=True)
 class TaskResult:
     """Result returned from the user's task function.
@@ -114,6 +130,7 @@ class TaskResult:
             raise ValueError(f"TaskResult.output must be a dict, got {type(self.output).__name__}")
         if "message" in self.output:
             raise ValueError("TaskResult.output must not contain 'message'; pass the reply text as message")
+        _validate_output_files(self.output.get("files"))
         try:
             json.dumps(self.output)
         except (TypeError, ValueError) as exc:

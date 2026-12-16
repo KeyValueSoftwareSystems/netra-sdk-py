@@ -177,6 +177,23 @@ class TestTaskResult:
         with pytest.raises(ValueError, match="must be a dict"):
             TaskResult(message="hello", session_id="s1", output=["https://x/a.pdf"])  # type: ignore[arg-type]
 
+    @pytest.mark.parametrize(
+        "files, why",
+        [
+            ("https://x/a.pdf", "got str"),
+            ({"url": "https://x/a.pdf"}, "got dict"),
+            ([{"url": "https://x/a.pdf"}], "item 0 is dict"),
+            (["https://x/a.pdf", 3], "item 1 is int"),
+        ],
+    )
+    def test_output_rejects_malformed_files(self, files: Any, why: str) -> None:
+        with pytest.raises(ValueError, match=rf"must be a list of file URL strings.*; {why}$"):
+            TaskResult(message="hello", session_id="s1", output={"files": files})
+
+    def test_output_accepts_empty_or_absent_files(self) -> None:
+        assert TaskResult(message="hello", session_id="s1", output={"files": []}).output == {"files": []}
+        assert TaskResult(message="hello", session_id="s1", output={"other": 1}).output == {"other": 1}
+
     def test_output_rejects_non_json_values(self) -> None:
         with pytest.raises(ValueError, match="JSON-serializable"):
             TaskResult(message="hello", session_id="s1", output={"when": object()})
