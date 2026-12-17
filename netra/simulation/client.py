@@ -208,6 +208,7 @@ class SimulationHttpClient:
         turn_id: str,
         session_id: str,
         trace_id: str,
+        output: Optional[dict[str, Any]] = None,
     ) -> Optional[ConversationResponse]:
         """Send a conversation turn to the backend and get the next response.
 
@@ -216,6 +217,7 @@ class SimulationHttpClient:
             turn_id: Turn identifier.
             session_id: Session identifier.
             trace_id: Trace identifier.
+            output: Optional structured fields stored on agentResponse next to message.
 
         Returns:
             ConversationResponse with next turn info, or None on failure.
@@ -228,7 +230,7 @@ class SimulationHttpClient:
             url = URL_AGENT_RESPONSE
             payload: dict[str, Any] = {
                 "turnId": turn_id,
-                "agentResponse": {"message": message},
+                "agentResponse": {**(output or {}), "message": message},
                 "sessionId": session_id,
                 "traceId": trace_id,
             }

@@ -101,6 +101,23 @@ class BaseTask(ABC):
                     message=response.text,
                     session_id=response.session_id or session_id or "default",
                 )
+
+    Example returning structured output alongside the reply:
+        class MyReportTask(BaseTask):
+            def run(
+                self,
+                message: str,
+                session_id: Optional[str] = None,
+                files: Optional[list[ProcessedFile]] = None,
+            ) -> TaskResult:
+                response = my_agent.chat(message, session_id=session_id)
+                # Stored on the turn as agentResponse = {"message": ..., "files": [...]};
+                # "files" fills a multi-turn judge's built-in {{agent_documents}}
+                return TaskResult(
+                    message=response.text,
+                    session_id=response.session_id or session_id or "default",
+                    output={"files": response.file_urls},
+                )
     """
 
     @abstractmethod
