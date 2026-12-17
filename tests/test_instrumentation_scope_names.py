@@ -88,7 +88,7 @@ def _netra_tracer_names(library_module: str) -> set[str]:
     package_dir = Path(netra.__file__).parent.joinpath(*library_module.split(".")[1:])
     names = set()
     for path in package_dir.rglob("*.py"):
-        source = path.read_text()
+        source = path.read_text(encoding="utf-8")
         names.update(re.findall(r'^_TRACER_NAME\s*=\s*"([^"]+)"', source, re.M))
         names.update(re.findall(r'get_tracer\(\s*"([^"]+)"', source))
     return names
