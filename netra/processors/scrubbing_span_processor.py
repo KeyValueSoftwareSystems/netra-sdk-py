@@ -1,3 +1,4 @@
+import json
 import re
 from typing import Any, Dict, Optional, Union
 
@@ -53,6 +54,9 @@ class ScrubbingSpanProcessor(SpanProcessor):  # type: ignore[misc]
         "set-cookie",
     }
 
+    # Attributes holding JSON message lists; their strings are scrubbed one by one so the JSON stays valid.
+    JSON_ATTRIBUTES = {"input", "output"}
+
     def __init__(self):  # type: ignore[no-untyped-def]
         """Initialize the scrubbing span processor."""
         self.scrub_replacement = "[SCRUBBED]"
@@ -104,6 +108,8 @@ class ScrubbingSpanProcessor(SpanProcessor):  # type: ignore[misc]
             return key, self.scrub_replacement
 
         # Scrub value based on its type
+        if isinstance(value, str) and key in self.JSON_ATTRIBUTES:
+            return key, self._scrub_json_string(value)
         if isinstance(value, str):
             scrubbed_value = self._scrub_string_value(value)
             return key, scrubbed_value
@@ -147,6 +153,45 @@ class ScrubbingSpanProcessor(SpanProcessor):  # type: ignore[misc]
         # No extra fallback required now that we pre-scrub 13-19 digit sequences
 
         return scrubbed_value
+
+    def _scrub_json_string(self, value: str) -> str:
+        """Scrub the values inside a JSON value so it stays valid JSON; non-JSON text is scrubbed as a string.
+
+        Only the values' patterns are scrubbed, as for any other string: keys inside the JSON are user data
+        (function arguments, message fields), so they don't trigger key-based scrubbing.
+
+        Args:
+            value: The attribute value
+
+        Returns:
+            The scrubbed value, unchanged when nothing was scrubbed
+        """
+        try:
+            parsed = json.loads(value)
+        except ValueError:
+            return self._scrub_string_value(value)
+        scrubbed = self._scrub_json_values(parsed)
+        return value if scrubbed == parsed else json.dumps(scrubbed, ensure_ascii=False)
+
+    def _scrub_json_values(self, value: Any) -> Any:
+        """Recursively scrub sensitive patterns from the string and number values of parsed JSON.
+
+        Args:
+            value: The parsed JSON value
+
+        Returns:
+            The value with every matching string or number replaced
+        """
+        if isinstance(value, str):
+            return self._scrub_string_value(value)
+        if isinstance(value, dict):
+            return {key: self._scrub_json_values(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [self._scrub_json_values(item) for item in value]
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            # A number can still be a card or phone number.
+            return value if self._scrub_string_value(str(value)) == str(value) else self.scrub_replacement
+        return value
 
     def _scrub_dict_value(self, value: Dict[str, Any]) -> Dict[str, Any]:
         """Recursively scrub sensitive data from a dictionary value.
