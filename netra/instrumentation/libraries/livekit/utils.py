@@ -338,8 +338,8 @@ ATTRIBUTE_MAP: Dict[str, str] = {
 # ``lk.pii.response.text`` means the same thing on ``agent_turn`` as it does on
 # ``llm_node``, so nothing here needs gating on the span name.
 #
-# Every content attribute is ``lk.pii.*`` from livekit-agents 1.8, the minimum
-# this package supports; the old ``lk.*`` names are never emitted.
+# Every content attribute is ``lk.pii.*`` from livekit-agents 1.8 (this package
+# needs 1.8.10); the old ``lk.*`` names are never emitted.
 #
 # Additive: the original lk.* attribute is always preserved.
 # ``_ConversationRecorder`` accumulates these into structured ``input``/``output``

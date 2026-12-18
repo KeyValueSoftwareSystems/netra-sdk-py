@@ -91,6 +91,7 @@ def server(monkeypatch: pytest.MonkeyPatch, job: _FakeJob) -> _Server:
         "AsyncClient",
         lambda **kwargs: real_client(transport=httpx.MockTransport(server.handle), **kwargs),
     )
+    monkeypatch.setattr(recording, "_retry_delay", lambda attempt: 0.0)
     return server
 
 
@@ -249,10 +250,34 @@ class TestUploadRequest:
         headers = server.requests[0].headers
         assert headers["x-audio-session-start-ms"] == headers["x-audio-recording-start-ms"]
 
-    def test_a_server_error_is_retried_once(self, server: _Server, tmp_path: Path) -> None:
+    def test_a_server_error_is_retried(self, server: _Server, tmp_path: Path) -> None:
         server.statuses = [503, 202]
         session = _session(_FakeRecorder(_ogg(tmp_path)))
 
+        _start(session)
+        asyncio.run(recording.finish_recording(session))
+
+        assert len(server.requests) == 2
+
+    def test_retries_stop_after_three_as_in_livekit(self, server: _Server, tmp_path: Path) -> None:
+        server.statuses = [503]
+        session = _session(_FakeRecorder(_ogg(tmp_path)))
+
+        _start(session)
+        asyncio.run(recording.finish_recording(session))
+
+        assert len(server.requests) == 4
+
+    def test_a_failed_connection_is_retried(self, server: _Server, tmp_path: Path) -> None:
+        session = _session(_FakeRecorder(_ogg(tmp_path)))
+
+        async def refuse_first(request: httpx.Request) -> httpx.Response:
+            server.requests.append(request)
+            if len(server.requests) == 1:
+                raise httpx.ConnectError("refused", request=request)
+            return httpx.Response(202)
+
+        server.handle = refuse_first  # type: ignore[method-assign]
         _start(session)
         asyncio.run(recording.finish_recording(session))
 
@@ -267,10 +292,9 @@ class TestUploadRequest:
 
         assert len(server.requests) == 1
 
-    def test_a_slow_server_is_abandoned_at_the_deadline(
+    def test_a_hung_attempt_is_abandoned_and_not_resent(
         self, server: _Server, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(recording, "UPLOAD_DEADLINE_SECONDS", 0.2)
         monkeypatch.setattr(recording, "ATTEMPT_TIMEOUT_SECONDS", 0.2)
         server.delay = 5.0
         session = _session(_FakeRecorder(_ogg(tmp_path)))
@@ -280,25 +304,7 @@ class TestUploadRequest:
         asyncio.run(recording.finish_recording(session))
 
         assert time.monotonic() - began < 2.0
-
-    def test_a_hung_first_attempt_leaves_time_to_retry(
-        self, server: _Server, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(recording, "ATTEMPT_TIMEOUT_SECONDS", 0.2)
-        session = _session(_FakeRecorder(_ogg(tmp_path)))
-        hung = asyncio.Event()
-
-        async def first_hangs(request: httpx.Request) -> httpx.Response:
-            server.requests.append(request)
-            if len(server.requests) == 1:
-                await hung.wait()
-            return httpx.Response(202)
-
-        server.handle = first_hangs  # type: ignore[method-assign]
-        _start(session)
-        asyncio.run(recording.finish_recording(session))
-
-        assert len(server.requests) == 2
+        assert len(server.requests) == 1, "the server may have received it"
 
     def test_the_upload_is_not_traced(self, server: _Server, tmp_path: Path) -> None:
         from opentelemetry import context as otel_context
@@ -468,7 +474,7 @@ class TestRealRecorderIO:
 class TestSpanFlushAtJobShutdown:
     """livekit-agents >= 1.8 flushes nothing at job end unless its own recording is on."""
 
-    def test_one_callback_sends_the_recordings_then_flushes(
+    def test_one_callback_flushes_spans_before_sending_the_recordings(
         self, server: _Server, job: _FakeJob, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         from netra.instrumentation.libraries.livekit import wrappers
@@ -494,7 +500,7 @@ class TestSpanFlushAtJobShutdown:
         job.shut_down()
 
         assert len(job.shutdown_callbacks) == 1, "LiveKit traces each callback as its own span"
-        assert order == ["upload", "flush"]
+        assert order == ["flush", "upload"], "a forced shutdown mid-upload must cost only the audio"
 
     def test_outside_a_job_nothing_is_registered(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from netra.instrumentation.libraries.livekit import wrappers
