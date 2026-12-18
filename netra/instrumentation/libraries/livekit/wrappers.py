@@ -12,8 +12,8 @@ them are bolted on:
   ``agent_session`` and everything under it nests inside it. The span itself, and
   the trace re-rooting it performs, live in ``call_span.py``; this module only
   decides when it opens and closes;
-* **call-audio capture** — started once ``start()`` has returned and torn down
-  before the session closes. The capture itself lives in ``audio_capture.py``;
+* **the call recording** — started once ``start()`` has returned and uploaded
+  after the session has closed. The recording itself lives in ``recording.py``;
   this module only decides when it begins and ends.
 
 Nothing in here may change the behaviour of the user's application: every hook
@@ -23,23 +23,24 @@ raised by the user's code propagate untouched.
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import ExitStack
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, Mapping, Optional, Tuple
 
 from opentelemetry import trace
 
 from netra.config import get_active_config
-from netra.instrumentation.libraries.livekit.audio_capture import (
-    finish_audio_capture_close,
-    prepare_audio_capture_close,
-    start_audio_capture,
-)
 from netra.instrumentation.libraries.livekit.call_span import (
     agent_name_scope,
     call_id_of_session,
     call_id_scope,
     end_call_span_of_session,
     start_call_span,
+)
+from netra.instrumentation.libraries.livekit.recording import (
+    finish_job_recordings,
+    send_recording,
+    start_recording,
 )
 from netra.instrumentation.libraries.livekit.trace_processor import (
     end_orphaned_user_turn_span,
@@ -334,7 +335,7 @@ def _subscribe_user_transcript(instance: "AgentSession") -> None:
     """Buffer streaming user transcripts for the open ``user_turn`` span.
 
     LiveKit's UI shows these as they arrive; the OTel span only gets
-    ``lk.user_transcript`` when EOU commits the turn. Buffering them here is what
+    ``lk.pii.user_transcript`` when EOU commits the turn. Buffering them here is what
     lets a mid-speech hangup still export the words that were already transcribed.
 
     Subscribed at most once per session, for the same retry reasons as
@@ -490,18 +491,75 @@ async def _after_start(instance: "AgentSession", session_id: Optional[str]) -> N
     except Exception:
         logger.debug("netra.livekit: could not subscribe to room events", exc_info=True)
 
+    _register_job_shutdown()
+
     config = get_active_config()
     if config is None or not config.audio_capture_enabled:
         return
 
-    await start_audio_capture(instance, config=config, session_id=session_id or "", trace_id=trace_id)
+    await start_recording(
+        instance,
+        config=config,
+        session_id=session_id or "",
+        trace_id=trace_id,
+        session_start_ms=_start_ms_of(_session_span(instance)),
+    )
+
+
+# Set on the job context once its shutdown work is registered, so a second session adds no second one.
+_SHUTDOWN_REGISTERED_FLAG = "_netra_job_shutdown_registered"
+_FLUSH_TIMEOUT_MILLIS = 5000
+
+
+def _register_job_shutdown() -> None:
+    """Have the job's shutdown send the call recordings and export the call's last spans."""
+    # One callback, so LiveKit's trace shows one ``shutdown_callback`` span for Netra.
+    job_ctx = _current_job()
+    if job_ctx is None or getattr(job_ctx, _SHUTDOWN_REGISTERED_FLAG, False):
+        return
+
+    async def netra_job_shutdown(_reason: str = "") -> None:
+        # Before the flush, so the process does not exit under an upload.
+        await finish_job_recordings(job_ctx)
+        # livekit-agents >= 1.8 flushes (via the shielded provider's shutdown) only when its own
+        # recording is on, so otherwise ``agent_session`` and ``livekit-call`` die in the batch buffer.
+        flush = getattr(trace.get_tracer_provider(), "force_flush", None)
+        if flush is None:
+            return
+        try:
+            await asyncio.to_thread(flush, _FLUSH_TIMEOUT_MILLIS)
+        except Exception:
+            logger.debug("netra.livekit: flushing spans at job shutdown failed", exc_info=True)
+
+    try:
+        job_ctx.add_shutdown_callback(netra_job_shutdown)
+        setattr(job_ctx, _SHUTDOWN_REGISTERED_FLAG, True)
+    except Exception:
+        logger.debug("netra.livekit: could not register Netra's job shutdown work", exc_info=True)
+
+
+def _current_job() -> Any:
+    """The current LiveKit job context, or None outside a job."""
+    try:
+        from livekit.agents import get_job_context
+
+        return get_job_context(required=False)
+    except Exception:
+        return None
+
+
+def _start_ms_of(span: Optional["Span"]) -> Optional[int]:
+    """Return the span's start in epoch milliseconds, or None."""
+    start_ns = getattr(span, "start_time", None)
+    if isinstance(start_ns, int) and start_ns > 0:
+        return start_ns // 1_000_000
+    return None
 
 
 def _stamp_close_reason(instance: "AgentSession", kwargs: Dict[str, Any]) -> None:
     """Stamp the session close reason on the call span.
 
-    Called at the start of ``wrap_aclose``, before ``_before_close``, while the call
-    span is still recording. The reason comes from LiveKit's ``CloseReason`` enum
+    Called at the start of ``wrap_aclose``, while the call span is still recording. The reason comes from LiveKit's ``CloseReason`` enum
     passed as a keyword argument to ``_aclose_impl``.
 
     Args:
@@ -523,45 +581,6 @@ def _stamp_close_reason(instance: "AgentSession", kwargs: Dict[str, Any]) -> Non
         call_span.set_attribute(NETRA_CLOSE_REASON, reason_value)
     except Exception:
         logger.debug("netra.livekit: could not set close reason attribute", exc_info=True)
-
-
-async def _before_close(instance: "AgentSession") -> None:
-    """Prepare audio teardown *before* LiveKit closes the session.
-
-    Stops forwarding new agent frames but leaves the sender open so LiveKit's
-    ``clear_buffer`` / ``playback_finished`` during ``_aclose_impl`` can still
-    report how much of the utterance was heard. The drain runs in
-    :func:`_after_close`.
-
-    Also snapshots ``_session_span`` here: LiveKit ends it inside
-    ``_aclose_impl``, and the finish half still needs the object (and its
-    trace id) to stamp delivery stats.
-
-    Args:
-        instance: The ``AgentSession`` that is closing.
-    """
-    session_span = _session_span(instance)
-    trace_id = _trace_id_of(session_span)
-    if trace_id is None:
-        logger.debug("netra.livekit: session close with no live agent_session span; nothing to tear down")
-        return
-
-    setattr(instance, "_netra_pending_audio_close", (trace_id, session_span))
-    logger.debug("netra.livekit: agent session closing trace_id=%032x", trace_id)
-    await prepare_audio_capture_close(trace_id)
-
-
-async def _after_close(instance: "AgentSession") -> None:
-    """Drain audio after LiveKit has closed (and reported playback position)."""
-    pending = getattr(instance, "_netra_pending_audio_close", None)
-    if pending is None:
-        return
-    try:
-        delattr(instance, "_netra_pending_audio_close")
-    except AttributeError:
-        pass
-    trace_id, session_span = pending
-    await finish_audio_capture_close(trace_id, session_span=session_span)
 
 
 # ---------------------------------------------------------------------------
@@ -715,17 +734,14 @@ async def wrap_aclose(
     ``_aclose_impl`` directly. Wrapping ``aclose`` would mean the teardown never
     runs on a normal phone call.
 
-    Audio teardown is split across the wrapped call on purpose:
+    The recording upload starts after ``_aclose_impl`` (LiveKit closes its own
+    recorder in there, and our ``RecorderIO`` must outlive the last reply) and
+    after the call span ends. It runs in the background, and the job's shutdown
+    waits for it, so neither the close nor the trace waits on the network.
 
-    * **before** — stop capturing new agent frames while ``_session_span`` (and
-      its trace id) still exist to key the coordinator;
-    * **after** — drain the sender once LiveKit has run ``clear_buffer`` /
-      ``playback_finished`` inside ``_aclose_impl``, so mid-speech disconnects
-      trim to what the caller heard instead of the full buffered TTS.
-
-    Ending the call span must still run *last*: LiveKit ends ``agent_session``
-    inside ``_aclose_impl``, so ending the call span beforehand would close a
-    parent before its own child.
+    The call span must end after ``_aclose_impl``: LiveKit ends ``agent_session``
+    inside it, so ending the call span beforehand would close a parent before its
+    own child.
 
     ``SpanMappingProcessor`` normally gets there first, off the ``agent_session``
     span ending — that path needs no method wrap and so survives a LiveKit rename
@@ -747,11 +763,6 @@ async def wrap_aclose(
         logger.debug("netra.livekit: could not stamp close reason", exc_info=True)
 
     try:
-        await _before_close(instance)
-    except Exception:
-        logger.warning("netra.livekit: pre-close teardown failed", exc_info=True)
-
-    try:
         return await wrapped(*args, **kwargs)
     finally:
         # LiveKit's ``_aclose_impl`` may end ``user_speaking`` without ending its
@@ -766,13 +777,11 @@ async def wrap_aclose(
                 end_orphaned_user_turn_span(call_id)
         except Exception:
             logger.debug("netra.livekit: could not end orphaned user_turn span", exc_info=True)
-        try:
-            await _after_close(instance)
-        except Exception:
-            logger.warning("netra.livekit: post-close audio drain failed", exc_info=True)
         # In ``finally`` so a close that raises still closes the call span rather
         # than abandoning the trace's root.
         try:
             end_call_span_of_session(instance)
         except Exception:
             logger.warning("netra.livekit: could not end the call span", exc_info=True)
+        # Not awaited: the close stays quick, and the job's shutdown waits for the upload.
+        send_recording(instance)

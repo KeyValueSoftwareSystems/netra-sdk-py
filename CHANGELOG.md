@@ -4,6 +4,22 @@ All notable changes to this project will be documented in this file.
 
 The format is based on Keep a Changelog and this project adheres to Semantic Versioning.
 
+## [Unreleased]
+
+### Changed
+
+- **LiveKit calls are now uploaded as one recording when the session closes** - Until now the LiveKit integration streamed both speakers' audio to `<otlp_endpoint>/v1/audio/chunk` in small batches, one stream per speaking span. It now records the whole call with livekit-agents' own `RecorderIO`: one stereo Ogg/Opus file, with the caller on the left channel and the agent on the right, and an interrupted reply cut where the caller cut in. The file is sent once, to `<otlp_endpoint>/v1/audio/recording`, after the session closes. If the application already records with LiveKit (`session.start(record=True)` or recording turned on for the job), Netra uploads that same file and does not record a second time. Otherwise Netra records to a temporary file and deletes it after the upload. Netra never turns on LiveKit's own recording, so nothing is sent to your LiveKit Cloud project. Netra records at 32 kbps, about 3.6 MB for a 15-minute call. The upload runs in the background once the session closes, so closing the session does not wait for it, and the job's shutdown waits for it to finish. It has a budget of 15 seconds, up to 9 seconds per attempt, retries once on a network error, a timeout, a 429 or a 5xx, and never raises into the agent. If the agent process dies before the session closes, that call's audio is lost. `NETRA_AUDIO_ENDPOINT` still overrides the URL. The credential must now be `NETRA_API_KEY` or an `x-api-key` header; an `Authorization` header alone no longer enables audio.
+- **livekit-agents 1.8 is now the minimum** - The LiveKit integration requires `livekit-agents >= 1.8.0, < 2.0.0`. With an older version installed, the integration is skipped with a version-conflict message. Only the `lk.pii.*` attribute names that 1.8 emits are mapped (`lk.pii.user_transcript`, `lk.pii.response.text`, `lk.pii.instructions`, `lk.pii.user_input`, `lk.pii.input_text`, `lk.pii.chat_ctx`, `lk.pii.function_tool.arguments`, `lk.pii.function_tool.output`). The `livekit-call` span now carries the room name as `lk.pii.room_name` instead of `lk.room_name`.
+
+### Fixed
+
+- **The last spans of a LiveKit call were lost on livekit-agents 1.8 and later** - With LiveKit's own recording off, livekit-agents no longer flushes the tracer when a job ends, so `agent_session` and `livekit-call`, which end at hangup, were often dropped when the job process exited. The job's shutdown now flushes Netra's spans first.
+
+### Removed
+
+- **The audio batching settings** - `NETRA_AUDIO_BATCH_BYTES`, `NETRA_AUDIO_BATCH_INTERVAL_MS`, `NETRA_AUDIO_BUFFER_BYTES` and `NETRA_AUDIO_MAX_REQUEST_BYTES` are no longer read.
+- **Per-turn audio markers and delivery stats** - `netra.audio.type` is now written only on `agent_session` (value `session`), not on `agent_turn` or `user_turn`. The `audio.delivery.metadata` span and the `netra.audio.*` delivery counters (bytes, chunks, dropped frames, drain status) are gone.
+
 ## [1.5.1] - 2026-12-11
 
 ### Fixed

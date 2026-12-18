@@ -4,7 +4,7 @@ Free of OTel *tracing* imports so the mapping rules can be unit-tested as plain
 data — the one exception is Netra's own ``SpanType`` enum, imported so the
 ``netra.span.type`` values here cannot drift from the vocabulary every other
 Netra instrumentation stamps. Every table here was checked against
-``livekit-agents`` 1.6.7 (``telemetry/trace_types.py`` for the attribute names,
+``livekit-agents`` 1.8 (``telemetry/trace_types.py`` for the attribute names,
 ``telemetry/traces.py`` ``_chat_ctx_to_otel_events`` for the event shape).
 
 Layout: constants, then the types the mapping tables are built from, then the
@@ -103,13 +103,10 @@ DEFAULT_NETRA_SPAN_TYPE = SpanType.SPAN
 NETRA_ENTITY_TYPE = "netra.entity.type"
 ENTITY_TYPE_WORKFLOW = "workflow"
 
-# The audio marker, written on the interaction-level spans named in
-# ``AUDIO_TYPE_BY_SPAN_NAME`` rather than on every LiveKit span. Its value says at
-# which granularity the call audio for that span is addressable: the whole call
-# (``session``) versus a single turn (``span``).
+# The audio marker, written on ``agent_session`` only: the backend attaches the
+# call's one stereo recording to the span that carries it.
 NETRA_AUDIO_TYPE = "netra.audio.type"
 AUDIO_TYPE_SESSION = "session"
-AUDIO_TYPE_SPAN = "span"
 
 # The reason the session closed, stamped on the ``livekit-call`` span by
 # ``wrap_aclose``. Values mirror LiveKit's ``CloseReason`` enum.
@@ -178,7 +175,7 @@ FALLBACK_COMPLETION_ROLE = "assistant"
 #
 # Two LiveKit sources grow with the length of the call, both verified against
 # livekit-agents 1.6.7:
-#   * ``lk.chat_ctx`` on ``llm_node`` — the whole serialised ChatContext
+#   * ``lk.pii.chat_ctx`` on ``llm_node`` — the whole serialised ChatContext
 #     (``voice/generation.py``);
 #   * one conversation event per context item on ``llm_request``
 #     (``llm/llm.py`` -> ``_chat_ctx_to_otel_events``).
@@ -187,7 +184,7 @@ FALLBACK_COMPLETION_ROLE = "assistant"
 #
 # 20 per side is 80 attributes at worst, which leaves the markers, LiveKit's own
 # attributes and the latencies inside the default budget. Nothing is lost that is
-# not still on the span: the full context remains verbatim in ``lk.chat_ctx``.
+# not still on the span: the full context remains verbatim in ``lk.pii.chat_ctx``.
 # LiveKit bounds its own ``eou_detection`` context the same way, via
 # ``_EOU_MAX_HISTORY_TURNS``.
 MAX_CONVERSATION_MESSAGES_PER_SIDE = 20
@@ -204,8 +201,7 @@ NETRA_CONVERSATION_TRUNCATED = "netra.conversation.truncated"
 # ``eou_detection``). Expanded into indexed ``gen_ai.prompt.*`` attributes rather
 # than mirrored verbatim into ``input``: the raw JSON also contains non-message
 # items (``agent_config_update``, handoffs) and reads as an opaque blob.
-# livekit-agents >= 1.7.0 writes it as ``lk.pii.chat_ctx``; both names are accepted.
-CHAT_CTX_ATTRIBUTES = frozenset({"lk.chat_ctx", "lk.pii.chat_ctx"})
+CHAT_CTX_ATTRIBUTES = frozenset({"lk.pii.chat_ctx"})
 
 # LiveKit's serialised ``TTSMetrics`` (``trace_types.ATTR_TTS_METRICS``, written on
 # ``tts_request``). It is the only place on that span carrying the values pricing
@@ -235,11 +231,12 @@ EVENT_CHOICE = "gen_ai.choice"
 DEFAULT_CHOICE_ROLE = "assistant"
 
 # The job identifiers LiveKit stamps on ``job_entrypoint``
-# (``trace_types.ATTR_JOB_ID`` / ``ATTR_ROOM_NAME``). ``call_span.py`` writes the
+# (``trace_types.ATTR_JOB_ID`` / ``ATTR_ROOM_NAME``; the room name is ``lk.pii.*``
+# from 1.8, and the backend drops simulation sessions by it). ``call_span.py`` writes the
 # same two keys on ``livekit-call`` so the call's own root names the job and room
 # it belongs to, read from the job context rather than copied off LiveKit's span.
 LK_JOB_ID_ATTRIBUTE = "lk.job_id"
-LK_ROOM_NAME_ATTRIBUTE = "lk.room_name"
+LK_ROOM_NAME_ATTRIBUTE = "lk.pii.room_name"
 
 
 # ---------------------------------------------------------------------------
@@ -351,12 +348,9 @@ class AudioPricingAttributes(NamedTuple):
 # ``CONVERSATION_MAP``, which routes it through the indexed ``gen_ai.*``
 # convention instead of writing ``input``/``output`` directly.
 ATTRIBUTE_MAP: Dict[str, str] = {
-    # Function tools. livekit-agents >= 1.7.0 emits the arguments and output under
-    # ``lk.pii.*``; both names are accepted so older and newer versions agree.
+    # Function tools
     "lk.function_tool.name": NETRA_TOOL_NAME,
-    "lk.function_tool.arguments": INPUT_ATTRIBUTE,
     "lk.pii.function_tool.arguments": INPUT_ATTRIBUTE,
-    "lk.function_tool.output": OUTPUT_ATTRIBUTE,
     "lk.pii.function_tool.output": OUTPUT_ATTRIBUTE,
     # Latencies, all in seconds
     "lk.response.ttft": "netra.latency.ttft",
@@ -369,13 +363,11 @@ ATTRIBUTE_MAP: Dict[str, str] = {
 }
 
 # lk.* content attribute -> gen_ai slot. One table for every LiveKit span:
-# ``lk.response.text`` means the same thing on ``agent_turn`` as it does on
+# ``lk.pii.response.text`` means the same thing on ``agent_turn`` as it does on
 # ``llm_node``, so nothing here needs gating on the span name.
 #
-# livekit-agents >= 1.7.0 renamed every content attribute to ``lk.pii.*``
-# (``lk.response.text`` -> ``lk.pii.response.text``). A given version emits only
-# one of the two names, so each is listed under both and a span is never written
-# twice.
+# Every content attribute is ``lk.pii.*`` from livekit-agents 1.8, the minimum
+# this package supports; the old ``lk.*`` names are never emitted.
 #
 # Additive: the original lk.* attribute is always preserved, and these never write
 # ``input``/``output`` directly — indexed ``gen_ai.prompt.*``/``gen_ai.completion.*``
@@ -384,23 +376,18 @@ ATTRIBUTE_MAP: Dict[str, str] = {
 # multi-message ``input``.
 CONVERSATION_MAP: Dict[str, ConversationTarget] = {
     # agent_turn: the system instructions in force for the turn. LiveKit writes it
-    # before ``lk.user_input``, so it lands at prompt index 0 and the assembled
+    # before ``lk.pii.user_input``, so it lands at prompt index 0 and the assembled
     # ``input`` reads [system, user] like any other LLM span.
-    "lk.instructions": ConversationTarget(ConversationSide.PROMPT, "system"),
     "lk.pii.instructions": ConversationTarget(ConversationSide.PROMPT, "system"),
     # agent_turn: the utterance that opened the turn (LiveKit sets this only when a
     # new message did).
-    "lk.user_input": ConversationTarget(ConversationSide.PROMPT, "user"),
     "lk.pii.user_input": ConversationTarget(ConversationSide.PROMPT, "user"),
     # agent_turn and llm_node: the generated reply.
-    "lk.response.text": ConversationTarget(ConversationSide.COMPLETION, "assistant"),
     "lk.pii.response.text": ConversationTarget(ConversationSide.COMPLETION, "assistant"),
     # tts_request: the text handed to the TTS provider. The words are the agent's.
-    "lk.input_text": ConversationTarget(ConversationSide.PROMPT, "assistant"),
     "lk.pii.input_text": ConversationTarget(ConversationSide.PROMPT, "assistant"),
     # user_turn: the STT transcript — the output of the transcription. The words are
     # the caller's.
-    "lk.user_transcript": ConversationTarget(ConversationSide.COMPLETION, "user"),
     "lk.pii.user_transcript": ConversationTarget(ConversationSide.COMPLETION, "user"),
 }
 
@@ -429,8 +416,6 @@ NETRA_ENTITY_TYPE_BY_NAME: Dict[str, str] = {}
 # never reaches the lookup.
 AUDIO_TYPE_BY_SPAN_NAME: Dict[str, str] = {
     "agent_session": AUDIO_TYPE_SESSION,
-    "agent_turn": AUDIO_TYPE_SPAN,
-    "user_turn": AUDIO_TYPE_SPAN,
 }
 
 # LiveKit spans that carry no conversation content of their own: the text exists
@@ -774,7 +759,7 @@ def _joined_tool_calls(tool_calls: Any) -> Optional[str]:
 def messages_from_chat_ctx(payload: Any) -> List[Tuple[str, str]]:
     """Extract ``(role, text)`` pairs from a serialised LiveKit ``ChatContext``.
 
-    Accepts either the JSON string LiveKit puts in ``lk.chat_ctx`` or the dict
+    Accepts either the JSON string LiveKit puts in ``lk.pii.chat_ctx`` or the dict
     ``ChatContext.to_dict()`` returns, so the same rules apply whether the
     context is read off a span or off a live session.
 
