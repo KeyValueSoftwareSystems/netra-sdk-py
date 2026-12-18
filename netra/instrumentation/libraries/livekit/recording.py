@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import random
 import shutil
 import tempfile
 import time
@@ -28,12 +29,11 @@ _RECORDING_FIELD = "_netra_recording"
 # The job context attribute listing the job's recordings, for its shutdown to wait on.
 _JOB_RECORDINGS_FIELD = "_netra_recordings"
 
-# Whole budget for the upload, retry included. The upload starts when the session closes and
-# the job's shutdown waits for it; a supervisor-initiated shutdown kills the process after 10 s.
-UPLOAD_DEADLINE_SECONDS = 15.0
-# One slow attempt must leave time for the retry.
-ATTEMPT_TIMEOUT_SECONDS = 9.0
-_UPLOAD_ATTEMPTS = 2
+# The same budget livekit-agents gives its own recording upload (telemetry/traces.py): 15
+# minutes an attempt, 30 s to connect, three retries with jittered backoff capped at 8 s.
+ATTEMPT_TIMEOUT_SECONDS = 900.0
+CONNECT_TIMEOUT_SECONDS = 30.0
+_UPLOAD_RETRIES = 3
 
 # Speech needs no more; it keeps a 15-minute call near 3.6 MB instead of ~10 MB at the default.
 _OWN_RECORDER_BIT_RATE = 32_000
@@ -209,7 +209,7 @@ async def _start_own_recorder(session: "AgentSession", path: Path) -> Any:
 
 
 async def _upload(state: _Recording) -> None:
-    """POST the recording once, retrying one transient failure inside the deadline."""
+    """POST the recording, retrying the way livekit-agents retries its own."""
     path = state.recorder.output_path
     started_at = state.recorder.recording_started_at
     if path is None or started_at is None:
@@ -234,16 +234,7 @@ async def _upload(state: _Recording) -> None:
     }
 
     began = time.monotonic()
-    try:
-        status = await asyncio.wait_for(_post(state.url, body, headers), timeout=UPLOAD_DEADLINE_SECONDS)
-    except asyncio.TimeoutError:
-        logger.warning(
-            "netra.livekit: the call recording (%d bytes) was not accepted within %.0f s; dropped",
-            len(body),
-            UPLOAD_DEADLINE_SECONDS,
-        )
-        return
-
+    status = await _post(state.url, body, headers)
     elapsed_ms = int((time.monotonic() - began) * 1000)
     if status is not None and 200 <= status < 300:
         logger.info(
@@ -254,33 +245,49 @@ async def _upload(state: _Recording) -> None:
         )
     else:
         logger.warning(
-            "netra.livekit: the call recording was refused session_id=%s status=%s bytes=%d",
+            "netra.livekit: the call recording was not accepted session_id=%s status=%s bytes=%d after %d ms",
             state.session_id,
             status,
             len(body),
+            elapsed_ms,
         )
 
 
 async def _post(url: str, body: bytes, headers: Dict[str, str]) -> Optional[int]:
-    """Send the request, retrying once on a network error, 429 or 5xx; return the last status."""
+    """Send the request, retrying a failed connection, 429 or 5xx; return the last status, if any."""
     status: Optional[int] = None
+    timeout = httpx.Timeout(ATTEMPT_TIMEOUT_SECONDS, connect=CONNECT_TIMEOUT_SECONDS)
     # Building a client loads the CA bundle, which would block the loop for 5-30 ms.
-    client = await asyncio.to_thread(httpx.AsyncClient, timeout=ATTEMPT_TIMEOUT_SECONDS)
+    client = await asyncio.to_thread(httpx.AsyncClient, timeout=timeout)
     async with client:
-        for attempt in range(_UPLOAD_ATTEMPTS):
+        for attempt in range(_UPLOAD_RETRIES + 1):
             try:
                 # httpx's timeout is per read/write; this one bounds the whole attempt.
                 response = await asyncio.wait_for(
                     client.post(url, content=body, headers=headers), timeout=ATTEMPT_TIMEOUT_SECONDS
                 )
+            except (httpx.ConnectError, httpx.ConnectTimeout) as error:
+                failure = repr(error)
+            except (httpx.HTTPError, asyncio.TimeoutError) as error:
+                # As in livekit-agents: a request that may have reached the server is not resent.
+                logger.warning("netra.livekit: the call recording upload failed: %r", error)
+                return None
+            else:
                 status = response.status_code
                 if status != 429 and status < 500:
                     return status
-            except (httpx.HTTPError, asyncio.TimeoutError) as error:
-                logger.debug("netra.livekit: recording upload attempt %d failed: %r", attempt + 1, error)
-            if attempt + 1 < _UPLOAD_ATTEMPTS:
-                await asyncio.sleep(0.5)
+                failure = f"status {status}"
+            if attempt == _UPLOAD_RETRIES:
+                break
+            delay = _retry_delay(attempt)
+            logger.debug("netra.livekit: recording upload failed (%s); retrying in %.1f s", failure, delay)
+            await asyncio.sleep(delay)
     return status
+
+
+def _retry_delay(attempt: int) -> float:
+    """Jittered backoff, as livekit-agents waits between its own upload attempts."""
+    return random.uniform(0.0, min(2.0**attempt, 8.0))
 
 
 def _read_if_present(path: Path) -> bytes:

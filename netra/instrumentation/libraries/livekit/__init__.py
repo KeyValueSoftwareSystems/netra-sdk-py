@@ -17,7 +17,7 @@ from netra.netra_logger import get_logger
 
 logger = get_logger(__name__)
 
-_instruments = ("livekit-agents >= 1.8.0, < 2.0.0",)
+_instruments = ("livekit-agents >= 1.8.10, < 2.0.0",)
 
 _AGENT_SESSION_MODULE = "livekit.agents.voice.agent_session"
 _AGENT_SESSION_CLASS = "AgentSession"

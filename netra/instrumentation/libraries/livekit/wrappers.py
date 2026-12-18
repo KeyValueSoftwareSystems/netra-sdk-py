@@ -519,23 +519,28 @@ def _register_job_shutdown() -> None:
         return
 
     async def netra_job_shutdown(_reason: str = "") -> None:
-        # Before the flush, so the process does not exit under an upload.
+        # Spans first: they are small, and a forced shutdown mid-upload then costs only the audio.
+        await _flush_spans()
         await finish_job_recordings(job_ctx)
-        # livekit-agents >= 1.8 flushes (via the shielded provider's shutdown) only when its own
-        # recording is on, so otherwise ``agent_session`` and ``livekit-call`` die in the batch buffer.
-        flush = getattr(trace.get_tracer_provider(), "force_flush", None)
-        if flush is None:
-            return
-        try:
-            await asyncio.to_thread(flush, _FLUSH_TIMEOUT_MILLIS)
-        except Exception:
-            logger.debug("netra.livekit: flushing spans at job shutdown failed", exc_info=True)
 
     try:
         job_ctx.add_shutdown_callback(netra_job_shutdown)
         setattr(job_ctx, _SHUTDOWN_REGISTERED_FLAG, True)
     except Exception:
         logger.debug("netra.livekit: could not register Netra's job shutdown work", exc_info=True)
+
+
+async def _flush_spans() -> None:
+    """Export the spans still buffered, off the event loop."""
+    # livekit-agents >= 1.8 flushes (via the shielded provider's shutdown) only when its own
+    # recording is on, so otherwise ``agent_session`` and ``livekit-call`` die in the batch buffer.
+    flush = getattr(trace.get_tracer_provider(), "force_flush", None)
+    if flush is None:
+        return
+    try:
+        await asyncio.to_thread(flush, _FLUSH_TIMEOUT_MILLIS)
+    except Exception:
+        logger.debug("netra.livekit: flushing spans at job shutdown failed", exc_info=True)
 
 
 def _current_job() -> Any:
