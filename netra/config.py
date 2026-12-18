@@ -16,27 +16,14 @@ _DEFAULT_ATTRIBUTE_MAX_LEN = 50000
 _DEFAULT_CONVERSATION_CONTENT_MAX_LEN = 50000
 _DEFAULT_TRIAL_BLOCK_DURATION_SECONDS = 15 * 60
 
-# --- Voice-agent audio capture (env-only; no Netra.init() parameter) ------------
-# The path segment appended to the OTLP endpoint when no explicit audio endpoint
-# is given. Deliberately not derived via UsageHttpClient._resolve_base_url, which
-# strips a "/telemetry" suffix — correct for the REST APIs, wrong here.
-_AUDIO_CHUNK_PATH = "/v1/audio/chunk"
-
-# Header names that count as an audio-ingest credential. An unauthenticated PCM
-# POST is never attempted.
-_AUDIO_AUTH_HEADERS = ("x-api-key", "Authorization")
+# --- Voice-agent call recording (env-only; no Netra.init() parameter) ----------
+# The path appended to the OTLP endpoint when no explicit audio endpoint is given.
+# Deliberately not derived via UsageHttpClient._resolve_base_url, which strips a
+# "/telemetry" suffix — correct for the REST APIs, wrong here.
+_AUDIO_RECORDING_PATH = "/v1/audio/recording"
 
 # The only header the Netra backend's API-key guard reads. Lowercase, for case-insensitive matching.
 _NETRA_API_KEY_HEADER = "x-api-key"
-
-_DEFAULT_AUDIO_BATCH_BYTES = 32768
-_DEFAULT_AUDIO_BATCH_INTERVAL_MS = 1000
-_DEFAULT_AUDIO_BUFFER_BYTES = 2097152
-_DEFAULT_AUDIO_MAX_REQUEST_BYTES = 262144
-
-_MIN_AUDIO_BATCH_BYTES = 1024
-_MIN_AUDIO_BATCH_INTERVAL_MS = 100
-_MAX_AUDIO_BATCH_INTERVAL_MS = 30000
 
 
 class Config:
@@ -131,123 +118,39 @@ class Config:
         self._set_trace_content_env()
 
     def _resolve_audio_settings(self) -> None:
-        """Resolve and validate the voice-agent audio-capture settings.
-
-        Env-only by design: there is no ``capture_audio`` parameter on
-        ``Netra.init()``.  Whether audio is captured at all is decided by
-        :attr:`audio_capture_enabled`, not by a flag.
-
-        Every validation failure logs a ``WARNING`` naming the setting and the
-        value actually used, then falls back to a safe value.  A bad number MUST
-        NOT raise out of ``Netra.init()``.
-        """
+        """Resolve the call-recording endpoint and credential once, at init."""
         self.audio_endpoint_override = os.getenv("NETRA_AUDIO_ENDPOINT")
-        self.audio_batch_bytes = self._get_int_config(
-            None, "NETRA_AUDIO_BATCH_BYTES", default=_DEFAULT_AUDIO_BATCH_BYTES
-        )
-        self.audio_batch_interval_ms = self._get_int_config(
-            None, "NETRA_AUDIO_BATCH_INTERVAL_MS", default=_DEFAULT_AUDIO_BATCH_INTERVAL_MS
-        )
-        self.audio_buffer_bytes = self._get_int_config(
-            None, "NETRA_AUDIO_BUFFER_BYTES", default=_DEFAULT_AUDIO_BUFFER_BYTES
-        )
-        self.audio_max_request_bytes = self._get_int_config(
-            None, "NETRA_AUDIO_MAX_REQUEST_BYTES", default=_DEFAULT_AUDIO_MAX_REQUEST_BYTES
-        )
-
-        # Order matters: audio_batch_bytes is clamped against the resolved
-        # max-request size first, then the two ceilings are raised to whatever
-        # batch size survived. Doing it the other way round lets a tiny
-        # max_request_bytes silently shrink the batch below its floor.
-        if self.audio_max_request_bytes < _MIN_AUDIO_BATCH_BYTES:
-            logger.notice(
-                "netra.audio: NETRA_AUDIO_MAX_REQUEST_BYTES=%d is below the minimum batch size; using %d",
-                self.audio_max_request_bytes,
-                _MIN_AUDIO_BATCH_BYTES,
-            )
-            self.audio_max_request_bytes = _MIN_AUDIO_BATCH_BYTES
-
-        clamped_batch = min(max(self.audio_batch_bytes, _MIN_AUDIO_BATCH_BYTES), self.audio_max_request_bytes)
-        if clamped_batch != self.audio_batch_bytes:
-            logger.notice(
-                "netra.audio: NETRA_AUDIO_BATCH_BYTES=%d out of range [%d, %d]; using %d",
-                self.audio_batch_bytes,
-                _MIN_AUDIO_BATCH_BYTES,
-                self.audio_max_request_bytes,
-                clamped_batch,
-            )
-            self.audio_batch_bytes = clamped_batch
-
-        clamped_interval = min(
-            max(self.audio_batch_interval_ms, _MIN_AUDIO_BATCH_INTERVAL_MS),
-            _MAX_AUDIO_BATCH_INTERVAL_MS,
-        )
-        if clamped_interval != self.audio_batch_interval_ms:
-            logger.notice(
-                "netra.audio: NETRA_AUDIO_BATCH_INTERVAL_MS=%d out of range [%d, %d]; using %d",
-                self.audio_batch_interval_ms,
-                _MIN_AUDIO_BATCH_INTERVAL_MS,
-                _MAX_AUDIO_BATCH_INTERVAL_MS,
-                clamped_interval,
-            )
-            self.audio_batch_interval_ms = clamped_interval
-
-        if self.audio_buffer_bytes < self.audio_batch_bytes:
-            logger.notice(
-                "netra.audio: NETRA_AUDIO_BUFFER_BYTES=%d is below the batch size; using %d",
-                self.audio_buffer_bytes,
-                self.audio_batch_bytes,
-            )
-            self.audio_buffer_bytes = self.audio_batch_bytes
-
-        if self.audio_max_request_bytes < self.audio_batch_bytes:
-            logger.notice(
-                "netra.audio: NETRA_AUDIO_MAX_REQUEST_BYTES=%d is below the batch size; using %d",
-                self.audio_max_request_bytes,
-                self.audio_batch_bytes,
-            )
-            self.audio_max_request_bytes = self.audio_batch_bytes
-
-        # Last, so it sees the settled endpoint override, and once, so the
-        # missing-credential warning is not re-emitted per LiveKit session.
+        self.audio_api_key: Optional[str] = self._resolve_audio_api_key()
+        # Last, so it sees the credential, and once, so the missing-credential
+        # notice is not re-emitted per LiveKit session.
         self._audio_endpoint: Optional[str] = self._resolve_audio_endpoint()
 
+    def _resolve_audio_api_key(self) -> Optional[str]:
+        """Return NETRA_API_KEY, else an ``x-api-key`` header value, else None."""
+        if self.api_key:
+            return self.api_key
+        for name, value in (self.headers or {}).items():
+            if name.lower() == _NETRA_API_KEY_HEADER and value:
+                return str(value)
+        return None
+
     def audio_endpoint(self) -> Optional[str]:
-        """Return the audio ingest URL, or None if audio must not be sent.
-
-        This is the ONLY gate on audio capture: there is no ``capture_audio``
-        flag.  A non-None return means audio WILL be captured and streamed once a
-        LiveKit session starts.  Returns None unless a concrete endpoint resolves
-        AND an auth header is present.
-
-        Callers treat None as "disable capture entirely", not "retry later" — the
-        result is resolved from init-time state and does not change during the
-        process. Resolved once in ``_resolve_audio_settings`` for that reason: the
-        instrumentor, the per-session hook and the startup log line all ask, and a
-        misconfiguration should be reported once rather than once per call.
-
-        Returns:
-            The absolute audio ingest URL, or ``None`` when audio must not be sent.
-        """
+        """Return the recording upload URL, or None when recordings must not be sent."""
         return self._audio_endpoint
 
     def _resolve_audio_endpoint(self) -> Optional[str]:
-        """Work out the audio ingest URL, warning if a credential is missing.
-
-        Returns:
-            The absolute audio ingest URL, or ``None`` when audio must not be sent.
-        """
+        """Work out the recording upload URL, noting a missing credential."""
         if self.audio_endpoint_override:
             url = self.audio_endpoint_override
         elif self.otlp_endpoint:
-            url = self.otlp_endpoint.rstrip("/") + _AUDIO_CHUNK_PATH
+            url = self.otlp_endpoint.rstrip("/") + _AUDIO_RECORDING_PATH
         else:
             return None
 
-        if not any(header in self.headers for header in _AUDIO_AUTH_HEADERS):
+        if not self.audio_api_key:
             logger.notice(
-                "netra.audio: an audio endpoint resolved but no credential is configured; "
-                "audio capture is disabled. Set NETRA_API_KEY or pass an auth header."
+                "netra.audio: a recording endpoint resolved but no API key is configured; "
+                "call recording is disabled. Set NETRA_API_KEY or pass an x-api-key header."
             )
             return None
 
@@ -255,17 +158,7 @@ class Config:
 
     @property
     def audio_capture_enabled(self) -> bool:
-        """Whether call audio will be captured and streamed.
-
-        The single derived predicate behind audio capture, so the instrumentor,
-        the session hooks and the startup log line cannot disagree about it. A
-        resolved endpoint is the whole of it: capture is all of the call's audio or
-        none of it, never one speaker.
-
-        Returns:
-            True when an audio endpoint resolves; False otherwise, meaning no
-            audio is captured or streamed.
-        """
+        """Whether LiveKit calls are recorded and uploaded to Netra."""
         return self.audio_endpoint() is not None
 
     def _get_app_name(self, app_name: Optional[str]) -> str:
