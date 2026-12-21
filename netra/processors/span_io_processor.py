@@ -1,11 +1,13 @@
 import json
 import re
+import weakref
 from contextlib import suppress
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from opentelemetry import context as otel_context
 from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor
 
+from netra.config import get_conversation_max_len
 from netra.instrumentation.message_builder import build_messages, tool_call_entry
 from netra.netra_logger import get_logger
 from netra.processors.utils import replace_span_attributes
@@ -17,6 +19,8 @@ logger = get_logger(__name__)
 # into structured ``input``/``output`` JSON and are never written to the span.
 _INDEXED_MSG_RE = re.compile(r"^gen_ai\.(prompts?|completions?)\.(\d+)\.(.+)$")
 _TOOL_CALL_FIELD_RE = re.compile(r"^tool_calls\.(\d+)\.(.+)$")
+# Folded fields whose values can be large; ``build_messages`` caps them at the conversation content limit.
+_CAPPED_FIELD_RE = re.compile(r"^(content|tool_calls\.\d+\.(name|arguments))$")
 
 _TRACELOOP_PREFIX = "traceloop."
 _NETRA_PREFIX = "netra."
@@ -39,14 +43,31 @@ def _span_key(context: Any) -> Tuple[int, int]:
 
 def _register_fold(
     pending_folds: Dict[Tuple[int, int], Callable[[Any], None]],
-    span_key: Tuple[int, int],
+    span: Span,
     build_folded_messages: Callable[[Any], None],
 ) -> None:
-    """Register a span's folded-message writer, dropping the oldest pending one when the limit is reached."""
-    if span_key not in pending_folds and len(pending_folds) >= _MAX_PENDING_FOLDS:
+    """Register a span's folded-message writer until the span ends or is garbage collected.
+
+    The oldest pending writer is dropped when the limit is reached.
+    """
+    span_key = _span_key(span.get_span_context())
+    if span_key in pending_folds:
+        return
+    if len(pending_folds) >= _MAX_PENDING_FOLDS:
         with suppress(StopIteration, RuntimeError, KeyError):
             del pending_folds[next(iter(pending_folds))]
     pending_folds[span_key] = build_folded_messages
+    # A span that never ends is dropped here once nothing references it.
+    weakref.finalize(span, pending_folds.pop, span_key, None).atexit = False
+
+
+def _folded_value(field: str, value: Any) -> str:
+    """Return *value* as text, keeping just over the content limit of a large field.
+
+    ``build_messages`` cuts and marks anything over the limit the same way, so the folded messages don't change.
+    """
+    text = str(value)
+    return text[: get_conversation_max_len() + 1] if _CAPPED_FIELD_RE.match(field) else text
 
 
 def _build_messages(index_map: Dict[int, Dict[str, str]]) -> str:
@@ -198,7 +219,8 @@ class SpanIOProcessor(SpanProcessor):  # type: ignore[misc]
         return True
 
     def shutdown(self) -> None:
-        """No-op shutdown."""
+        """Drop the folded messages of spans that never ended."""
+        self._pending_folds.clear()
 
     @staticmethod
     def _fold_creation_attributes(span: Span) -> None:
@@ -274,14 +296,14 @@ class SpanIOProcessor(SpanProcessor):  # type: ignore[misc]
                 if indexed:
                     if not span.is_recording():
                         return
-                    _register_fold(pending_folds, _span_key(span.get_span_context()), build_folded_messages)
+                    _register_fold(pending_folds, span, build_folded_messages)
                     kind, idx_s, field = indexed.group(1), indexed.group(2), indexed.group(3)
                     idx = int(idx_s)
                     if kind.startswith("prompt"):
-                        prompts.setdefault(idx, {})[field] = str(value)
+                        prompts.setdefault(idx, {})[field] = _folded_value(field, value)
                         gen_ai_owns_input = gen_ai_owns_input or _input_is_empty()
                     else:
-                        completions.setdefault(idx, {})[field] = str(value)
+                        completions.setdefault(idx, {})[field] = _folded_value(field, value)
                         gen_ai_owns_output = gen_ai_owns_output or _output_is_empty()
                     return
 

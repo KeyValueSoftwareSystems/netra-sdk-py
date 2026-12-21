@@ -128,6 +128,31 @@ class TestBuildMessages:
         assert len(serialised) <= limit
         assert isinstance(json.loads(serialised), list)
 
+    @pytest.mark.parametrize("prefix_len", [3_000, 4_000, 8_000])
+    def test_non_ascii_content_is_shortened_not_blanked(self, attribute_limit, prefix_len: int) -> None:
+        """Escaped non-ASCII text is far wider than its length, so the cut is measured on the escaped form."""
+        attribute_limit(50_000)
+        system = {"role": "system", "content": "You are helpful."}
+        long_text = "中" * prefix_len + "a" * 46_000
+
+        serialised = build_messages([system, {"role": "user", "content": long_text}])
+        entries = json.loads(serialised)
+
+        assert len(serialised) <= 50_000
+        assert entries[0] == system
+        assert entries[1][TRUNCATION_MARKER_KEY] is True
+        assert entries[1]["content"].startswith("中" * 100)
+        assert entries[1]["content"].endswith(TRUNCATION_ELLIPSIS)
+
+    def test_a_single_non_ascii_message_is_shortened_to_fit(self, attribute_limit) -> None:
+        attribute_limit(1_000)
+
+        serialised = build_messages([{"role": "user", "content": "😀" * 500 + "a" * 500}])
+        (entry,) = json.loads(serialised)
+
+        assert len(serialised) <= 1_000
+        assert entry["content"].startswith("😀") and entry[TRUNCATION_MARKER_KEY] is True
+
 
 class TestToJson:
     def test_sdk_models_and_unknown_objects_are_encoded_instead_of_raising(self) -> None:

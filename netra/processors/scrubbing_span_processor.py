@@ -83,7 +83,12 @@ class ScrubbingSpanProcessor(SpanProcessor):  # type: ignore[misc]
             if hasattr(span, "_attributes") and span._attributes:
                 scrubbed_attributes = {}
                 for key, value in span._attributes.items():
-                    scrubbed_key, scrubbed_value = self._scrub_key_value(key, value)
+                    try:
+                        scrubbed_key, scrubbed_value = self._scrub_key_value(key, value)
+                    except Exception:
+                        # Fail closed: a value that can't be scrubbed is never exported as it was.
+                        logger.exception(f"Error scrubbing span attribute {key!r}")
+                        scrubbed_key, scrubbed_value = key, self.scrub_replacement
                     scrubbed_attributes[scrubbed_key] = scrubbed_value
 
                 # Replace the attributes with scrubbed versions
@@ -157,8 +162,9 @@ class ScrubbingSpanProcessor(SpanProcessor):  # type: ignore[misc]
     def _scrub_json_string(self, value: str) -> str:
         """Scrub the values inside a JSON value so it stays valid JSON; non-JSON text is scrubbed as a string.
 
-        Only the values' patterns are scrubbed, as for any other string: keys inside the JSON are user data
-        (function arguments, message fields), so they don't trigger key-based scrubbing.
+        Values and keys are scrubbed for patterns, as any other string is: keys inside the JSON are user data
+        (function arguments, message fields), so they don't trigger key-based scrubbing. JSON nested too deep
+        to walk is scrubbed as a string.
 
         Args:
             value: The attribute value
@@ -168,30 +174,51 @@ class ScrubbingSpanProcessor(SpanProcessor):  # type: ignore[misc]
         """
         try:
             parsed = json.loads(value)
-        except ValueError:
+            scrubbed = self._scrub_json_values(parsed)
+            return value if scrubbed == parsed else json.dumps(scrubbed, ensure_ascii=False)
+        except (ValueError, RecursionError):
             return self._scrub_string_value(value)
-        scrubbed = self._scrub_json_values(parsed)
-        return value if scrubbed == parsed else json.dumps(scrubbed, ensure_ascii=False)
 
     def _scrub_json_values(self, value: Any) -> Any:
-        """Recursively scrub sensitive patterns from the string and number values of parsed JSON.
+        """Recursively scrub sensitive patterns from the keys, strings and numbers of parsed JSON.
 
         Args:
             value: The parsed JSON value
 
         Returns:
-            The value with every matching string or number replaced
+            The value with every matching key, string or number replaced
         """
         if isinstance(value, str):
             return self._scrub_string_value(value)
         if isinstance(value, dict):
-            return {key: self._scrub_json_values(item) for key, item in value.items()}
+            return self._scrub_json_object(value)
         if isinstance(value, list):
             return [self._scrub_json_values(item) for item in value]
         if isinstance(value, (int, float)) and not isinstance(value, bool):
             # A number can still be a card or phone number.
             return value if self._scrub_string_value(str(value)) == str(value) else self.scrub_replacement
         return value
+
+    def _scrub_json_object(self, value: Dict[str, Any]) -> Dict[str, Any]:
+        """Scrub a parsed JSON object's keys and values.
+
+        A scrubbed key that clashes with another key gets a numeric suffix, so no value is lost.
+
+        Args:
+            value: The parsed JSON object
+
+        Returns:
+            A new object with every matching key and value replaced
+        """
+        scrubbed: Dict[str, Any] = {}
+        for key, item in value.items():
+            new_key = self._scrub_string_value(key)
+            if new_key != key:
+                base, suffix = new_key, 1
+                while new_key in scrubbed or new_key in value:
+                    new_key, suffix = f"{base}_{suffix}", suffix + 1
+            scrubbed[new_key] = self._scrub_json_values(item)
+        return scrubbed
 
     def _scrub_dict_value(self, value: Dict[str, Any]) -> Dict[str, Any]:
         """Recursively scrub sensitive data from a dictionary value.

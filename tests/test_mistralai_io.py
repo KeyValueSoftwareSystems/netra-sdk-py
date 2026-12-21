@@ -68,3 +68,24 @@ def test_chat_output_from_response_object(mistral):
 
     assert "r2" in span.attributes.values()
     assert json.loads(span.attributes["output"]) == [{"role": "assistant", "content": "Hello", "finish_reason": "stop"}]
+
+
+def test_chat_input_replaces_inline_data_in_chunks(mistral):
+    """Base64 images and documents in chunks become placeholders; text chunks are kept as they are."""
+    span = _span()
+    chunks = [
+        {"type": "text", "text": "Describe this"},
+        {"type": "image_url", "image_url": "data:image/png;base64," + "A" * 1_000},
+        {"type": "document_url", "document_url": "data:application/pdf;base64," + "B" * 1_000},
+    ]
+
+    mistral._set_input_attributes(
+        span, LLMRequestTypeValues.CHAT, {}, {"messages": [{"role": "user", "content": chunks}]}
+    )
+
+    (entry,) = json.loads(span.attributes["input"])
+    assert json.loads(entry["content"]) == [
+        {"type": "text", "text": "Describe this"},
+        {"type": "image_url", "image_url": "[image]"},
+        {"type": "document_url", "document_url": "[file]"},
+    ]

@@ -24,7 +24,7 @@ from wrapt import wrap_function_wrapper
 from netra.instrumentation.libraries.mistralai.config import Config
 from netra.instrumentation.libraries.mistralai.utils import dont_throw
 from netra.instrumentation.libraries.mistralai.version import __version__
-from netra.instrumentation.message_builder import build_messages, to_json
+from netra.instrumentation.message_builder import build_messages, to_json, without_inline_data
 from netra.netra_logger import get_logger
 
 logger = get_logger(__name__)
@@ -95,8 +95,11 @@ def _set_span_attribute(span: Any, name: str, value: Any) -> None:
 
 
 def _content_text(content: Any) -> str:
-    """Return message content as text, JSON-encoding structured content such as chunk lists."""
-    return content if isinstance(content, str) else to_json(content)
+    """Return message content as text, JSON-encoding structured content such as chunk lists.
+
+    Base64 data URLs in chunks (inline images and documents) become ``[image]`` / ``[file]``.
+    """
+    return content if isinstance(content, str) else to_json(without_inline_data(content))
 
 
 @dont_throw

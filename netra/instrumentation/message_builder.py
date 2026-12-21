@@ -18,6 +18,10 @@ _ITEM_SEPARATOR_LEN = len(", ")
 # Max re-measure rounds when shortening contents to fit.
 _MAX_FIT_ROUNDS = 8
 
+# A data URL's header (``data:<mime>;base64,``) is short; only this many leading
+# characters are scanned for its comma so a large non-data-URL string is not walked.
+_MAX_DATA_URL_HEADER_LEN = 256
+
 
 def model_as_dict(obj: Any) -> Dict[str, Any]:
     """Convert an SDK model object to a plain dict."""
@@ -35,6 +39,66 @@ def model_as_dict(obj: Any) -> Dict[str, Any]:
 def to_json(value: Any) -> str:
     """Serialise *value* to JSON, encoding SDK model objects as dicts and anything else as text."""
     return json.dumps(value, default=lambda obj: model_as_dict(obj) or str(obj))
+
+
+def data_url_placeholder(value: str) -> Optional[str]:
+    """Return a short placeholder if ``value`` is a base64 data URL, else None.
+
+    ``data:image/png;base64,...`` becomes ``[image]``; any other media type
+    (e.g. an inline PDF in ``file_data``) becomes ``[file]``.
+    """
+    if not value.startswith("data:"):
+        return None
+    header_end = value.find(",", 0, _MAX_DATA_URL_HEADER_LEN)
+    if header_end == -1 or not value[:header_end].endswith(";base64"):
+        return None
+    return "[image]" if value.startswith("data:image/") else "[file]"
+
+
+class CharBudget:
+    """Characters of string content one copy may still keep, shared across the whole walk."""
+
+    __slots__ = ("remaining",)
+
+    def __init__(self, remaining: int) -> None:
+        self.remaining = remaining
+
+    def take(self, text: str) -> str:
+        """Return as much of ``text`` as the budget still allows, and charge it."""
+        kept = text[: max(self.remaining, 0)]
+        self.remaining -= len(kept)
+        return kept
+
+
+def without_inline_data(value: Any, budget: Optional[CharBudget] = None) -> Any:
+    """Copy ``value`` with every base64 data URL replaced by a short placeholder.
+
+    Image and file content parts usually carry their bytes as base64 data URLs;
+    serialising those in full only for the attribute length limit to cut them
+    leaves unreadable base64 on the span. When a ``budget`` is given, all the
+    strings in the copy together keep at most that many characters, and list
+    items past the point it runs out are left out, so serialising the copy
+    never encodes more text than the attribute could hold, however the content
+    is split into parts. The caller's objects are never mutated.
+    """
+    if isinstance(value, str):
+        if placeholder := data_url_placeholder(value):
+            if budget is not None:
+                budget.remaining -= len(placeholder)
+            return placeholder
+        return value if budget is None else budget.take(value)
+    if isinstance(value, dict):
+        return {key: without_inline_data(item, budget) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        copy: List[Any] = []
+        for item in value:
+            if budget is not None and budget.remaining <= 0:
+                break
+            copy.append(without_inline_data(item, budget))
+        return copy
+    if as_dict := model_as_dict(value):
+        return without_inline_data(as_dict, budget)
+    return value
 
 
 def build_messages(entries: Sequence[Any]) -> str:
@@ -126,10 +190,26 @@ def _fair_shares(sizes: List[int], budget: int) -> List[int]:
 
 
 def _shorten(entry: Any, text: Optional[str], size: int, limit: int) -> Any:
-    """Cut *entry*'s content to about *limit* serialised characters."""
+    """Cut *entry*'s content to at most *limit* serialised characters."""
     if text is None or limit >= size:
         return entry
-    return _with_truncated_content(entry, text[: len(text) * limit // size])
+    return _with_truncated_content(entry, text[: _fitting_prefix_len(text, limit)])
+
+
+def _fitting_prefix_len(text: str, limit: int) -> int:
+    """Return the length of the longest prefix of *text* whose JSON-escaped form takes at most *limit* characters.
+
+    Escaping widens characters unevenly (a non-ASCII character takes six), so the cut is searched for rather
+    than scaled from the escaped size.
+    """
+    low, high = 0, min(len(text), limit)
+    while low < high:
+        mid = (low + high + 1) // 2
+        if len(to_json(text[:mid])) - len('""') <= limit:
+            low = mid
+        else:
+            high = mid - 1
+    return low
 
 
 def _trailing_fit_count(entries: List[Any], max_len: int) -> int:

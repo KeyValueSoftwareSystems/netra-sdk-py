@@ -412,3 +412,43 @@ class TestScrubbingSpanProcessor:
         }
         assert "Zoë" in mock_span._attributes["input"]
         assert json.loads(mock_span._attributes["output"]) == {"card": "[SCRUBBED]", "max_tokens": 256}
+
+    def test_json_keys_with_sensitive_patterns_are_scrubbed(self):
+        """Keys inside JSON input/output are user data and are scrubbed for patterns like values."""
+        processor = ScrubbingSpanProcessor()
+
+        assert processor._scrub_json_string('{"alice@example.com": 3}') == '{"[SCRUBBED]": 3}'
+
+    def test_json_keys_that_scrub_to_the_same_value_keep_every_value(self):
+        processor = ScrubbingSpanProcessor()
+
+        scrubbed = json.loads(processor._scrub_json_string('{"a@example.com": 1, "b@example.com": 2}'))
+
+        assert scrubbed == {"[SCRUBBED]": 1, "[SCRUBBED]_1": 2}
+
+    def test_deeply_nested_json_is_scrubbed_as_text(self):
+        """JSON too deep to walk falls back to scrubbing the text, and the rest of the span is still scrubbed."""
+        processor = ScrubbingSpanProcessor()
+        span = Mock()
+        span._attributes = {"output": "[" * 2_000 + '"bob@example.com"' + "]" * 2_000, "note": "call bob@example.com"}
+
+        processor.on_end(span)
+
+        assert "bob@example.com" not in span._attributes["output"]
+        assert span._attributes["note"] == "call [SCRUBBED]"
+
+    def test_an_attribute_that_fails_to_scrub_is_replaced_and_the_rest_still_scrubbed(self):
+        processor = ScrubbingSpanProcessor()
+        span = Mock()
+        span._attributes = {"input": "boom", "note": "mail bob@example.com"}
+        original = processor._scrub_key_value
+
+        def failing(key, value):
+            if key == "input":
+                raise RuntimeError("scrub failed")
+            return original(key, value)
+
+        with patch.object(processor, "_scrub_key_value", side_effect=failing):
+            processor.on_end(span)
+
+        assert span._attributes == {"input": "[SCRUBBED]", "note": "mail [SCRUBBED]"}

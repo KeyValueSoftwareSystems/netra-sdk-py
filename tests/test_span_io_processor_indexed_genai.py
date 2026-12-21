@@ -4,12 +4,15 @@ The folded messages are written when the span ends, by replacing the attributes 
 processors and the exporter receive, so the tests read the exported span.
 """
 
+import gc
 import json
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from opentelemetry.sdk.trace import ReadableSpan, Span, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor, SpanExporter, SpanExportResult
 
+from netra.instrumentation import message_builder
+from netra.instrumentation.message_builder import build_messages, tool_call_entry
 from netra.processors import span_io_processor
 from netra.processors.instrumentation_span_processor import InstrumentationSpanProcessor
 from netra.processors.span_io_processor import SpanIOProcessor
@@ -168,3 +171,47 @@ def test_pending_folds_of_spans_that_never_end_are_bounded(monkeypatch):
         span.set_attribute("gen_ai.prompt.0.content", "hi")
 
     assert list(processor._pending_folds) == [span_io_processor._span_key(s.get_span_context()) for s in spans[1:]]
+
+
+def test_pending_fold_of_a_span_that_is_dropped_without_ending_is_released():
+    processor = SpanIOProcessor()
+    provider = TracerProvider()
+    provider.add_span_processor(processor)
+    span = provider.get_tracer("test").start_span("abandoned.stream")
+    span.set_attribute("gen_ai.prompt.0.content", "hi")
+    assert processor._pending_folds
+
+    del span
+    gc.collect()
+
+    assert processor._pending_folds == {}
+
+
+def test_shutdown_drops_pending_folds():
+    processor = SpanIOProcessor()
+    provider = TracerProvider()
+    provider.add_span_processor(processor)
+    span = provider.get_tracer("test").start_span("stream")
+    span.set_attribute("gen_ai.prompt.0.content", "hi")
+
+    processor.shutdown()
+
+    assert processor._pending_folds == {}
+
+
+def test_oversized_folded_content_matches_messages_built_directly(monkeypatch):
+    """Large folded fields are kept only to just over the content limit, which builds the same messages."""
+    monkeypatch.setattr(span_io_processor, "get_conversation_max_len", lambda: 100)
+    monkeypatch.setattr(message_builder, "get_conversation_max_len", lambda: 100)
+    content, arguments = "x" * 5_000, '{"q": "' + "y" * 5_000 + '"}'
+    span, exporter = _start_span()
+    span.set_attribute("gen_ai.prompt.0.role", "user")
+    span.set_attribute("gen_ai.prompt.0.content", content)
+    span.set_attribute("gen_ai.completion.0.role", "assistant")
+    span.set_attribute("gen_ai.completion.0.tool_calls.0.name", "lookup")
+    span.set_attribute("gen_ai.completion.0.tool_calls.0.arguments", arguments)
+
+    attrs = _end(span, exporter)
+
+    assert attrs["input"] == build_messages([{"role": "user", "content": content}])
+    assert attrs["output"] == build_messages([tool_call_entry("lookup", arguments)])

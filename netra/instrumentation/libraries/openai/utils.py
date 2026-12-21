@@ -12,10 +12,12 @@ from opentelemetry.trace import Span
 
 from netra.config import Config, get_attribute_max_len
 from netra.instrumentation.message_builder import (
+    CharBudget,
     build_chat_input,
     build_completion_output,
     build_response_api_input,
     model_as_dict,
+    without_inline_data,
 )
 from netra.netra_logger import get_logger
 from netra.span_wrapper import ATTRIBUTE, UsageModel
@@ -44,9 +46,6 @@ OUTPUT_ATTRIBUTE = "output"
 # Decision input item types that carry a tool invocation, mapped to the key holding its arguments.
 _DECISION_TOOL_CALL_ARGUMENT_KEYS: Dict[str, str] = {"function_call": "arguments", "custom_tool_call": "input"}
 _DECISION_TOOL_OUTPUT_TYPES = ("function_call_output", "custom_tool_call_output")
-# A data URL's header (``data:<mime>;base64,``) is short; only this many leading
-# characters are scanned for its comma so a large non-data-URL string is not walked.
-_MAX_DATA_URL_HEADER_LEN = 256
 # Separator ``json.dumps`` puts between array items; used when arrays are assembled from pre-encoded items.
 _JSON_ITEM_SEPARATOR = ", "
 # Decisions API (``client.decisions.create``): the questions are recorded as the last
@@ -138,66 +137,6 @@ def _set_decision_request_attributes(span: Span, kwargs: Dict[str, Any]) -> None
         logger.warning("netra.instrumentation.libraries.openai: failed to record decision input", exc_info=True)
 
 
-def _data_url_placeholder(value: str) -> Optional[str]:
-    """Return a short placeholder if ``value`` is a base64 data URL, else None.
-
-    ``data:image/png;base64,...`` becomes ``[image]``; any other media type
-    (e.g. an inline PDF in ``file_data``) becomes ``[file]``.
-    """
-    if not value.startswith("data:"):
-        return None
-    header_end = value.find(",", 0, _MAX_DATA_URL_HEADER_LEN)
-    if header_end == -1 or not value[:header_end].endswith(";base64"):
-        return None
-    return "[image]" if value.startswith("data:image/") else "[file]"
-
-
-class _CharBudget:
-    """Characters of string content one copy may still keep, shared across the whole walk."""
-
-    __slots__ = ("remaining",)
-
-    def __init__(self, remaining: int) -> None:
-        self.remaining = remaining
-
-    def take(self, text: str) -> str:
-        """Return as much of ``text`` as the budget still allows, and charge it."""
-        kept = text[: max(self.remaining, 0)]
-        self.remaining -= len(kept)
-        return kept
-
-
-def _without_inline_data(value: Any, budget: Optional[_CharBudget] = None) -> Any:
-    """Copy ``value`` with every base64 data URL replaced by a short placeholder.
-
-    Image and file content parts usually carry their bytes as base64 data URLs;
-    serialising those in full only for the attribute length limit to cut them
-    leaves unreadable base64 on the span. When a ``budget`` is given, all the
-    strings in the copy together keep at most that many characters, and list
-    items past the point it runs out are left out, so serialising the copy
-    never encodes more text than the attribute could hold, however the content
-    is split into parts. The caller's objects are never mutated.
-    """
-    if isinstance(value, str):
-        if placeholder := _data_url_placeholder(value):
-            if budget is not None:
-                budget.remaining -= len(placeholder)
-            return placeholder
-        return value if budget is None else budget.take(value)
-    if isinstance(value, dict):
-        return {key: _without_inline_data(item, budget) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        copy: List[Any] = []
-        for item in value:
-            if budget is not None and budget.remaining <= 0:
-                break
-            copy.append(_without_inline_data(item, budget))
-        return copy
-    if as_dict := model_as_dict(value):
-        return _without_inline_data(as_dict, budget)
-    return value
-
-
 def _as_prompt_content(content: Any, max_len: int) -> str:
     """Render message content as a string of at most ``max_len`` characters.
 
@@ -205,7 +144,7 @@ def _as_prompt_content(content: Any, max_len: int) -> str:
     and at most ``max_len`` characters of text across all parts kept before
     anything is encoded.
     """
-    elided = _without_inline_data(content, _CharBudget(max_len))
+    elided = without_inline_data(content, CharBudget(max_len))
     rendered = elided if isinstance(elided, str) else json.dumps(elided, default=str)
     return rendered[:max_len]
 
@@ -345,8 +284,8 @@ def _encode_items_within(items: List[Any], max_len: int) -> List[str]:
     used = len("[]")
     for item in items:
         room = max_len - used - (len(_JSON_ITEM_SEPARATOR) if encoded else 0)
-        budget = _CharBudget(room)
-        copy = _without_inline_data(item, budget)
+        budget = CharBudget(room)
+        copy = without_inline_data(item, budget)
         if budget.remaining <= 0:
             break
         value = json.dumps(copy, default=str)

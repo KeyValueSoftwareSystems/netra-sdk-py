@@ -1288,11 +1288,11 @@ class TestDecisionRequestAttributes:
 
     def test_content_parts_share_one_text_budget_before_encoding(self):
         """However content is split, at most the budget's worth of text is copied, so encoding stays bounded."""
-        from netra.instrumentation.libraries.openai.utils import _CharBudget, _without_inline_data
+        from netra.instrumentation.message_builder import CharBudget, without_inline_data
 
         parts = [{"type": "input_text", "text": "x" * 40_000} for _ in range(100)]
 
-        copy = _without_inline_data(parts, _CharBudget(50_000))
+        copy = without_inline_data(parts, CharBudget(50_000))
 
         # Every string counts, including each part's 10-character "input_text" type.
         assert [len(part["text"]) for part in copy] == [40_000, 9_980]

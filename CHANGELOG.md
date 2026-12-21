@@ -6,20 +6,23 @@ The format is based on Keep a Changelog and this project adheres to Semantic Ver
 
 ## [Unreleased]
 
+### Removed
+
+- **Breaking: indexed `gen_ai.prompt.N.*` / `gen_ai.completion.N.*` attributes** - Each span carries its conversation only as JSON arrays of `{role, content}` messages in `input` and `output`. The indexed attributes are no longer exported, including ones written by third-party instrumentations (they are folded into `input` / `output`). Evaluator mappings and dashboards that read them must read the span's `input` / `output` instead, for example `metadata."gen_ai.completion.0.content"` becomes `output[0].content` and `metadata."gen_ai.prompt.1.content"` becomes `input[1].content`. Requires a Netra platform release that reads span `input`/`output`.
+
 ### Changed
 
-- **LLM messages are recorded only in `input`/`output`** - Each span carries its conversation as JSON arrays of `{role, content}` messages in `input` and `output`. The indexed `gen_ai.prompt.N.*` / `gen_ai.completion.N.*` attributes are no longer exported, including ones written by third-party instrumentations. Evaluator mappings and dashboards that read them (for example `metadata."gen_ai.completion.0.content"`) must read the span's `input` / `output` instead (for example `output[0].content`). Requires a Netra platform release that reads span `input`/`output`.
 - **Long conversations stay valid JSON** - When `input`/`output` exceed `NETRA_ATTRIBUTE_MAX_LEN`, long contents are shortened and marked `__truncated__`. When that isn't enough, the oldest messages are dropped.
-- **One shape for tool calls** - Every instrumentation records a tool call as an assistant entry whose `content` is `{"name", "arguments"}`, and a tool result as a `tool` entry; both carry the call id as `tool_call_id` when there is one. The exception is the `google-genai` request: earlier function calls in `contents` are still recorded as `Function Call: <name>, Args: <args>` text with role `model`.
+- **One shape for tool calls** - A tool call is recorded as an assistant entry whose `content` is `{"name", "arguments"}`, and a tool result as a `tool` entry; both carry the call id as `tool_call_id` when there is one. Exceptions: the `google-genai` request still records earlier function calls in `contents` as `Function Call: <name>, Args: <args>` text with role `model`; Mistral and Cohere record no tool-call entries (Cohere records only the response text); Pydantic AI records tool calls only in its own `pydantic_ai.*` attributes, not in `input`/`output`; Agno tool results have no `tool_call_id`.
 
 ### Fixed
 
 - **Speech responses recorded as output** - Cartesia, ElevenLabs and Deepgram responses and transcripts are written to `output`.
-- **SDK object content kept** - Message content such as Mistral or Cohere chunk lists is serialised as JSON instead of being dropped.
+- **SDK object content kept** - Message content such as Mistral or Cohere chunk lists is serialised as JSON instead of being dropped. Base64 images and files inside Mistral chunks are recorded as `[image]` / `[file]`, as OpenAI content parts already are.
 - **LiveKit turn registry no longer grows per call** - Ended `user_turn` spans are removed from the registry.
 - **LiveKit greeting no longer becomes the trace input** - An `agent_turn` with no user message (the agent speaking first) gets no `input`, instead of one holding only the system instructions. A turn the user spoke in still reads `[system, user]`.
 - **Mistral response objects recorded** - The response id and output are read from Mistral SDK response objects, not only from dicts.
-- **Scrubbing keeps `input`/`output` valid JSON** - Sensitive values inside JSON `input`/`output` are scrubbed one by one, so the JSON stays parseable; keys inside it don't trigger key-based scrubbing.
+- **Scrubbing keeps `input`/`output` valid JSON** - Sensitive values and keys inside JSON `input`/`output` are scrubbed one by one, so the JSON stays parseable; keys inside it don't trigger key-based scrubbing. JSON nested too deep to walk is scrubbed as text, and an attribute that fails to scrub is replaced with `[SCRUBBED]` instead of leaving the whole span unscrubbed.
 
 ## [1.5.1] - 2026-12-11
 
