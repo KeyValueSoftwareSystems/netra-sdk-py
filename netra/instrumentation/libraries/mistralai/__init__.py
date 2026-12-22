@@ -24,7 +24,13 @@ from wrapt import wrap_function_wrapper
 from netra.instrumentation.libraries.mistralai.config import Config
 from netra.instrumentation.libraries.mistralai.utils import dont_throw
 from netra.instrumentation.libraries.mistralai.version import __version__
-from netra.instrumentation.message_builder import build_messages, content_text
+from netra.instrumentation.message_builder import (
+    build_messages,
+    content_text,
+    merge_tool_call_deltas,
+    ordered_tool_calls,
+    tool_call_entries,
+)
 from netra.netra_logger import get_logger
 
 logger = get_logger(__name__)
@@ -81,6 +87,11 @@ WRAPPED_METHODS = [
 _TRACER_NAME = "netra.instrumentation.mistralai"
 
 
+def _field(value: Any, name: str) -> Any:
+    """Read ``name`` from a dict or an SDK model object."""
+    return value.get(name) if isinstance(value, dict) else getattr(value, name, None)
+
+
 def should_send_prompts() -> bool:
     return (os.getenv("TRACELOOP_TRACE_CONTENT") or "true").lower() == "true" or context_api.get_value(
         "override_enable_content_tracing"
@@ -110,13 +121,13 @@ def _set_input_attributes(
             messages = kwargs.get("messages", [])
             entries = []
             for message in messages:
-                if hasattr(message, "content"):
-                    content, role = message.content, message.role
-                else:
-                    content = message.get("content", "")
-                    role = message.get("role", "user")
-                if content is not None and content != "":
-                    entries.append({"role": role, "content": content_text(content)})
+                role = _field(message, "role") or "user"
+                if content := _field(message, "content"):
+                    entry = {"role": role, "content": content_text(content)}
+                    if role == "tool" and (tool_call_id := _field(message, "tool_call_id")):
+                        entry["tool_call_id"] = tool_call_id
+                    entries.append(entry)
+                entries.extend(tool_call_entries(_field(message, "tool_calls")))
             if entries:
                 span.set_attribute("input", build_messages(entries))
         else:
@@ -158,17 +169,16 @@ def _set_response_attributes(span: Any, llm_request_type: LLMRequestTypeValues, 
             else:
                 continue
 
-            if hasattr(message, "content"):
-                content, role = message.content, message.role
-            else:
-                content = message.get("content", "")
-                role = message.get("role", "assistant")
-
-            if content is not None and content != "":
-                entry = {"role": role, "content": content_text(content)}
-                if finish_reason:
-                    entry["finish_reason"] = finish_reason
-                entries.append(entry)
+            choice_entries = []
+            if content := _field(message, "content"):
+                choice_entries.append(
+                    {"role": _field(message, "role") or "assistant", "content": content_text(content)}
+                )
+            choice_entries.extend(tool_call_entries(_field(message, "tool_calls")))
+            # finish_reason belongs to the choice; record it on the choice's last entry.
+            if choice_entries and finish_reason:
+                choice_entries[-1]["finish_reason"] = finish_reason
+            entries.extend(choice_entries)
         if entries:
             span.set_attribute("output", build_messages(entries))
 
@@ -220,6 +230,8 @@ def _accumulate_streaming_response(
         choices=[],
         usage=UsageInfo(prompt_tokens=0, total_tokens=0, completion_tokens=0),
     )
+    # Streamed tool calls per choice, merged as they arrive (see merge_tool_call_deltas).
+    tool_calls: Dict[int, Dict[str, Any]] = {}
 
     try:
         for res in response:
@@ -258,7 +270,11 @@ def _accumulate_streaming_response(
                         accumulated_response.choices[idx].message.content += delta.content
                     if hasattr(delta, "role") and delta.role:
                         accumulated_response.choices[idx].message.role = delta.role
+                    if delta_tool_calls := getattr(delta, "tool_calls", None):
+                        merge_tool_call_deltas(tool_calls.setdefault(idx, {}), delta_tool_calls)
 
+        for idx, message in tool_calls.items():
+            accumulated_response.choices[idx].message.tool_calls = ordered_tool_calls(message["tool_calls"])
         _set_response_attributes(span, llm_request_type, accumulated_response)
         span.set_status(Status(StatusCode.OK))
     finally:
@@ -278,6 +294,8 @@ async def _aaccumulate_streaming_response(
         choices=[],
         usage=UsageInfo(prompt_tokens=0, total_tokens=0, completion_tokens=0),
     )
+    # Streamed tool calls per choice, merged as they arrive (see merge_tool_call_deltas).
+    tool_calls: Dict[int, Dict[str, Any]] = {}
 
     try:
         async for res in response:
@@ -316,7 +334,11 @@ async def _aaccumulate_streaming_response(
                         accumulated_response.choices[idx].message.content += delta.content
                     if hasattr(delta, "role") and delta.role:
                         accumulated_response.choices[idx].message.role = delta.role
+                    if delta_tool_calls := getattr(delta, "tool_calls", None):
+                        merge_tool_call_deltas(tool_calls.setdefault(idx, {}), delta_tool_calls)
 
+        for idx, message in tool_calls.items():
+            accumulated_response.choices[idx].message.tool_calls = ordered_tool_calls(message["tool_calls"])
         _set_response_attributes(span, llm_request_type, accumulated_response)
         span.set_status(Status(StatusCode.OK))
     finally:

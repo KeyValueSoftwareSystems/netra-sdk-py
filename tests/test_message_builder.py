@@ -353,3 +353,22 @@ class TestStreamedToolCalls:
         ]
         order_tool_calls(choices)
         assert [call["id"] for call in message["tool_calls"]] == ["c1", "c2"]
+
+    def test_a_fragment_with_a_new_id_starts_a_new_call(self) -> None:
+        """Whole calls that repeat an index (Mistral) stay apart; dict arguments are encoded as JSON."""
+        message: dict = {"role": "assistant", "content": ""}
+        merge_tool_call_deltas(
+            message,
+            [
+                {"index": 0, "id": "a", "function": {"name": "f", "arguments": {"x": 1}}},
+                {"index": 0, "id": "b", "function": {"name": "g", "arguments": "{}"}},
+                {"index": 0, "id": "b", "function": {"arguments": ""}},
+            ],
+        )
+
+        order_tool_calls([{"message": message}])
+
+        assert message["tool_calls"] == [
+            {"id": "a", "type": "function", "function": {"name": "f", "arguments": '{"x": 1}'}},
+            {"id": "b", "type": "function", "function": {"name": "g", "arguments": "{}"}},
+        ]

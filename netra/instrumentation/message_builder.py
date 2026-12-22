@@ -287,8 +287,9 @@ def merge_tool_call_deltas(message: Dict[str, Any], tool_call_deltas: Any) -> No
     """Merge streamed OpenAI-style tool-call fragments into ``message["tool_calls"]``, keyed by call index.
 
     A call's ``id`` comes from the fragment that carries it; its ``function.name`` and
-    ``function.arguments`` are joined across fragments. Call :func:`order_tool_calls` when
-    the stream ends to turn the keyed calls into a list.
+    ``function.arguments`` are joined across fragments. A fragment with a new id starts a new
+    call, since providers that stream whole calls (Mistral) may repeat an index. Calls are keyed
+    by ``(index, n)``; call :func:`order_tool_calls` when the stream ends to turn them into a list.
     """
     calls = message.setdefault("tool_calls", {})
     for delta in tool_call_deltas or []:
@@ -296,14 +297,25 @@ def merge_tool_call_deltas(message: Dict[str, Any], tool_call_deltas: Any) -> No
             delta = model_as_dict(delta)
             if not delta:
                 continue
-        index = delta.get("index", 0)
-        if index not in calls:
-            calls[index] = {"id": "", "type": "function", "function": {"name": "", "arguments": ""}}
-        if delta.get("id"):
-            calls[index]["id"] = delta["id"]
+        index = delta.get("index") or 0
+        key = max((key for key in calls if key[0] == index), default=None)
+        call_id = delta.get("id")
+        if key is None or (call_id and calls[key]["id"] and calls[key]["id"] != call_id):
+            key = (index, 0 if key is None else key[1] + 1)
+            calls[key] = {"id": "", "type": "function", "function": {"name": "", "arguments": ""}}
+        if call_id:
+            calls[key]["id"] = call_id
         if func := delta.get("function"):
-            calls[index]["function"]["name"] += func.get("name") or ""
-            calls[index]["function"]["arguments"] += func.get("arguments") or ""
+            arguments = func.get("arguments")
+            calls[key]["function"]["name"] += func.get("name") or ""
+            calls[key]["function"]["arguments"] += (
+                arguments if isinstance(arguments, str) else "" if arguments is None else to_json(arguments)
+            )
+
+
+def ordered_tool_calls(calls: Dict[Any, Any]) -> List[Any]:
+    """Return the calls merged by :func:`merge_tool_call_deltas` as a list, in index order."""
+    return [calls[key] for key in sorted(calls)]
 
 
 def order_tool_calls(choices: Any) -> None:
@@ -311,7 +323,7 @@ def order_tool_calls(choices: Any) -> None:
     for choice in choices or []:
         message = choice.get("message", {})
         if isinstance(message.get("tool_calls"), dict):
-            message["tool_calls"] = [message["tool_calls"][i] for i in sorted(message["tool_calls"].keys())]
+            message["tool_calls"] = ordered_tool_calls(message["tool_calls"])
 
 
 def build_chat_input(messages: Any) -> Optional[str]:

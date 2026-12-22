@@ -42,6 +42,7 @@ from netra.instrumentation.message_builder import (
     build_messages,
     merge_tool_call_deltas,
     model_as_dict,
+    ordered_tool_calls,
     tool_call_entries,
 )
 from netra.instrumentation.span_utils import record_span_timing, should_send_prompts
@@ -250,7 +251,7 @@ def _merge_streamed_tool_calls(tool_calls: List[Any]) -> List[Any]:
         return tool_calls
     message: Dict[str, Any] = {}
     merge_tool_call_deltas(message, fragments)
-    return [message["tool_calls"][index] for index in sorted(message["tool_calls"])]
+    return ordered_tool_calls(message["tool_calls"])
 
 
 class _LlmStreamOutputMixin:

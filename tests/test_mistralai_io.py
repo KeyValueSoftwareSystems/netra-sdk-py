@@ -1,5 +1,6 @@
 """Tests for the structured ``input``/``output`` built by the MistralAI instrumentation."""
 
+import asyncio
 import importlib
 import json
 import sys
@@ -16,8 +17,8 @@ MODULE = "netra.instrumentation.libraries.mistralai"
 def mistral():
     """Import the instrumentation with the ``mistralai`` types it needs stubbed out."""
     sdk, models = ModuleType("mistralai"), ModuleType("mistralai.models")
-    sdk.AssistantMessage = sdk.ChatCompletionChoice = sdk.UsageInfo = object
-    models.ChatCompletionResponse = object
+    sdk.AssistantMessage = sdk.ChatCompletionChoice = sdk.UsageInfo = SimpleNamespace
+    models.ChatCompletionResponse = SimpleNamespace
     with patch.dict(sys.modules, {"mistralai": sdk, "mistralai.models": models}):
         for name in [name for name in sys.modules if name.startswith(MODULE)]:
             del sys.modules[name]
@@ -89,3 +90,121 @@ def test_chat_input_replaces_inline_data_in_chunks(mistral):
         {"type": "image_url", "image_url": "[image]"},
         {"type": "document_url", "document_url": "[file]"},
     ]
+
+
+class _SdkModel(SimpleNamespace):
+    """A Mistral SDK (pydantic) model: fields as attributes and through ``model_dump``."""
+
+    def model_dump(self):
+        return {key: value.model_dump() if isinstance(value, _SdkModel) else value for key, value in vars(self).items()}
+
+
+def _tool_call(call_id, name, arguments, index=0):
+    """A tool call as the Mistral SDK returns it: arguments may be a dict or JSON text."""
+    return _SdkModel(id=call_id, function=_SdkModel(name=name, arguments=arguments), index=index)
+
+
+WEATHER_CALL = {"role": "assistant", "content": json.dumps({"name": "get_weather", "arguments": '{"city": "Paris"}'})}
+
+
+def test_chat_input_records_tool_calls_and_tool_results(mistral):
+    """An assistant turn's tool calls and the tool's result linked by its call id are both recorded."""
+    span = _span()
+    messages = [
+        {"role": "user", "content": "Weather in Paris?"},
+        SimpleNamespace(
+            role="assistant", content=None, tool_calls=[_tool_call("c1", "get_weather", '{"city": "Paris"}')]
+        ),
+        {"role": "tool", "content": "Sunny", "tool_call_id": "c1"},
+    ]
+
+    mistral._set_input_attributes(span, LLMRequestTypeValues.CHAT, {}, {"messages": messages})
+
+    assert json.loads(span.attributes["input"]) == [
+        {"role": "user", "content": "Weather in Paris?"},
+        {**WEATHER_CALL, "tool_call_id": "c1"},
+        {"role": "tool", "content": "Sunny", "tool_call_id": "c1"},
+    ]
+
+
+def test_chat_output_records_tool_calls_with_finish_reason_on_the_last_entry(mistral):
+    """A reply's text and tool calls are all recorded; the finish reason goes on the choice's last entry."""
+    span = _span()
+    message = SimpleNamespace(
+        role="assistant", content="Checking", tool_calls=[_tool_call("c1", "get_weather", {"city": "Paris"})]
+    )
+    response = SimpleNamespace(id="r1", choices=[SimpleNamespace(finish_reason="tool_calls", message=message)])
+
+    mistral._set_response_attributes(span, LLMRequestTypeValues.CHAT, response)
+
+    assert json.loads(span.attributes["output"]) == [
+        {"role": "assistant", "content": "Checking"},
+        {
+            "role": "assistant",
+            "content": json.dumps({"name": "get_weather", "arguments": {"city": "Paris"}}),
+            "tool_call_id": "c1",
+            "finish_reason": "tool_calls",
+        },
+    ]
+
+
+def _stream_event(delta, finish_reason=None):
+    choice = SimpleNamespace(finish_reason=finish_reason, delta=delta)
+    return SimpleNamespace(data=SimpleNamespace(id="r1", model="mistral-test", usage=None, choices=[choice]))
+
+
+STREAMED_TOOL_CALLS = [
+    _stream_event(SimpleNamespace(role="assistant", content="", tool_calls=None)),
+    _stream_event(
+        SimpleNamespace(
+            role=None,
+            content=None,
+            tool_calls=[
+                _tool_call("c1", "get_weather", {"city": "Paris"}),
+                _tool_call("c2", "get_time", "{}"),
+            ],
+        ),
+        "tool_calls",
+    ),
+]
+
+STREAMED_OUTPUT = [
+    {
+        **WEATHER_CALL,
+        "content": json.dumps({"name": "get_weather", "arguments": '{"city": "Paris"}'}),
+        "tool_call_id": "c1",
+    },
+    {
+        "role": "assistant",
+        "content": json.dumps({"name": "get_time", "arguments": "{}"}),
+        "tool_call_id": "c2",
+        "finish_reason": "tool_calls",
+    },
+]
+
+
+def test_stream_records_whole_tool_calls_that_share_an_index(mistral):
+    """Mistral streams whole calls, each with index 0; every call is recorded on its own."""
+    span = _span()
+
+    events = list(mistral._accumulate_streaming_response(span, LLMRequestTypeValues.CHAT, iter(STREAMED_TOOL_CALLS)))
+
+    assert events == STREAMED_TOOL_CALLS
+    assert json.loads(span.attributes["output"]) == STREAMED_OUTPUT
+
+
+def test_async_stream_records_tool_calls(mistral):
+    """The async stream records tool calls the same way."""
+    span = _span()
+
+    async def events():
+        for event in STREAMED_TOOL_CALLS:
+            yield event
+
+    async def consume():
+        return [
+            event async for event in mistral._aaccumulate_streaming_response(span, LLMRequestTypeValues.CHAT, events())
+        ]
+
+    assert asyncio.run(consume()) == STREAMED_TOOL_CALLS
+    assert json.loads(span.attributes["output"]) == STREAMED_OUTPUT
