@@ -157,6 +157,44 @@ def test_content_off_llm_stream_has_no_output(exporter, content_off):
     assert stream._netra_output == "Hello"
 
 
+class _Fragment:
+    """A streamed tool-call fragment as an SDK model, like OpenAI's ``ChoiceDeltaToolCall``."""
+
+    def __init__(self, **fields):
+        self._fields = fields
+
+    def model_dump(self):
+        return self._fields
+
+
+def _streamed_output(exporter, tool_calls):
+    span = exporter.tracer.start_span("gpt-4o")
+    stream = agno_wrappers.LlmSpanStreamingWrapper(span=span, response=iter([]))
+    stream._tool_calls = tool_calls
+
+    stream._finalize()
+
+    (span,) = exporter.get_finished_spans()
+    return json.loads(span.attributes["output"])
+
+
+def test_llm_stream_joins_tool_call_fragments_by_index(exporter):
+    """OpenAI-style fragments of one streamed call become one entry with the full name and arguments."""
+    fragments = [
+        _Fragment(index=0, id="c1", type="function", function={"name": "get_weather", "arguments": ""}),
+        _Fragment(index=0, id=None, type=None, function={"name": None, "arguments": '{"city": '}),
+        _Fragment(index=1, id="c2", type="function", function={"name": "get_time", "arguments": "{}"}),
+        _Fragment(index=0, id=None, type=None, function={"name": None, "arguments": '"Paris"}'}),
+    ]
+
+    assert _streamed_output(exporter, fragments) == TOOL_CALL_ENTRIES
+
+
+def test_llm_stream_keeps_whole_tool_calls(exporter):
+    """Calls streamed whole carry no index and stay one entry each."""
+    assert _streamed_output(exporter, TOOL_CALLS) == TOOL_CALL_ENTRIES
+
+
 def test_content_off_tool_span_has_no_arguments_or_result(exporter, content_off):
     """A tool call records its name but not its arguments or result."""
     function_call = SimpleNamespace(

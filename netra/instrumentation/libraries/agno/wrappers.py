@@ -38,7 +38,12 @@ from netra.instrumentation.libraries.agno.utils import (
     should_suppress_instrumentation,
     update_active_span_with_system_prompt,
 )
-from netra.instrumentation.message_builder import build_messages, tool_call_entries
+from netra.instrumentation.message_builder import (
+    build_messages,
+    merge_tool_call_deltas,
+    model_as_dict,
+    tool_call_entries,
+)
 from netra.instrumentation.span_utils import record_span_timing, should_send_prompts
 from netra.netra_logger import get_logger
 from netra.span_wrapper import SpanType
@@ -235,6 +240,19 @@ class _AgentStreamOutputMixin:
             self._netra_output = output
 
 
+def _merge_streamed_tool_calls(tool_calls: List[Any]) -> List[Any]:
+    """Join streamed OpenAI-style tool-call fragments, which carry an ``index``, into whole calls.
+
+    Providers that stream whole calls carry no ``index``; their calls are returned as they are.
+    """
+    fragments = [model_as_dict(call) for call in tool_calls]
+    if not all(fragment.get("index") is not None for fragment in fragments):
+        return tool_calls
+    message: Dict[str, Any] = {}
+    merge_tool_call_deltas(message, fragments)
+    return [message["tool_calls"][index] for index in sorted(message["tool_calls"])]
+
+
 class _LlmStreamOutputMixin:
     """Output strategy for LLM model streams."""
 
@@ -257,7 +275,7 @@ class _LlmStreamOutputMixin:
             self._netra_output = content
         elif self._tool_calls:
             try:
-                tc_serialized = serialize_value(self._tool_calls, clean=True)
+                tc_serialized = serialize_value(_merge_streamed_tool_calls(self._tool_calls), clean=True)
                 if tc_serialized:
                     try:
                         entries = tool_call_entries(json.loads(tc_serialized))
