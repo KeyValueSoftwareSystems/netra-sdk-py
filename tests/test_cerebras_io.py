@@ -46,3 +46,26 @@ def test_chat_output_from_response_object():
     set_response_attributes(span, SimpleNamespace(model_dump=lambda: response_dict))
 
     assert json.loads(span.attributes["output"]) == [{"role": "assistant", "content": "Hi", "finish_reason": "stop"}]
+
+
+def test_content_off_records_no_input_or_output(monkeypatch):
+    """With content tracing off, prompts and replies are left out but model, usage and id are kept."""
+    monkeypatch.setenv("TRACELOOP_TRACE_CONTENT", "false")
+    span = _span()
+    response_dict = {
+        "id": "r1",
+        "usage": {"total_tokens": 5},
+        "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "Hi"}}],
+    }
+
+    set_request_attributes(
+        span, LLMRequestTypeValues.CHAT, {"model": "llama3.1-8b", "messages": [{"role": "user", "content": "Hi"}]}
+    )
+    set_request_attributes(span, LLMRequestTypeValues.COMPLETION, {"model": "llama3.1-8b", "prompt": "Once upon"})
+    set_response_attributes(span, SimpleNamespace(model_dump=lambda: response_dict))
+
+    assert "input" not in span.attributes
+    assert "output" not in span.attributes
+    assert span.attributes["gen_ai.request.model"] == "llama3.1-8b"
+    assert span.attributes["llm.usage.total_tokens"] == 5
+    assert span.attributes["gen_ai.response.id"] == "r1"

@@ -173,6 +173,24 @@ class TestSpanIO:
 
         assert json.loads(span.attributes["output"]) == [{"role": "assistant", "content": "Hello\nworld"}]
 
+    def test_chat_list_content_is_json_with_inline_data_replaced(self):
+        """Content-part lists become JSON text with base64 images replaced; None content stays null."""
+        span = self._span()
+        parts = [
+            {"type": "text", "text": "What is this?"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
+        ]
+        messages = [{"role": "user", "content": parts}, SimpleNamespace(content=None)]
+
+        _set_input_attributes(span, LLMRequestTypeValues.CHAT, {"messages": messages})
+
+        user, typed = json.loads(span.attributes["input"])
+        assert json.loads(user["content"]) == [
+            {"type": "text", "text": "What is this?"},
+            {"type": "image_url", "image_url": {"url": "[image]"}},
+        ]
+        assert typed == {"role": "user", "content": None}
+
     def test_rerank_documents_and_results(self):
         """Rerank documents and query become input entries and results become output entries."""
         span = self._span()

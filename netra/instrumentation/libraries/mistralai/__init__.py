@@ -24,7 +24,7 @@ from wrapt import wrap_function_wrapper
 from netra.instrumentation.libraries.mistralai.config import Config
 from netra.instrumentation.libraries.mistralai.utils import dont_throw
 from netra.instrumentation.libraries.mistralai.version import __version__
-from netra.instrumentation.message_builder import build_messages, to_json, without_inline_data
+from netra.instrumentation.message_builder import build_messages, content_text
 from netra.netra_logger import get_logger
 
 logger = get_logger(__name__)
@@ -94,14 +94,6 @@ def _set_span_attribute(span: Any, name: str, value: Any) -> None:
     return
 
 
-def _content_text(content: Any) -> str:
-    """Return message content as text, JSON-encoding structured content such as chunk lists.
-
-    Base64 data URLs in chunks (inline images and documents) become ``[image]`` / ``[file]``.
-    """
-    return content if isinstance(content, str) else to_json(without_inline_data(content))
-
-
 @dont_throw
 def _set_input_attributes(
     span: Any, llm_request_type: LLMRequestTypeValues, to_wrap: Dict[str, Any], kwargs: dict[str, Any]
@@ -124,7 +116,7 @@ def _set_input_attributes(
                     content = message.get("content", "")
                     role = message.get("role", "user")
                 if content is not None and content != "":
-                    entries.append({"role": role, "content": _content_text(content)})
+                    entries.append({"role": role, "content": content_text(content)})
             if entries:
                 span.set_attribute("input", build_messages(entries))
         else:
@@ -132,7 +124,7 @@ def _set_input_attributes(
             if isinstance(input_data, str):
                 span.set_attribute("input", build_messages([{"role": "user", "content": input_data}]))
             elif isinstance(input_data, list):
-                entries = [{"role": "user", "content": str(p)} for p in input_data]
+                entries = [{"role": "user", "content": content_text(p)} for p in input_data]
                 if entries:
                     span.set_attribute("input", build_messages(entries))
 
@@ -173,7 +165,7 @@ def _set_response_attributes(span: Any, llm_request_type: LLMRequestTypeValues, 
                 role = message.get("role", "assistant")
 
             if content is not None and content != "":
-                entry = {"role": role, "content": _content_text(content)}
+                entry = {"role": role, "content": content_text(content)}
                 if finish_reason:
                     entry["finish_reason"] = finish_reason
                 entries.append(entry)

@@ -3,6 +3,13 @@
 import json
 from types import SimpleNamespace
 
+import pytest
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+from netra.instrumentation.libraries.agno import utils as agno_utils
+from netra.instrumentation.libraries.agno import wrappers as agno_wrappers
 from netra.instrumentation.libraries.agno.utils import format_messages_as_input, format_response_as_output
 
 TOOL_CALLS = [
@@ -46,3 +53,130 @@ def test_output_text_becomes_assistant_entry():
     response = SimpleNamespace(content="Sunny", tool_calls=None)
 
     assert json.loads(format_response_as_output(response)) == [{"role": "assistant", "content": "Sunny"}]
+
+
+# --------------------------------------------------------------------------------------
+# trace_content=False: no message content on any Agno span
+# --------------------------------------------------------------------------------------
+
+CONTENT_KEYS = ("input", "output", agno_utils.ATTR_MEMORY_INPUT, agno_utils.ATTR_AGENT_INSTRUCTIONS)
+
+
+@pytest.fixture
+def exporter():
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    exporter.tracer = provider.get_tracer("test")
+    return exporter
+
+
+@pytest.fixture
+def content_off(monkeypatch):
+    """Turn content tracing off, as ``Netra.init(trace_content=False)`` does."""
+    monkeypatch.setenv("TRACELOOP_TRACE_CONTENT", "false")
+
+
+def _agent():
+    return SimpleNamespace(
+        name="helper",
+        description=None,
+        model=SimpleNamespace(id="gpt-4o"),
+        instructions=["Be brief"],
+        tools=None,
+    )
+
+
+def _content_attrs(span):
+    return {key: span.attributes[key] for key in CONTENT_KEYS if key in span.attributes}
+
+
+def test_content_on_records_agent_input_output_and_instructions(exporter):
+    """Control case: with content tracing on, the agent span carries input, output and instructions."""
+    with exporter.tracer.start_as_current_span("agent") as span:
+        agno_utils.set_request_attributes(span, _agent(), ("Hi",), {}, "agent")
+        agno_utils.set_response_attributes(span, SimpleNamespace(content="Hello", run_id="run-1"))
+
+    (span,) = exporter.get_finished_spans()
+    assert set(_content_attrs(span)) == {"input", "output", agno_utils.ATTR_AGENT_INSTRUCTIONS}
+
+
+def test_content_off_agent_span_keeps_metadata_only(exporter, content_off):
+    """An agent run records its name, model and run id but no input, output or instructions."""
+    with exporter.tracer.start_as_current_span("agent") as span:
+        agno_utils.set_request_attributes(span, _agent(), ("Hi",), {}, "agent")
+        output = agno_utils.set_response_attributes(span, SimpleNamespace(content="Hello", run_id="run-1"))
+        agno_utils.update_active_span_with_system_prompt(
+            [SimpleNamespace(role="system", content="Be brief"), SimpleNamespace(role="user", content="Hi")]
+        )
+
+    (span,) = exporter.get_finished_spans()
+    assert _content_attrs(span) == {}
+    assert span.attributes[agno_utils.ATTR_AGENT_NAME] == "helper"
+    assert span.attributes[agno_utils.ATTR_AGENT_MODEL] == "gpt-4o"
+    assert span.attributes[agno_utils.ATTR_RESPONSE_ID] == "run-1"
+    # The returned text still feeds the streaming root-output capture, as before.
+    assert json.loads(output) == [{"role": "assistant", "content": "Hello"}]
+
+
+def test_content_off_memory_span_has_no_memory_input(content_off):
+    """A memory operation records its operation and user but not the memory text."""
+    attributes = agno_utils.extract_memory_attributes(
+        SimpleNamespace(db=None, user_id="u1"), ("likes tea",), "add_user_memory"
+    )
+
+    assert attributes == {
+        agno_utils.ATTR_MEMORY_OPERATION: "add_user_memory",
+        agno_utils.ATTR_MEMORY_USER_ID: "u1",
+    }
+
+
+def test_content_off_llm_span_has_no_input_or_output(exporter, content_off):
+    """The child LLM span records the model but not the messages or the response."""
+    model = SimpleNamespace(id="gpt-4o")
+    messages = [SimpleNamespace(role="system", content="Be brief"), SimpleNamespace(role="user", content="Hi")]
+    wrapper = agno_wrappers.model_response_capture_wrapper(exporter.tracer)
+
+    wrapper(lambda *a, **k: None, model, (messages, SimpleNamespace(content="Hello", tool_calls=None)), {})
+
+    (span,) = exporter.get_finished_spans()
+    assert _content_attrs(span) == {}
+    assert span.attributes["gen_ai.request.model"] == "gpt-4o"
+
+
+def test_content_off_llm_stream_has_no_output(exporter, content_off):
+    """A streamed LLM reply records no output, but still hands its text to root-output capture."""
+    span = exporter.tracer.start_span("gpt-4o")
+    stream = agno_wrappers.LlmSpanStreamingWrapper(span=span, response=iter([]))
+    stream._content_chunks = ["Hel", "lo"]
+
+    stream._finalize()
+
+    (span,) = exporter.get_finished_spans()
+    assert _content_attrs(span) == {}
+    assert stream._netra_output == "Hello"
+
+
+def test_content_off_tool_span_has_no_arguments_or_result(exporter, content_off):
+    """A tool call records its name but not its arguments or result."""
+    function_call = SimpleNamespace(
+        function=SimpleNamespace(name="get_weather", description=None),
+        arguments={"city": "Paris"},
+        call_id="c1",
+    )
+    wrapper = agno_wrappers.tool_execute_wrapper(exporter.tracer)
+
+    wrapper(lambda *a, **k: "Sunny", function_call, (), {})
+
+    (span,) = exporter.get_finished_spans()
+    assert _content_attrs(span) == {}
+    assert span.name == "get_weather"
+    assert span.attributes[agno_utils.ATTR_TOOL_CALL_ID] == "c1"
+
+
+def test_list_input_items_are_json_not_python_repr():
+    """Non-dict items of a list input are recorded as JSON text, not Python repr."""
+    assert json.loads(agno_utils.build_agent_input('["Hi", ["a", "b"]]')) == [
+        {"role": "user", "content": "Hi"},
+        {"role": "user", "content": '["a", "b"]'},
+    ]

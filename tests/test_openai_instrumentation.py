@@ -1535,3 +1535,26 @@ class TestDecisionsAgainstRealSdk:
             assert [a["type"] for a in answers] == ["predicate", "choice", "score", "refusal"]
         # Uninstrument really removed the wrappers.
         assert not hasattr(decisions_module.Decisions.create, "__wrapped__")
+
+
+def test_chat_and_responses_content_is_not_recorded_when_content_tracing_is_off(monkeypatch):
+    """With content tracing off, chat / Responses API messages and replies are left out; model and usage stay."""
+    from netra.instrumentation.libraries.openai.utils import set_request_attributes, set_response_attributes
+
+    monkeypatch.setenv("TRACELOOP_TRACE_CONTENT", "false")
+    span, captured = _recording_span()
+    response = {
+        "model": "gpt-4o",
+        "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
+        "choices": [{"message": {"role": "assistant", "content": "Hi"}, "finish_reason": "stop"}],
+        "output": [{"type": "function_call", "call_id": "c1", "name": "lookup", "arguments": "{}"}],
+    }
+
+    set_request_attributes(span, {"model": "gpt-4o", "messages": [{"role": "user", "content": "Hello"}]}, "chat")
+    set_request_attributes(span, {"model": "gpt-4o", "input": "Hello", "instructions": "Be brief"}, "response")
+    set_response_attributes(span, response)
+
+    assert "input" not in captured
+    assert "output" not in captured
+    assert captured[SpanAttributes.LLM_REQUEST_MODEL] == "gpt-4o"
+    assert captured[SpanAttributes.LLM_USAGE_TOTAL_TOKENS] == 5

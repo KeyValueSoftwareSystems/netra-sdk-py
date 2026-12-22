@@ -11,7 +11,14 @@ from netra.instrumentation.message_builder import (
     build_completion_output,
     build_messages,
     build_response_api_input,
+    content_text,
+    merge_tool_call_deltas,
+    order_tool_calls,
+    tool_result_entry,
 )
+
+PNG_DATA_URL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+PDF_DATA_URL = "data:application/pdf;base64,JVBERi0xLjQKJcOkw7zDtsOfCjIgMCBvYmoKPDwvTGVuZ3RoIDMgMCBSPj4Kc3RyZWFtCg=="
 
 
 @pytest.fixture
@@ -234,3 +241,115 @@ class TestBuilders:
             {"role": "tool", "content": "shipped", "tool_call_id": "call_9"},
         ]
         assert outputs == [{**tool_call, "tool_call_id": "call_9"}]
+
+
+class TestStructuredContent:
+    def test_content_text_keeps_strings_and_encodes_the_rest_as_json(self) -> None:
+        parts = [{"type": "text", "text": "Hi"}, {"type": "image_url", "image_url": {"url": PNG_DATA_URL}}]
+
+        assert content_text("plain 'text'") == "plain 'text'"
+        assert content_text("") == ""
+        assert json.loads(content_text(parts)) == [
+            {"type": "text", "text": "Hi"},
+            {"type": "image_url", "image_url": {"url": "[image]"}},
+        ]
+        assert content_text({"a": 1}) == '{"a": 1}'
+
+    def test_chat_list_content_is_json_with_inline_data_replaced(self) -> None:
+        parts = [
+            {"type": "text", "text": "Describe these."},
+            {"type": "image_url", "image_url": {"url": PNG_DATA_URL}},
+            {"type": "image_url", "image_url": {"url": "https://example.com/cat.png"}},
+            {"type": "file", "file": {"filename": "a.pdf", "file_data": PDF_DATA_URL}},
+            {"type": "input_audio", "input_audio": {"data": "UklGRiQAAABXQVZFZm10IBAAAAABAAEA", "format": "wav"}},
+        ]
+
+        entries = json.loads(build_chat_input([{"role": "user", "content": parts}]))
+
+        assert entries[0]["role"] == "user"
+        assert json.loads(entries[0]["content"]) == [
+            {"type": "text", "text": "Describe these."},
+            {"type": "image_url", "image_url": {"url": "[image]"}},
+            {"type": "image_url", "image_url": {"url": "https://example.com/cat.png"}},
+            {"type": "file", "file": {"filename": "a.pdf", "file_data": "[file]"}},
+            {"type": "input_audio", "input_audio": {"data": "[audio]", "format": "wav"}},
+        ]
+        assert parts[1]["image_url"]["url"] == PNG_DATA_URL, "the caller's message is left untouched"
+
+    def test_base64_image_does_not_push_the_question_out_of_the_limit(self, attribute_limit) -> None:
+        attribute_limit(400)
+        huge_image = "data:image/png;base64," + "A" * 50_000
+        parts = [{"type": "image_url", "image_url": {"url": huge_image}}, {"type": "text", "text": "What is this?"}]
+
+        entries = json.loads(build_chat_input([{"role": "user", "content": parts}]))
+
+        assert "What is this?" in entries[0]["content"]
+        assert "AAAA" not in entries[0]["content"]
+
+    def test_chat_string_content_is_unchanged(self) -> None:
+        assert json.loads(build_chat_input([{"role": "user", "content": "it's {not} json"}])) == [
+            {"role": "user", "content": "it's {not} json"}
+        ]
+
+    def test_responses_input_parts_and_list_tool_output_are_json(self) -> None:
+        kwargs = {
+            "input": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "What is this?"},
+                        {"type": "input_image", "image_url": PNG_DATA_URL},
+                    ],
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_1",
+                    "output": [{"type": "input_image", "image_url": PNG_DATA_URL}],
+                },
+            ]
+        }
+
+        user, tool = json.loads(build_response_api_input(kwargs))
+
+        assert json.loads(user["content"]) == [
+            {"type": "input_text", "text": "What is this?"},
+            {"type": "input_image", "image_url": "[image]"},
+        ]
+        assert tool == {
+            "role": "tool",
+            "content": json.dumps([{"type": "input_image", "image_url": "[image]"}]),
+            "tool_call_id": "call_1",
+        }
+
+    def test_completion_list_content_is_json(self) -> None:
+        response = {"choices": [{"message": {"role": "assistant", "content": [{"type": "text", "text": "Hi"}]}}]}
+
+        assert json.loads(build_completion_output(response)) == [
+            {"role": "assistant", "content": json.dumps([{"type": "text", "text": "Hi"}])}
+        ]
+
+    def test_tool_result_entry_replaces_inline_data(self) -> None:
+        assert tool_result_entry({"image": PNG_DATA_URL}, "c1") == {
+            "role": "tool",
+            "content": '{"image": "[image]"}',
+            "tool_call_id": "c1",
+        }
+        assert tool_result_entry("20C")["content"] == "20C"
+
+
+class TestStreamedToolCalls:
+    def test_fragments_are_joined_per_index_and_ordered(self) -> None:
+        message: dict = {"role": "assistant", "content": ""}
+        merge_tool_call_deltas(message, [{"index": 1, "id": "c2", "function": {"name": "b", "arguments": "{}"}}])
+        merge_tool_call_deltas(message, [{"index": 0, "id": "c1", "function": {"name": "a", "arguments": '{"x"'}}])
+        merge_tool_call_deltas(message, [{"index": 0, "function": {"arguments": ": 1}"}}, "not a delta"])
+        choices = [{"message": message}]
+
+        order_tool_calls(choices)
+
+        assert message["tool_calls"] == [
+            {"id": "c1", "type": "function", "function": {"name": "a", "arguments": '{"x": 1}'}},
+            {"id": "c2", "type": "function", "function": {"name": "b", "arguments": "{}"}},
+        ]
+        order_tool_calls(choices)
+        assert [call["id"] for call in message["tool_calls"]] == ["c1", "c2"]

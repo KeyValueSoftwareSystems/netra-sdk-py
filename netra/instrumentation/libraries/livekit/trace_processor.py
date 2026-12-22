@@ -76,6 +76,7 @@ from netra.instrumentation.libraries.livekit.utils import (
     tts_pricing_attributes_from,
 )
 from netra.instrumentation.message_builder import build_messages, cap_message_content
+from netra.instrumentation.span_utils import should_send_prompts
 from netra.netra_logger import get_logger
 
 logger = get_logger(__name__)
@@ -380,7 +381,7 @@ def end_orphaned_user_turn_span(call_id: int) -> None:
         span.set_attribute("netra.turn.interrupted_by_session_close", True)
     except Exception:
         logger.debug("netra.livekit: could not mark orphaned user_turn span", exc_info=True)
-    if transcript:
+    if transcript and should_send_prompts():
         try:
             # Goes through the set_attribute wrapper so CONVERSATION_MAP records it
             # in ``output`` the same way a normal committed turn does.
@@ -478,6 +479,8 @@ class _ConversationRecorder:
             role: The conversation role.
             content: The message text.
         """
+        if not should_send_prompts():
+            return
         messages = self._prompts if side is ConversationSide.PROMPT else self._completions
         attr_key = INPUT_ATTRIBUTE if side is ConversationSide.PROMPT else OUTPUT_ATTRIBUTE
         with self._lock:
@@ -928,6 +931,8 @@ class SpanMappingProcessor(SpanProcessor):  # type: ignore[misc]
 
             target = ATTRIBUTE_MAP.get(key)
             if target is None or is_absent(value):
+                return
+            if target in (INPUT_ATTRIBUTE, OUTPUT_ATTRIBUTE) and not should_send_prompts():
                 return
             previous(target, value)
 

@@ -11,6 +11,7 @@ from netra.instrumentation.libraries.cartesia.utils import (
     should_suppress_instrumentation,
 )
 from netra.instrumentation.message_builder import build_messages
+from netra.instrumentation.span_utils import should_send_prompts
 from netra.netra_logger import get_logger
 
 logger = get_logger(__name__)
@@ -166,7 +167,7 @@ class SttWebsocketProxy(ObjectProxy):  # type: ignore[misc]
                     if result.get("type") == "transcript":
                         text = result.get("text", "")
                         transcripts.append(text)
-                    elif result.get("type") == "done":
+                    elif result.get("type") == "done" and should_send_prompts():
                         full_text = "".join(transcripts)
                         self._span.set_attribute("output", build_messages([{"role": "Output", "content": full_text}]))
                 except Exception as e:

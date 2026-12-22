@@ -12,6 +12,7 @@ from netra.instrumentation.message_builder import (
     build_messages,
     model_as_dict,
 )
+from netra.instrumentation.span_utils import should_send_prompts
 from netra.netra_logger import get_logger
 
 logger = get_logger(__name__)
@@ -46,6 +47,8 @@ def set_request_attributes(span: Span, llm_request_type: LLMRequestTypeValues, k
     if presence_penalty := kwargs.get("presence_penalty"):
         span.set_attribute(SpanAttributes.LLM_PRESENCE_PENALTY, presence_penalty)
 
+    if not should_send_prompts():
+        return
     if llm_request_type == LLMRequestTypeValues.COMPLETION:
         if prompt := kwargs.get("prompt"):
             span.set_attribute("input", build_messages([{"role": "user", "content": prompt}]))
@@ -80,7 +83,7 @@ def set_response_attributes(span: Span, response: Any) -> None:
         if response_dict.get("id"):
             span.set_attribute(GEN_AI_RESPONSE_ID, response_dict.get("id"))
 
-        if output_json := build_completion_output(response_dict):
+        if should_send_prompts() and (output_json := build_completion_output(response_dict)):
             span.set_attribute("output", output_json)
 
     except Exception:

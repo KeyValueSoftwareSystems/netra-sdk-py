@@ -5,7 +5,8 @@ from opentelemetry.instrumentation.utils import _SUPPRESS_INSTRUMENTATION_KEY
 from opentelemetry.semconv_ai import SpanAttributes
 from opentelemetry.trace.status import Status, StatusCode
 
-from netra.instrumentation.message_builder import build_messages
+from netra.instrumentation.message_builder import build_messages, content_text
+from netra.instrumentation.span_utils import should_send_prompts
 
 # Constants for consistent truncation and limits
 MAX_CONTENT_LENGTH = 1000
@@ -34,6 +35,12 @@ def _safe_set_attribute(span: Any, key: str, value: Any, max_length: Optional[in
     span.set_attribute(key, str_value)
 
 
+def _set_content_attribute(span: Any, key: str, value: Any, max_length: Optional[int] = None) -> None:
+    """Set an attribute that carries caller or model content, only when content tracing is on."""
+    if should_send_prompts():
+        _safe_set_attribute(span, key, value, max_length)
+
+
 def _safe_get_attribute(obj: Any, attr_name: str, default: Any = None) -> Any:
     """Safely get attribute from object with default fallback."""
     return getattr(obj, attr_name, default) if hasattr(obj, attr_name) else default
@@ -54,7 +61,7 @@ def _set_timing_attributes(span: Any, start_time: float, end_time: float) -> Non
 
 def _user_message(content: Any) -> str:
     """Serialise *content* as a single user message for ``input``."""
-    return build_messages([{"role": "user", "content": str(content)[:MAX_CONTENT_LENGTH]}])
+    return build_messages([{"role": "user", "content": content_text(content)[:MAX_CONTENT_LENGTH]}])
 
 
 def _assistant_message(content: Any, finish_reason: Optional[str] = None) -> str:
@@ -72,7 +79,7 @@ def _set_assistant_response_content(span: Any, result: Any, finish_reason: str =
 
     output = _safe_get_attribute(result, "output")
     if output is not None:
-        _safe_set_attribute(span, "output", _assistant_message(output, finish_reason))
+        _set_content_attribute(span, "output", _assistant_message(output, finish_reason))
 
 
 def set_pydantic_request_attributes(
@@ -131,7 +138,7 @@ def set_pydantic_response_attributes(span: Any, result: Any) -> None:
     # Set output content if available
     output = _safe_get_attribute(result, "output")
     if output is not None:
-        _safe_set_attribute(span, "output", _assistant_message(output))
+        _set_content_attribute(span, "output", _assistant_message(output))
 
 
 def should_suppress_instrumentation() -> bool:
@@ -188,12 +195,12 @@ def _set_user_prompt_node_attributes(span: Any, node: Any) -> None:
     # User prompt content
     user_prompt = _safe_get_attribute(node, "user_prompt")
     if user_prompt:
-        _safe_set_attribute(span, "input", _user_message(user_prompt))
-        _safe_set_attribute(span, "pydantic_ai.user_prompt", user_prompt, MAX_CONTENT_LENGTH)
+        _set_content_attribute(span, "input", _user_message(user_prompt))
+        _set_content_attribute(span, "pydantic_ai.user_prompt", user_prompt, MAX_CONTENT_LENGTH)
 
     # Instructions
     instructions = _safe_get_attribute(node, "instructions")
-    _safe_set_attribute(span, "pydantic_ai.instructions", instructions, MAX_CONTENT_LENGTH)
+    _set_content_attribute(span, "pydantic_ai.instructions", instructions, MAX_CONTENT_LENGTH)
 
     # Instructions functions
     instructions_functions = _safe_get_attribute(node, "instructions_functions")
@@ -208,7 +215,7 @@ def _set_user_prompt_node_attributes(span: Any, node: Any) -> None:
     if system_prompts:
         _safe_set_attribute(span, "pydantic_ai.system_prompts_count", len(system_prompts))
         for i, prompt in enumerate(system_prompts[:MAX_FUNCTIONS_TO_PROCESS]):
-            _safe_set_attribute(span, f"pydantic_ai.system_prompts.{i}", prompt, MAX_ARGS_LENGTH)
+            _set_content_attribute(span, f"pydantic_ai.system_prompts.{i}", prompt, MAX_ARGS_LENGTH)
 
     # System prompt functions
     system_prompt_functions = _safe_get_attribute(node, "system_prompt_functions")
@@ -231,7 +238,7 @@ def _request_part_entry(part: Any, role: Any, content: Any) -> Dict[str, Any]:
     part_kind = _safe_get_attribute(part, "part_kind")
     entry: Dict[str, Any] = {
         "role": role or _ROLE_BY_PART_KIND.get(part_kind, "user"),
-        "content": str(content)[:MAX_CONTENT_LENGTH],
+        "content": content_text(content)[:MAX_CONTENT_LENGTH],
     }
     if part_kind == "tool-return" and (tool_call_id := _safe_get_attribute(part, "tool_call_id")):
         entry["tool_call_id"] = tool_call_id
@@ -256,7 +263,7 @@ def _set_model_request_node_attributes(span: Any, node: Any) -> None:
 
             content = _safe_get_attribute(part, "content")
             if content:
-                _safe_set_attribute(span, f"pydantic_ai.request.parts.{i}.content", content, MAX_CONTENT_LENGTH)
+                _set_content_attribute(span, f"pydantic_ai.request.parts.{i}.content", content, MAX_CONTENT_LENGTH)
 
             role = _safe_get_attribute(part, "role")
             if role:
@@ -275,12 +282,12 @@ def _set_model_request_node_attributes(span: Any, node: Any) -> None:
             _safe_set_attribute(
                 span, f"pydantic_ai.request.parts.{i}.tool_call_id", _safe_get_attribute(part, "tool_call_id")
             )
-            _safe_set_attribute(
+            _set_content_attribute(
                 span, f"pydantic_ai.request.parts.{i}.args", _safe_get_attribute(part, "args"), MAX_ARGS_LENGTH
             )
 
         if input_entries:
-            _safe_set_attribute(span, "input", build_messages(input_entries))
+            _set_content_attribute(span, "input", build_messages(input_entries))
 
     # Request metadata
     _safe_set_attribute(span, "pydantic_ai.request.model_name", _safe_get_attribute(request, "model_name"))
@@ -306,8 +313,8 @@ def _set_call_tools_node_attributes(span: Any, node: Any) -> None:
 
             content = _safe_get_attribute(part, "content")
             if content:
-                _safe_set_attribute(span, f"pydantic_ai.response.parts.{i}.content", content, MAX_CONTENT_LENGTH)
-                output_entries.append({"role": "assistant", "content": str(content)[:MAX_CONTENT_LENGTH]})
+                _set_content_attribute(span, f"pydantic_ai.response.parts.{i}.content", content, MAX_CONTENT_LENGTH)
+                output_entries.append({"role": "assistant", "content": content_text(content)[:MAX_CONTENT_LENGTH]})
 
             # Tool call information
             _safe_set_attribute(
@@ -316,12 +323,12 @@ def _set_call_tools_node_attributes(span: Any, node: Any) -> None:
             _safe_set_attribute(
                 span, f"pydantic_ai.response.parts.{i}.tool_call_id", _safe_get_attribute(part, "tool_call_id")
             )
-            _safe_set_attribute(
+            _set_content_attribute(
                 span, f"pydantic_ai.response.parts.{i}.args", _safe_get_attribute(part, "args"), MAX_ARGS_LENGTH
             )
 
         if output_entries:
-            _safe_set_attribute(span, "output", build_messages(output_entries))
+            _set_content_attribute(span, "output", build_messages(output_entries))
 
     # Usage information
     usage = _safe_get_attribute(response, "usage")
@@ -366,7 +373,7 @@ def _set_call_tools_node_attributes(span: Any, node: Any) -> None:
     if tool_results:
         _safe_set_attribute(span, "pydantic_ai.tool_results_count", len(tool_results))
         for i, result in enumerate(tool_results[:MAX_FUNCTIONS_TO_PROCESS]):
-            _safe_set_attribute(span, f"pydantic_ai.tool_results.{i}", result, MAX_ARGS_LENGTH)
+            _set_content_attribute(span, f"pydantic_ai.tool_results.{i}", result, MAX_ARGS_LENGTH)
 
 
 def _set_end_node_attributes(span: Any, node: Any) -> None:
@@ -378,8 +385,8 @@ def _set_end_node_attributes(span: Any, node: Any) -> None:
     # Final output
     output = _safe_get_attribute(data, "output")
     if output is not None:
-        _safe_set_attribute(span, "output", _assistant_message(output))
-        _safe_set_attribute(span, "pydantic_ai.final_output", output, MAX_CONTENT_LENGTH)
+        _set_content_attribute(span, "output", _assistant_message(output))
+        _set_content_attribute(span, "pydantic_ai.final_output", output, MAX_CONTENT_LENGTH)
 
     # Cost information
     cost = _safe_get_attribute(data, "cost")
@@ -411,6 +418,7 @@ def _set_end_node_attributes(span: Any, node: Any) -> None:
 def _set_generic_node_attributes(span: Any, node: Any) -> None:
     """Set attributes for any other node types."""
     # Try to extract common attributes that might be available
-    for attr_name in ["content", "message", "value", "result", "error"]:
+    for attr_name in ["content", "message", "value", "result"]:
         attr_value = _safe_get_attribute(node, attr_name)
-        _safe_set_attribute(span, f"pydantic_ai.{attr_name}", attr_value, MAX_CONTENT_LENGTH)
+        _set_content_attribute(span, f"pydantic_ai.{attr_name}", attr_value, MAX_CONTENT_LENGTH)
+    _safe_set_attribute(span, "pydantic_ai.error", _safe_get_attribute(node, "error"), MAX_CONTENT_LENGTH)

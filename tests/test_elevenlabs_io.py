@@ -39,3 +39,31 @@ def test_transcribed_text_becomes_output_entry():
     set_response_attributes(span, SimpleNamespace(text="Hello there"))
 
     assert json.loads(span.attributes["output"]) == [{"role": "Output", "content": "Hello there"}]
+
+
+def test_content_off_records_no_text(monkeypatch):
+    """With content tracing off, input/output text and neighbouring text are left out; counts and ids stay."""
+    monkeypatch.setenv("TRACELOOP_TRACE_CONTENT", "false")
+    span = _span()
+
+    set_request_attributes(
+        span,
+        {
+            "model_id": "eleven_v3",
+            "voice_id": "voice-1",
+            "text": "Hello there",
+            "previous_text": "Before.",
+            "next_text": "After.",
+        },
+    )
+    set_request_attributes(span, {"prompt": "A calm piano tune"})
+    set_request_attributes(span, {"inputs": [{"text": "Hi"}, {"text": "Bye"}]})
+    set_response_attributes(span, SimpleNamespace(text="Transcribed words"))
+
+    assert "input" not in span.attributes
+    assert "output" not in span.attributes
+    assert "gen_ai.request.previous_text" not in span.attributes
+    assert "gen_ai.request.next_text" not in span.attributes
+    assert span.attributes["gen_ai.request.model"] == "eleven_v3"
+    assert span.attributes["gen_ai.request.voice_id"] == "voice-1"
+    assert span.attributes["gen_ai.usage.prompt.character_count"] == len("Transcribed words")

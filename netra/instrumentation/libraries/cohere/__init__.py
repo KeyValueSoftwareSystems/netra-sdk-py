@@ -20,7 +20,7 @@ from opentelemetry.trace import Span, SpanKind, Tracer, get_tracer, set_span_in_
 from opentelemetry.trace.status import Status, StatusCode
 from wrapt import wrap_function_wrapper
 
-from netra.instrumentation.message_builder import build_messages
+from netra.instrumentation.message_builder import build_messages, content_text
 from netra.netra_logger import get_logger
 
 logger = get_logger(__name__)
@@ -94,12 +94,13 @@ def _set_input_attributes(span: Span, llm_request_type: LLMRequestTypeValues, kw
             if messages:
                 for message in messages:
                     if hasattr(message, "content"):
-                        entries.append({"role": "user", "content": message.content})
+                        content = message.content
+                        entries.append({"role": "user", "content": None if content is None else content_text(content)})
                     elif isinstance(message, dict):
                         role = message.get("role", "user")
                         content = message.get("content")
                         if content is not None:
-                            entries.append({"role": role, "content": content})
+                            entries.append({"role": role, "content": content_text(content)})
             elif msg := kwargs.get("message"):
                 entries.append({"role": "user", "content": msg})
         elif llm_request_type == LLMRequestTypeValues.RERANK:

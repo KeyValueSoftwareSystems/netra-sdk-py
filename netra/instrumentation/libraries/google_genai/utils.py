@@ -21,9 +21,9 @@ from netra.instrumentation.libraries.openai.utils import (
     _encode_entry_within,
     _items_entry,
     _join_json_array,
-    should_send_prompts,
 )
-from netra.instrumentation.message_builder import build_messages
+from netra.instrumentation.message_builder import build_messages, content_text
+from netra.instrumentation.span_utils import should_send_prompts
 from netra.netra_logger import get_logger
 
 logger = get_logger(__name__)
@@ -69,7 +69,7 @@ def set_request_attributes(span: Any, args: Tuple[Any, ...], kwargs: Dict[str, A
             if (value := getattr(config, attr_name, None)) is not None:
                 span.set_attribute(span_attr, value)
 
-    if contents := kwargs.get("contents"):
+    if should_send_prompts() and (contents := kwargs.get("contents")):
         if isinstance(contents, str):
             span.set_attribute("input", build_messages([{"role": "user", "content": contents}]))
             return
@@ -91,7 +91,7 @@ def set_request_attributes(span: Any, args: Tuple[Any, ...], kwargs: Dict[str, A
                 text = f"Function Call: {fc.name}, Args: {fc.args}"
                 role = "model"
             else:
-                text = str(content)
+                text = content_text(content)
                 role = "user"
 
             if text:
@@ -107,7 +107,8 @@ def set_response_attributes(span: Any, response: Any) -> None:
         return
 
     if isinstance(response, str):
-        span.set_attribute("output", build_messages([{"role": "assistant", "content": response}]))
+        if should_send_prompts():
+            span.set_attribute("output", build_messages([{"role": "assistant", "content": response}]))
         return
 
     usage = _extract_usage_metadata(response)
@@ -128,6 +129,9 @@ def set_response_attributes(span: Any, response: Any) -> None:
 
         if (prompt := getattr(usage, "prompt_token_count", None)) is not None:
             span.set_attribute(SpanAttributes.LLM_USAGE_PROMPT_TOKENS, prompt)
+
+        if not should_send_prompts():
+            return
 
         if isinstance(response, dict):
             if isinstance(text := response.get("content"), str) and text:

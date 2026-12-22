@@ -5,6 +5,7 @@ from opentelemetry.instrumentation.utils import _SUPPRESS_INSTRUMENTATION_KEY
 from opentelemetry.trace import Span
 
 from netra.instrumentation.message_builder import build_messages
+from netra.instrumentation.span_utils import should_send_prompts
 from netra.netra_logger import get_logger
 
 logger = get_logger(__name__)
@@ -27,7 +28,8 @@ def set_request_attributes(span: Any, kwargs: Dict[str, Any]) -> None:
     if transcript := kwargs.get("transcript"):
         character_count = len(transcript)
         span.set_attribute("gen_ai.usage.prompt.character_count", character_count)
-        span.set_attribute("input", build_messages([{"role": "Input", "content": str(transcript)}]))
+        if should_send_prompts():
+            span.set_attribute("input", build_messages([{"role": "Input", "content": str(transcript)}]))
 
     if voice := kwargs.get("voice"):
         if isinstance(voice, dict):
@@ -71,7 +73,7 @@ def set_response_attributes(span: Span, response: Any) -> None:
             if hasattr(response, "duration") and response.duration:
                 span.set_attribute("gen_ai.audio.duration", (response.duration) / 60)
 
-            if hasattr(response, "text") and response.text:
+            if hasattr(response, "text") and response.text and should_send_prompts():
                 span.set_attribute("gen_ai.response.text", response.text)
                 span.set_attribute("output", build_messages([{"role": "Output", "content": response.text}]))
 

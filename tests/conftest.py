@@ -42,6 +42,16 @@ def reset_netra_state() -> Generator[None, None, None]:
     config_module._active_config = None
 
 
+@pytest.fixture(autouse=True)  # type: ignore
+def content_tracing_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Start each test with content tracing on.
+
+    ``Config`` writes ``TRACELOOP_TRACE_CONTENT`` straight into ``os.environ``, so a test that builds a
+    ``Config(trace_content=False)`` would otherwise turn content capture off for every test after it.
+    """
+    monkeypatch.setenv("TRACELOOP_TRACE_CONTENT", "true")
+
+
 @pytest.fixture  # type: ignore
 def mock_config() -> Generator[MagicMock, None, None]:
     """Mock Config class for testing."""

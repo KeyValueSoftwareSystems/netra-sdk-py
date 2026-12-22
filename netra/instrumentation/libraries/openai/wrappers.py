@@ -12,7 +12,7 @@ from netra.instrumentation.libraries.openai.utils import (
     set_response_attributes,
     should_suppress_instrumentation,
 )
-from netra.instrumentation.message_builder import model_as_dict
+from netra.instrumentation.message_builder import merge_tool_call_deltas, model_as_dict, order_tool_calls
 from netra.instrumentation.span_utils import record_span_timing
 from netra.netra_logger import get_logger
 
@@ -454,16 +454,7 @@ class StreamingWrapper(ObjectProxy):  # type: ignore[misc]
                     msg = self._complete_response["choices"][index].setdefault(
                         "message", {"role": "assistant", "content": ""}
                     )
-                    tc_acc = msg.setdefault("tool_calls", {})
-                    for tc_delta in delta["tool_calls"]:
-                        tc_index = tc_delta.get("index", 0)
-                        if tc_index not in tc_acc:
-                            tc_acc[tc_index] = {"id": "", "type": "function", "function": {"name": "", "arguments": ""}}
-                        if tc_delta.get("id"):
-                            tc_acc[tc_index]["id"] = tc_delta["id"]
-                        if func := tc_delta.get("function"):
-                            tc_acc[tc_index]["function"]["name"] += func.get("name") or ""
-                            tc_acc[tc_index]["function"]["arguments"] += func.get("arguments") or ""
+                    merge_tool_call_deltas(msg, delta["tool_calls"])
 
                 if choice.get("finish_reason"):
                     self._complete_response["choices"][index]["finish_reason"] = choice.get("finish_reason")
@@ -506,10 +497,7 @@ class StreamingWrapper(ObjectProxy):  # type: ignore[misc]
             return
         self._span_ended = True
         try:
-            for choice in self._complete_response.get("choices", []):
-                msg = choice.get("message", {})
-                if isinstance(msg.get("tool_calls"), dict):
-                    msg["tool_calls"] = [msg["tool_calls"][i] for i in sorted(msg["tool_calls"].keys())]
+            order_tool_calls(self._complete_response.get("choices", []))
             record_span_timing(self._span, LLM_RESPONSE_DURATION)
             set_response_attributes(self._span, self._complete_response)
             self._netra_output = self._extract_content_text()
@@ -646,16 +634,7 @@ class AsyncStreamingWrapper(ObjectProxy):  # type: ignore[misc]
                     msg = self._complete_response["choices"][index].setdefault(
                         "message", {"role": "assistant", "content": ""}
                     )
-                    tc_acc = msg.setdefault("tool_calls", {})
-                    for tc_delta in delta["tool_calls"]:
-                        tc_index = tc_delta.get("index", 0)
-                        if tc_index not in tc_acc:
-                            tc_acc[tc_index] = {"id": "", "type": "function", "function": {"name": "", "arguments": ""}}
-                        if tc_delta.get("id"):
-                            tc_acc[tc_index]["id"] = tc_delta["id"]
-                        if func := tc_delta.get("function"):
-                            tc_acc[tc_index]["function"]["name"] += func.get("name") or ""
-                            tc_acc[tc_index]["function"]["arguments"] += func.get("arguments") or ""
+                    merge_tool_call_deltas(msg, delta["tool_calls"])
 
                 if choice.get("finish_reason"):
                     self._complete_response["choices"][index]["finish_reason"] = choice.get("finish_reason")
@@ -698,10 +677,7 @@ class AsyncStreamingWrapper(ObjectProxy):  # type: ignore[misc]
             return
         self._span_ended = True
         try:
-            for choice in self._complete_response.get("choices", []):
-                msg = choice.get("message", {})
-                if isinstance(msg.get("tool_calls"), dict):
-                    msg["tool_calls"] = [msg["tool_calls"][i] for i in sorted(msg["tool_calls"].keys())]
+            order_tool_calls(self._complete_response.get("choices", []))
             record_span_timing(self._span, LLM_RESPONSE_DURATION)
             set_response_attributes(self._span, self._complete_response)
             self._netra_output = self._extract_content_text()

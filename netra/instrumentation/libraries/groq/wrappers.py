@@ -11,7 +11,7 @@ from netra.instrumentation.libraries.groq.utils import (
     set_response_attributes,
     should_suppress_instrumentation,
 )
-from netra.instrumentation.message_builder import model_as_dict
+from netra.instrumentation.message_builder import merge_tool_call_deltas, model_as_dict, order_tool_calls
 from netra.instrumentation.span_utils import record_span_timing
 from netra.netra_logger import get_logger
 
@@ -95,6 +95,11 @@ class StreamingWrapper(ObjectProxy):  # type: ignore[misc]
                             "message", {"role": "assistant", "content": ""}
                         )
                         message["content"] += str(content)
+                    if tool_calls := delta.get("tool_calls"):
+                        message = self._complete_response["choices"][index].setdefault(
+                            "message", {"role": "assistant", "content": ""}
+                        )
+                        merge_tool_call_deltas(message, tool_calls)
 
                 finish_reason = choice.get("finish_reason")
                 if finish_reason:
@@ -108,6 +113,7 @@ class StreamingWrapper(ObjectProxy):  # type: ignore[misc]
 
     def _finalize_span(self) -> None:
         record_span_timing(self._span, LLM_RESPONSE_DURATION)
+        order_tool_calls(self._complete_response.get("choices"))
         set_response_attributes(self._span, self._complete_response)
         self._netra_output = self._extract_content_text()
         self._span.set_status(Status(StatusCode.OK))
@@ -186,6 +192,11 @@ class AsyncStreamingWrapper(ObjectProxy):  # type: ignore[misc]
                             "message", {"role": "assistant", "content": ""}
                         )
                         message["content"] += str(content)
+                    if tool_calls := delta.get("tool_calls"):
+                        message = self._complete_response["choices"][index].setdefault(
+                            "message", {"role": "assistant", "content": ""}
+                        )
+                        merge_tool_call_deltas(message, tool_calls)
 
                 finish_reason = choice.get("finish_reason")
                 if finish_reason:
@@ -199,6 +210,7 @@ class AsyncStreamingWrapper(ObjectProxy):  # type: ignore[misc]
 
     def _finalize_span(self) -> None:
         record_span_timing(self._span, LLM_RESPONSE_DURATION)
+        order_tool_calls(self._complete_response.get("choices"))
         set_response_attributes(self._span, self._complete_response)
         self._netra_output = self._extract_content_text()
         self._span.set_status(Status(StatusCode.OK))

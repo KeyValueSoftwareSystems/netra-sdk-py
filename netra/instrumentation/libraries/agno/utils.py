@@ -8,7 +8,8 @@ from opentelemetry.semconv_ai import SpanAttributes
 from opentelemetry.trace import Span
 
 from netra.instrumentation.http.headers import sanitize_asgi_headers
-from netra.instrumentation.message_builder import build_messages, tool_call_entries
+from netra.instrumentation.message_builder import build_messages, content_text, tool_call_entries
+from netra.instrumentation.span_utils import should_send_prompts
 from netra.netra_logger import get_logger
 from netra.span_wrapper import SpanType
 
@@ -345,9 +346,9 @@ def build_agent_input(input_content: Any) -> str:
             if isinstance(item, dict):
                 messages.append(parse_input_message_item(item))
             elif item is not None:
-                messages.append({"role": "user", "content": str(item)})
+                messages.append({"role": "user", "content": content_text(item)})
     else:
-        messages = [{"role": "user", "content": str(input_content)}]
+        messages = [{"role": "user", "content": content_text(input_content)}]
 
     try:
         return build_messages(messages)
@@ -368,6 +369,8 @@ def update_active_span_with_system_prompt(messages: Any) -> None:
     The function updates the ``input`` attribute on the currently active OTel
     span (expected to be the enclosing agent/team span).
     """
+    if not should_send_prompts():
+        return
     try:
         from opentelemetry.trace import get_current_span
 
@@ -434,7 +437,8 @@ def extract_agent_attributes(instance: Any, run_kwargs: Optional[Dict[str, Any]]
         if model_id:
             attributes[ATTR_AGENT_MODEL] = _safe_str(model_id)
 
-    instructions = _safe_getattr(instance, "instructions")
+    # Instructions become the system prompt, so they are content.
+    instructions = _safe_getattr(instance, "instructions") if should_send_prompts() else None
     if instructions:
         if isinstance(instructions, list):
             attributes[ATTR_AGENT_INSTRUCTIONS] = "\n".join(str(i) for i in instructions)
@@ -591,7 +595,7 @@ def extract_memory_attributes(instance: Any, args: Tuple[Any, ...], operation: s
     if user_id:
         attributes[ATTR_MEMORY_USER_ID] = _safe_str(user_id)
 
-    if args:
+    if args and should_send_prompts():
         try:
             attributes[ATTR_MEMORY_INPUT] = _safe_str(args[0])
         except Exception as e:
@@ -890,6 +894,9 @@ def set_request_attributes(
                 e,
             )
 
+    if not should_send_prompts():
+        return
+
     input_content = extract_input_content(args, kwargs)
     if entity_type == "agent":
         input_content = build_agent_input(input_content)
@@ -914,7 +921,7 @@ def set_response_attributes(span: Span, response: Any) -> Optional[str]:
         return None
 
     output = extract_output_content(response)
-    if output:
+    if output and should_send_prompts():
         span.set_attribute("output", output)
 
     response_id = extract_response_id(response)

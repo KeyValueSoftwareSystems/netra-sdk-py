@@ -5,6 +5,7 @@ from opentelemetry.instrumentation.utils import _SUPPRESS_INSTRUMENTATION_KEY
 from opentelemetry.trace import Span
 
 from netra.instrumentation.message_builder import build_messages
+from netra.instrumentation.span_utils import should_send_prompts
 from netra.netra_logger import get_logger
 
 logger = get_logger(__name__)
@@ -20,6 +21,8 @@ def set_request_attributes(span: Any, kwargs: Dict[str, Any]) -> None:
 
     if not span.is_recording():
         return
+
+    send_content = should_send_prompts()
 
     GENERIC_ATTRIBUTES = [
         "callback",
@@ -51,15 +54,16 @@ def set_request_attributes(span: Any, kwargs: Dict[str, Any]) -> None:
     if text := kwargs.get("text"):
         character_count = len(text)
         span.set_attribute("gen_ai.usage.prompt.character_count", character_count)
-        span.set_attribute("input", build_messages([{"role": "Input", "content": str(text)}]))
+        if send_content:
+            span.set_attribute("input", build_messages([{"role": "Input", "content": str(text)}]))
 
     if voice_id := kwargs.get("voice_id"):
         span.set_attribute("gen_ai.request.voice_id", voice_id)
 
-    if previous_text := kwargs.get("previous_text"):
+    if send_content and (previous_text := kwargs.get("previous_text")):
         span.set_attribute("gen_ai.request.previous_text", previous_text)
 
-    if next_text := kwargs.get("next_text"):
+    if send_content and (next_text := kwargs.get("next_text")):
         span.set_attribute("gen_ai.request.next_text", next_text)
 
     if cloud_storage_url := kwargs.get("cloud_storage_url"):
@@ -75,7 +79,8 @@ def set_request_attributes(span: Any, kwargs: Dict[str, Any]) -> None:
 
     if prompt := kwargs.get("prompt"):
         character_count = len(prompt)
-        span.set_attribute("input", build_messages([{"role": "Input", "content": str(prompt)}]))
+        if send_content:
+            span.set_attribute("input", build_messages([{"role": "Input", "content": str(prompt)}]))
         span.set_attribute("gen_ai.usage.prompt.character_count", character_count)
     elif composition_plan := kwargs.get("composition_plan"):
         character_count = 0
@@ -85,7 +90,8 @@ def set_request_attributes(span: Any, kwargs: Dict[str, Any]) -> None:
                 character_count += len(line)
                 prompt += str(section.lines) + "\n"
         span.set_attribute("gen_ai.usage.prompt.character_count", character_count)
-        span.set_attribute("input", build_messages([{"role": "Input", "content": str(prompt)}]))
+        if send_content:
+            span.set_attribute("input", build_messages([{"role": "Input", "content": str(prompt)}]))
 
     if music_length_ms := kwargs.get("music_length_ms"):
         span.set_attribute("gen_ai.music_length_ms", music_length_ms)
@@ -100,7 +106,8 @@ def set_request_attributes(span: Any, kwargs: Dict[str, Any]) -> None:
             character_count += len(line["text"])
             prompt += str(line["text"]) + "\n"
         span.set_attribute("gen_ai.usage.prompt.character_count", character_count)
-        span.set_attribute("input", build_messages([{"role": "Input", "content": str(prompt)}]))
+        if send_content:
+            span.set_attribute("input", build_messages([{"role": "Input", "content": str(prompt)}]))
 
 
 def set_response_attributes(span: Span, response: Any) -> None:
@@ -119,7 +126,8 @@ def set_response_attributes(span: Span, response: Any) -> None:
             span.set_attribute("gen_ai.response.type", "object")
 
             if hasattr(response, "text") and response.text:
-                span.set_attribute("output", build_messages([{"role": "Output", "content": response.text}]))
+                if should_send_prompts():
+                    span.set_attribute("output", build_messages([{"role": "Output", "content": response.text}]))
                 span.set_attribute("gen_ai.usage.prompt.character_count", len(response.text))
 
             if hasattr(response, "transcription_id") and response.transcription_id:

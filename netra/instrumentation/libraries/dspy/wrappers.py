@@ -27,6 +27,7 @@ from netra.instrumentation.libraries.dspy.utils import (
     safe_json_dumps,
     should_suppress_instrumentation,
 )
+from netra.instrumentation.span_utils import should_send_prompts
 from netra.netra_logger import get_logger
 
 logger = get_logger(__name__)
@@ -134,7 +135,8 @@ class LMCallWrapper:
                         span.set_attribute(SpanAttributes.LLM_REQUEST_MAX_TOKENS, max_tokens)
 
                 # Set raw input
-                span.set_attribute("gen_ai.request.input", safe_json_dumps(convert_to_dict(arguments)))
+                if should_send_prompts():
+                    span.set_attribute("gen_ai.request.input", safe_json_dumps(convert_to_dict(arguments)))
 
                 # Call the wrapped method
                 response = wrapped(*args, **kwargs)
@@ -155,7 +157,8 @@ class LMCallWrapper:
                     span.set_attribute(key, value)
 
                 # Set raw output
-                span.set_attribute("gen_ai.response.output", safe_json_dumps(response_dict))
+                if should_send_prompts():
+                    span.set_attribute("gen_ai.response.output", safe_json_dumps(response_dict))
 
                 span.set_status(Status(StatusCode.OK))
                 return response
@@ -228,7 +231,8 @@ class LMAsyncCallWrapper:
                         span.set_attribute(SpanAttributes.LLM_REQUEST_MAX_TOKENS, max_tokens)
 
                 # Set raw input
-                span.set_attribute("gen_ai.request.input", safe_json_dumps(convert_to_dict(arguments)))
+                if should_send_prompts():
+                    span.set_attribute("gen_ai.request.input", safe_json_dumps(convert_to_dict(arguments)))
 
                 # Call the wrapped method
                 response = await wrapped(*args, **kwargs)
@@ -249,7 +253,8 @@ class LMAsyncCallWrapper:
                     span.set_attribute(key, value)
 
                 # Set raw output
-                span.set_attribute("gen_ai.response.output", safe_json_dumps(response_dict))
+                if should_send_prompts():
+                    span.set_attribute("gen_ai.response.output", safe_json_dumps(response_dict))
 
                 span.set_status(Status(StatusCode.OK))
                 return response
@@ -311,19 +316,21 @@ class PredictForwardWrapper:
         ) as span:
             try:
                 # Set input
-                input_value = get_input_value_from_method(wrapped, *args, **kwargs)
-                span.set_attribute("gen_ai.request.input", input_value)
-                span.set_attribute("gen_ai.request.input.mime_type", "application/json")
+                if should_send_prompts():
+                    input_value = get_input_value_from_method(wrapped, *args, **kwargs)
+                    span.set_attribute("gen_ai.request.input", input_value)
+                    span.set_attribute("gen_ai.request.input.mime_type", "application/json")
 
                 # Call the wrapped method
                 prediction = wrapped(*args, **kwargs)
 
                 # Set output
-                output_dict = (
-                    prediction_to_output_dict(prediction, signature) if signature else convert_to_dict(prediction)
-                )
-                span.set_attribute("gen_ai.response.output", safe_json_dumps(output_dict))
-                span.set_attribute("gen_ai.response.output.mime_type", "application/json")
+                if should_send_prompts():
+                    output_dict = (
+                        prediction_to_output_dict(prediction, signature) if signature else convert_to_dict(prediction)
+                    )
+                    span.set_attribute("gen_ai.response.output", safe_json_dumps(output_dict))
+                    span.set_attribute("gen_ai.response.output.mime_type", "application/json")
 
                 span.set_status(Status(StatusCode.OK))
                 return prediction
@@ -381,21 +388,23 @@ class ModuleForwardWrapper:
             ) as span:
                 try:
                     # Set input
-                    forward_method = getattr(instance.__class__, "forward", None)
-                    if forward_method:
-                        input_value = get_input_value_from_method(forward_method, *args, **kwargs)
-                    else:
-                        input_value = safe_json_dumps(arguments)
+                    if should_send_prompts():
+                        forward_method = getattr(instance.__class__, "forward", None)
+                        if forward_method:
+                            input_value = get_input_value_from_method(forward_method, *args, **kwargs)
+                        else:
+                            input_value = safe_json_dumps(arguments)
 
-                    span.set_attribute("gen_ai.request.input", input_value)
-                    span.set_attribute("gen_ai.request.input.mime_type", "application/json")
+                        span.set_attribute("gen_ai.request.input", input_value)
+                        span.set_attribute("gen_ai.request.input.mime_type", "application/json")
 
                     # Call the wrapped method
                     result = wrapped(*args, **kwargs)
 
                     # Set output
-                    span.set_attribute("gen_ai.response.output", safe_json_dumps(convert_to_dict(result)))
-                    span.set_attribute("gen_ai.response.output.mime_type", "application/json")
+                    if should_send_prompts():
+                        span.set_attribute("gen_ai.response.output", safe_json_dumps(convert_to_dict(result)))
+                        span.set_attribute("gen_ai.response.output.mime_type", "application/json")
 
                     span.set_status(Status(StatusCode.OK))
                     return result
@@ -457,21 +466,23 @@ class ModuleAsyncCallWrapper:
                 try:
                     # Set input
                     # Try to get the forward method signature for input extraction
-                    forward_method = getattr(instance.__class__, "forward", None)
-                    if forward_method:
-                        input_value = get_input_value_from_method(forward_method, *args, **kwargs)
-                    else:
-                        input_value = safe_json_dumps(arguments)
+                    if should_send_prompts():
+                        forward_method = getattr(instance.__class__, "forward", None)
+                        if forward_method:
+                            input_value = get_input_value_from_method(forward_method, *args, **kwargs)
+                        else:
+                            input_value = safe_json_dumps(arguments)
 
-                    span.set_attribute("gen_ai.request.input", input_value)
-                    span.set_attribute("gen_ai.request.input.mime_type", "application/json")
+                        span.set_attribute("gen_ai.request.input", input_value)
+                        span.set_attribute("gen_ai.request.input.mime_type", "application/json")
 
                     # Call the wrapped method
                     result = await wrapped(*args, **kwargs)
 
                     # Set output
-                    span.set_attribute("gen_ai.response.output", safe_json_dumps(convert_to_dict(result)))
-                    span.set_attribute("gen_ai.response.output.mime_type", "application/json")
+                    if should_send_prompts():
+                        span.set_attribute("gen_ai.response.output", safe_json_dumps(convert_to_dict(result)))
+                        span.set_attribute("gen_ai.response.output.mime_type", "application/json")
 
                     span.set_status(Status(StatusCode.OK))
                     return result
@@ -517,21 +528,23 @@ class RetrieverForwardWrapper:
         ) as span:
             try:
                 # Set input
-                input_value = get_input_value_from_method(wrapped, *args, **kwargs)
-                span.set_attribute("gen_ai.request.input", input_value)
-                span.set_attribute("gen_ai.request.input.mime_type", "application/json")
+                if should_send_prompts():
+                    input_value = get_input_value_from_method(wrapped, *args, **kwargs)
+                    span.set_attribute("gen_ai.request.input", input_value)
+                    span.set_attribute("gen_ai.request.input.mime_type", "application/json")
 
                 # Call the wrapped method
                 prediction = wrapped(*args, **kwargs)
 
                 # Extract documents from prediction
-                if isinstance(prediction, dict) and (passages := prediction.get("passages")):
+                if should_send_prompts() and isinstance(prediction, dict) and (passages := prediction.get("passages")):
                     for i, passage_text in enumerate(passages):
                         span.set_attribute(f"retrieval.documents.{i}.content", str(passage_text))
 
                 # Set output
-                span.set_attribute("gen_ai.response.output", safe_json_dumps(convert_to_dict(prediction)))
-                span.set_attribute("gen_ai.response.output.mime_type", "application/json")
+                if should_send_prompts():
+                    span.set_attribute("gen_ai.response.output", safe_json_dumps(convert_to_dict(prediction)))
+                    span.set_attribute("gen_ai.response.output.mime_type", "application/json")
 
                 span.set_status(Status(StatusCode.OK))
                 return prediction
@@ -579,12 +592,13 @@ class EmbedderCallWrapper:
                     span.set_attribute("gen_ai.request.model", str(model_name))
 
                 # Set input texts
-                if isinstance(input_texts, list):
-                    for i, text in enumerate(input_texts):
-                        span.set_attribute(f"gen_ai.embeddings.{i}.text", str(text))
+                if should_send_prompts():
+                    if isinstance(input_texts, list):
+                        for i, text in enumerate(input_texts):
+                            span.set_attribute(f"gen_ai.embeddings.{i}.text", str(text))
 
-                span.set_attribute("gen_ai.request.input", safe_json_dumps(input_texts))
-                span.set_attribute("gen_ai.request.input.mime_type", "text/plain")
+                    span.set_attribute("gen_ai.request.input", safe_json_dumps(input_texts))
+                    span.set_attribute("gen_ai.request.input.mime_type", "text/plain")
 
                 # Call the wrapped method
                 response = wrapped(*args, **kwargs)
@@ -596,8 +610,9 @@ class EmbedderCallWrapper:
                             embedding_vector = embedding.tolist()
                             span.set_attribute(f"gen_ai.embeddings.{i}.vector", str(embedding_vector))
 
-                span.set_attribute("gen_ai.response.output", safe_json_dumps(convert_to_dict(response)))
-                span.set_attribute("gen_ai.response.output.mime_type", "application/json")
+                if should_send_prompts():
+                    span.set_attribute("gen_ai.response.output", safe_json_dumps(convert_to_dict(response)))
+                    span.set_attribute("gen_ai.response.output.mime_type", "application/json")
 
                 span.set_status(Status(StatusCode.OK))
                 return response
@@ -661,14 +676,14 @@ class ModuleForwardSyncWrapper:
                         detach(token)
 
                     # Extract input arguments
-                    if args or kwargs:
+                    if should_send_prompts() and (args or kwargs):
                         span.set_attribute(
                             "gen_ai.request.input", safe_json_dumps(convert_to_dict({"args": args, "kwargs": kwargs}))
                         )
                         span.set_attribute("gen_ai.request.input.mime_type", "application/json")
 
                     # Extract output
-                    if response is not None:
+                    if should_send_prompts() and response is not None:
                         span.set_attribute("gen_ai.response.output", safe_json_dumps(convert_to_dict(response)))
                         span.set_attribute("gen_ai.response.output.mime_type", "application/json")
 
@@ -716,7 +731,7 @@ class ToolCallWrapper:
         ) as span:
             try:
                 # Extract input arguments
-                if kwargs:
+                if should_send_prompts() and kwargs:
                     span.set_attribute("gen_ai.request.input", safe_json_dumps(convert_to_dict(kwargs)))
                     span.set_attribute("gen_ai.request.input.mime_type", "application/json")
 
@@ -724,7 +739,7 @@ class ToolCallWrapper:
                 response = wrapped(*args, **kwargs)
 
                 # Extract output
-                if response is not None:
+                if should_send_prompts() and response is not None:
                     span.set_attribute("gen_ai.response.output", safe_json_dumps(convert_to_dict(response)))
                     span.set_attribute("gen_ai.response.output.mime_type", "application/json")
 
@@ -767,7 +782,7 @@ class ToolAsyncCallWrapper:
         ) as span:
             try:
                 # Extract input arguments
-                if kwargs:
+                if should_send_prompts() and kwargs:
                     span.set_attribute("gen_ai.request.input", safe_json_dumps(convert_to_dict(kwargs)))
                     span.set_attribute("gen_ai.request.input.mime_type", "application/json")
 
@@ -775,7 +790,7 @@ class ToolAsyncCallWrapper:
                 response = await wrapped(*args, **kwargs)
 
                 # Extract output
-                if response is not None:
+                if should_send_prompts() and response is not None:
                     span.set_attribute("gen_ai.response.output", safe_json_dumps(convert_to_dict(response)))
                     span.set_attribute("gen_ai.response.output.mime_type", "application/json")
 

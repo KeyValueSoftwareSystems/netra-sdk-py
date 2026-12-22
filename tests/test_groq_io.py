@@ -49,3 +49,23 @@ def test_chat_output_tool_call_carries_finish_reason():
     set_response_attributes(span, response)
 
     assert json.loads(span.attributes["output"]) == [{**TOOL_CALL_ENTRY, "finish_reason": "tool_calls"}]
+
+
+def test_content_off_records_no_input_or_output(monkeypatch):
+    """With content tracing off, messages and replies are left out but model and usage are kept."""
+    monkeypatch.setenv("TRACELOOP_TRACE_CONTENT", "false")
+    span = _span()
+    response = {
+        "model": "llama-3",
+        "usage": {"total_tokens": 7},
+        "choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "tool_calls": [TOOL_CALL]}}],
+    }
+
+    set_request_attributes(span, {"model": "llama-3", "messages": [{"role": "user", "content": "Hi"}]}, "chat")
+    set_request_attributes(span, {"model": "llama-3", "prompt": "Once upon"}, "completion")
+    set_response_attributes(span, response)
+
+    assert "input" not in span.attributes
+    assert "output" not in span.attributes
+    assert span.attributes["gen_ai.request.model"] == "llama-3"
+    assert span.attributes["llm.usage.total_tokens"] == 7

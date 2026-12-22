@@ -55,6 +55,16 @@ def data_url_placeholder(value: str) -> Optional[str]:
     return "[image]" if value.startswith("data:image/") else "[file]"
 
 
+def _without_input_audio_data(key: Any, value: Any) -> Any:
+    """Return an OpenAI ``input_audio`` part with its base64 ``data`` replaced by ``[audio]``.
+
+    Audio parts carry raw base64 rather than a data URL, so :func:`data_url_placeholder` can't spot them.
+    """
+    if key == "input_audio" and isinstance(value, dict) and isinstance(value.get("data"), str):
+        return {**value, "data": "[audio]"}
+    return value
+
+
 class CharBudget:
     """Characters of string content one copy may still keep, shared across the whole walk."""
 
@@ -75,7 +85,8 @@ def without_inline_data(value: Any, budget: Optional[CharBudget] = None) -> Any:
 
     Image and file content parts usually carry their bytes as base64 data URLs;
     serialising those in full only for the attribute length limit to cut them
-    leaves unreadable base64 on the span. When a ``budget`` is given, all the
+    leaves unreadable base64 on the span. The raw base64 ``data`` of an OpenAI
+    ``input_audio`` part becomes ``[audio]`` the same way. When a ``budget`` is given, all the
     strings in the copy together keep at most that many characters, and list
     items past the point it runs out are left out, so serialising the copy
     never encodes more text than the attribute could hold, however the content
@@ -88,7 +99,7 @@ def without_inline_data(value: Any, budget: Optional[CharBudget] = None) -> Any:
             return placeholder
         return value if budget is None else budget.take(value)
     if isinstance(value, dict):
-        return {key: without_inline_data(item, budget) for key, item in value.items()}
+        return {key: without_inline_data(_without_input_audio_data(key, item), budget) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
         copy: List[Any] = []
         for item in value:
@@ -99,6 +110,15 @@ def without_inline_data(value: Any, budget: Optional[CharBudget] = None) -> Any:
     if as_dict := model_as_dict(value):
         return without_inline_data(as_dict, budget)
     return value
+
+
+def content_text(content: Any) -> str:
+    """Return message content as text: a string as-is, anything else (e.g. a list of content parts) as JSON.
+
+    Base64 data URLs in structured content (inline images and files) become ``[image]`` / ``[file]``,
+    and inline ``input_audio`` data becomes ``[audio]``.
+    """
+    return content if isinstance(content, str) else to_json(without_inline_data(content))
 
 
 def build_messages(entries: Sequence[Any]) -> str:
@@ -252,7 +272,7 @@ def tool_call_entry(name: Any, arguments: Any, call_id: Any = None) -> Dict[str,
 
 def tool_result_entry(result: Any, call_id: Any = None) -> Dict[str, Any]:
     """Build the entry for one tool result, linked to its call by ``tool_call_id``."""
-    entry: Dict[str, Any] = {"role": "tool", "content": result if isinstance(result, str) else to_json(result)}
+    entry: Dict[str, Any] = {"role": "tool", "content": content_text(result)}
     if call_id:
         entry["tool_call_id"] = call_id
     return entry
@@ -261,6 +281,37 @@ def tool_result_entry(result: Any, call_id: Any = None) -> Dict[str, Any]:
 def tool_call_entries(tool_calls: Any) -> List[Dict[str, Any]]:
     """Build one entry per OpenAI-style tool call (``{id, function: {name, arguments}}``)."""
     return [entry for entry in map(_extract_tool_call, tool_calls or []) if entry]
+
+
+def merge_tool_call_deltas(message: Dict[str, Any], tool_call_deltas: Any) -> None:
+    """Merge streamed OpenAI-style tool-call fragments into ``message["tool_calls"]``, keyed by call index.
+
+    A call's ``id`` comes from the fragment that carries it; its ``function.name`` and
+    ``function.arguments`` are joined across fragments. Call :func:`order_tool_calls` when
+    the stream ends to turn the keyed calls into a list.
+    """
+    calls = message.setdefault("tool_calls", {})
+    for delta in tool_call_deltas or []:
+        if not isinstance(delta, dict):
+            delta = model_as_dict(delta)
+            if not delta:
+                continue
+        index = delta.get("index", 0)
+        if index not in calls:
+            calls[index] = {"id": "", "type": "function", "function": {"name": "", "arguments": ""}}
+        if delta.get("id"):
+            calls[index]["id"] = delta["id"]
+        if func := delta.get("function"):
+            calls[index]["function"]["name"] += func.get("name") or ""
+            calls[index]["function"]["arguments"] += func.get("arguments") or ""
+
+
+def order_tool_calls(choices: Any) -> None:
+    """Replace each choice's index-keyed ``message.tool_calls`` (see :func:`merge_tool_call_deltas`) with a list."""
+    for choice in choices or []:
+        message = choice.get("message", {})
+        if isinstance(message.get("tool_calls"), dict):
+            message["tool_calls"] = [message["tool_calls"][i] for i in sorted(message["tool_calls"].keys())]
 
 
 def build_chat_input(messages: Any) -> Optional[str]:
@@ -283,7 +334,7 @@ def build_chat_input(messages: Any) -> Optional[str]:
         role = message.get("role", "user")
 
         if content := message.get("content"):
-            entry: Dict[str, Any] = {"role": role, "content": str(content)}
+            entry: Dict[str, Any] = {"role": role, "content": content_text(content)}
             if role == "tool" and message.get("tool_call_id"):
                 entry["tool_call_id"] = message["tool_call_id"]
             entries.append(entry)
@@ -322,8 +373,7 @@ def build_response_api_input(kwargs: Dict[str, Any]) -> Optional[str]:
                 if name or arguments:
                     entries.append(tool_call_entry(name, arguments, message.get("call_id")))
             elif msg_type == "function_call_output":
-                output_val = str(message.get("output") or "")
-                if output_val:
+                if output_val := message.get("output"):
                     entries.append(tool_result_entry(output_val, message.get("call_id")))
             elif msg_type in ("reasoning", "reasoning_summary"):
                 continue
@@ -331,7 +381,7 @@ def build_response_api_input(kwargs: Dict[str, Any]) -> Optional[str]:
                 role = message.get("role", "user")
                 content = message.get("content")
                 if content:
-                    entries.append({"role": role, "content": str(content)})
+                    entries.append({"role": role, "content": content_text(content)})
 
     return build_messages(entries) if entries else None
 
@@ -376,7 +426,7 @@ def build_completion_output(response_dict: Any) -> Optional[str]:
             message = choice.get("message") or choice.get("delta")
             if isinstance(message, dict):
                 if content := message.get("content"):
-                    choice_entries.append({"role": message.get("role", "assistant"), "content": content})
+                    choice_entries.append({"role": message.get("role", "assistant"), "content": content_text(content)})
                 for tc in message.get("tool_calls") or []:
                     tc_entry = _extract_tool_call(tc)
                     if tc_entry:

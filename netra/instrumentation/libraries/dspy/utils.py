@@ -7,7 +7,8 @@ from opentelemetry.instrumentation.utils import _SUPPRESS_INSTRUMENTATION_KEY
 from opentelemetry.semconv_ai import SpanAttributes
 from opentelemetry.util.types import AttributeValue
 
-from netra.instrumentation.message_builder import build_messages
+from netra.instrumentation.message_builder import build_messages, content_text
+from netra.instrumentation.span_utils import should_send_prompts
 
 # Constants for span kinds
 SPAN_KIND_LLM = "llm"
@@ -140,15 +141,18 @@ def get_llm_model_name(lm: Any) -> Optional[str]:
 def get_llm_invocation_parameters(lm: Any, call_kwargs: Mapping[str, Any]) -> Dict[str, Any]:
     """
     Merge LM instance kwargs with call-time kwargs to get full invocation parameters.
+
+    The prompt and messages are left out when content tracing is off.
     """
     lm_kwargs = getattr(lm, "kwargs", {})
     if not isinstance(lm_kwargs, dict):
         lm_kwargs = {}
 
     # Filter out internal parameters
-    filtered_call_kwargs = {
-        k: v for k, v in call_kwargs.items() if k not in ["self", "kwargs", "wrapped", "instance", "args"]
-    }
+    excluded = ["self", "kwargs", "wrapped", "instance", "args"]
+    if not should_send_prompts():
+        excluded += ["prompt", "messages"]
+    filtered_call_kwargs = {k: v for k, v in call_kwargs.items() if k not in excluded}
 
     # Merge with call-level kwargs taking precedence
     return {**lm_kwargs, **filtered_call_kwargs}
@@ -156,6 +160,8 @@ def get_llm_invocation_parameters(lm: Any, call_kwargs: Mapping[str, Any]) -> Di
 
 def extract_llm_input_messages(arguments: Mapping[str, Any]) -> Iterator[Tuple[str, Any]]:
     """Extract structured input from LLM call arguments as a single (key, value) pair."""
+    if not should_send_prompts():
+        return
     entries = []
     if isinstance(prompt := arguments.get("prompt"), str):
         entries.append({"role": "user", "content": prompt})
@@ -166,13 +172,15 @@ def extract_llm_input_messages(arguments: Mapping[str, Any]) -> Iterator[Tuple[s
             role = message.get("role", "user")
             content = message.get("content")
             if content is not None:
-                entries.append({"role": role, "content": str(content)})
+                entries.append({"role": role, "content": content_text(content)})
     if entries:
         yield "input", build_messages(entries)
 
 
 def extract_llm_output_messages(response: Any) -> Iterator[Tuple[str, Any]]:
     """Extract structured output from LLM response as a single (key, value) pair."""
+    if not should_send_prompts():
+        return
     entries = []
     if isinstance(response, list):
         for message in response:
@@ -189,7 +197,7 @@ def extract_llm_output_messages(response: Any) -> Iterator[Tuple[str, Any]]:
                         role = message.get("role", "assistant")
                         content = message.get("content")
                         if content:
-                            entry = {"role": role, "content": str(content)}
+                            entry = {"role": role, "content": content_text(content)}
                             if finish_reason := choice.get("finish_reason"):
                                 entry["finish_reason"] = finish_reason
                             entries.append(entry)

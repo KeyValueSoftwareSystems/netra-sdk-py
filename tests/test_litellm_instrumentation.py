@@ -592,3 +592,25 @@ class TestUtilityFunctions:
 
         # Assert
         mock_span.set_attribute.assert_not_called()
+
+
+def test_content_off_records_no_input_or_output(monkeypatch):
+    """With content tracing off, chat and Responses API content is left out but model and usage are kept."""
+    monkeypatch.setenv("TRACELOOP_TRACE_CONTENT", "false")
+    span = Mock()
+    attributes: dict = {}
+    span.set_attribute.side_effect = attributes.__setitem__
+    response_dict = {
+        "model": "gpt-4",
+        "usage": {"total_tokens": 30},
+        "choices": [{"message": {"role": "assistant", "content": "Hello!"}, "finish_reason": "stop"}],
+    }
+
+    set_request_attributes(span, {"model": "gpt-4", "messages": [{"role": "user", "content": "Hello"}]}, "chat")
+    set_request_attributes(span, {"model": "gpt-4", "input": "Hello", "instructions": "Be brief"}, "response")
+    set_response_attributes(span, response_dict)
+
+    assert "input" not in attributes
+    assert "output" not in attributes
+    assert attributes[SpanAttributes.LLM_REQUEST_MODEL] == "gpt-4"
+    assert attributes[SpanAttributes.LLM_USAGE_TOTAL_TOKENS] == 30

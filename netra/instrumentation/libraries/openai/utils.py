@@ -1,6 +1,5 @@
 import json
 import math
-import os
 from typing import Any, Dict, List, Optional, TypeGuard
 
 from opentelemetry import context as context_api
@@ -19,6 +18,7 @@ from netra.instrumentation.message_builder import (
     model_as_dict,
     without_inline_data,
 )
+from netra.instrumentation.span_utils import should_send_prompts
 from netra.netra_logger import get_logger
 from netra.span_wrapper import ATTRIBUTE, UsageModel
 
@@ -59,18 +59,6 @@ _DECISION_QUESTIONS_MAX_SHARE = 2
 def should_suppress_instrumentation() -> bool:
     """Check if instrumentation should be suppressed"""
     return context_api.get_value(_SUPPRESS_INSTRUMENTATION_KEY) is True
-
-
-def should_send_prompts() -> bool:
-    """Whether prompt/completion content may be recorded on spans.
-
-    Content capture is on unless TRACELOOP_TRACE_CONTENT is "false" (Config sets that
-    env var from its ``trace_content`` setting), and can be force-enabled per-context
-    via ``override_enable_content_tracing``.
-    """
-    return (os.getenv("TRACELOOP_TRACE_CONTENT") or "true").lower() == "true" or bool(
-        context_api.get_value("override_enable_content_tracing")
-    )
 
 
 def set_request_attributes(span: Span, kwargs: Dict[str, Any], operation_type: str) -> None:
@@ -406,12 +394,16 @@ def _set_tool_definitions(span: Span, tools: Any) -> None:
 
 def _set_chat_completion_input(span: Span, messages: Any) -> None:
     """Set structured input from Chat Completions messages."""
+    if not should_send_prompts():
+        return
     if input_json := build_chat_input(messages):
         span.set_attribute("input", input_json)
 
 
 def _set_chat_response_input(span: Span, kwargs: Dict[str, Any]) -> None:
     """Set structured input from Responses API kwargs."""
+    if not should_send_prompts():
+        return
     if input_json := build_response_api_input(kwargs):
         span.set_attribute("input", input_json)
 
@@ -587,5 +579,7 @@ def _set_custom_usage_attribute(span: Span, usage: Dict[str, Any], model: str) -
 
 def _set_response_message_attributes(span: Span, response_dict: Dict[str, Any]) -> None:
     """Set structured output from a response dict."""
+    if not should_send_prompts():
+        return
     if output_json := build_completion_output(response_dict):
         span.set_attribute("output", output_json)

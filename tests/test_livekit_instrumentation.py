@@ -38,7 +38,9 @@ from netra.instrumentation.libraries.livekit.trace_processor import (
     _RECORDER_FIELD,
     SpanMappingProcessor,
     _user_transcripts,
+    _user_turn_lock,
     _user_turn_spans,
+    end_orphaned_user_turn_span,
     record_stt_usage,
 )
 from netra.instrumentation.libraries.livekit.utils import (
@@ -233,6 +235,74 @@ class TestAttributeMirroring:
         span.end()
 
         assert _messages(harness.attributes("agent_turn"), "prompt") == []
+
+
+class TestContentTracingOff:
+    """With content tracing off, Netra writes no conversation content; LiveKit's own ``lk.*`` keys stay as written."""
+
+    @pytest.fixture(autouse=True)
+    def _content_off(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("TRACELOOP_TRACE_CONTENT", "false")
+
+    def test_conversation_attributes_write_no_input_or_output(self, harness: _Harness) -> None:
+        attributes = _record(
+            harness,
+            "agent_turn",
+            {
+                "lk.instructions": "You are a helpful agent.",
+                "lk.user_input": "what is the weather?",
+                "lk.response.text": "It is sunny.",
+                "lk.e2e_latency": 1.5,
+            },
+        )
+
+        assert "input" not in attributes
+        assert "output" not in attributes
+        assert attributes["lk.user_input"] == "what is the weather?", "the original lk.* attribute is preserved"
+        assert attributes["netra.latency.e2e"] == 1.5
+
+    def test_function_tool_arguments_and_output_are_not_mirrored(self, harness: _Harness) -> None:
+        attributes = _record(
+            harness,
+            "function_tool",
+            {
+                "lk.function_tool.name": "lookup",
+                "lk.function_tool.arguments": '{"city": "Paris"}',
+                "lk.function_tool.output": "sunny",
+            },
+        )
+
+        assert "input" not in attributes
+        assert "output" not in attributes
+        assert attributes["netra.tool.name"] == "lookup"
+
+    def test_conversation_events_write_no_input_or_output(self, harness: _Harness) -> None:
+        span = harness.livekit_tracer.start_span("llm_request")
+        span.add_event("gen_ai.user.message", {"content": "hi"})
+        span.add_event("gen_ai.choice", {"role": "assistant", "content": "the reply"})
+        span.end()
+
+        attributes = harness.attributes("llm_request")
+        assert "input" not in attributes
+        assert "output" not in attributes
+        assert [event.name for event in harness.finished("llm_request").events] == [
+            "gen_ai.user.message",
+            "gen_ai.choice",
+        ]
+
+    def test_orphaned_user_turn_is_not_stamped_with_the_buffered_transcript(self, harness: _Harness) -> None:
+        call_id = 0xC0FFEE
+        span = harness.livekit_tracer.start_span(USER_TURN_SPAN_NAME)
+        with _user_turn_lock:
+            _user_turn_spans[call_id] = span
+            _user_transcripts[call_id] = ("book me a table", "")
+
+        end_orphaned_user_turn_span(call_id)
+
+        attributes = harness.attributes(USER_TURN_SPAN_NAME)
+        assert attributes["netra.turn.interrupted_by_session_close"] is True
+        assert "lk.user_transcript" not in attributes
+        assert "output" not in attributes
 
 
 class TestUsageAttributes:

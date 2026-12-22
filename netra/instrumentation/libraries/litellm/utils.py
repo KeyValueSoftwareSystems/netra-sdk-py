@@ -11,6 +11,7 @@ from netra.instrumentation.message_builder import (
     build_completion_output,
     build_response_api_input,
 )
+from netra.instrumentation.span_utils import should_send_prompts
 from netra.netra_logger import get_logger
 
 logger = get_logger(__name__)
@@ -59,12 +60,16 @@ def set_request_attributes(span: Span, kwargs: Dict[str, Any], operation_type: s
 
 def _set_chat_completion_input(span: Span, messages: Any) -> None:
     """Set structured input from Chat Completions messages."""
+    if not should_send_prompts():
+        return
     if input_json := build_chat_input(messages):
         span.set_attribute("input", input_json)
 
 
 def _set_chat_response_input(span: Span, kwargs: Dict[str, Any]) -> None:
     """Set structured input from Responses API kwargs."""
+    if not should_send_prompts():
+        return
     if input_json := build_response_api_input(kwargs):
         span.set_attribute("input", input_json)
 
@@ -109,5 +114,7 @@ def _set_usage_attributes(span: Span, usage: Dict[str, Any]) -> None:
 
 def _set_response_message_attributes(span: Span, response_dict: Dict[str, Any]) -> None:
     """Set structured output from a response dict."""
+    if not should_send_prompts():
+        return
     if output_json := build_completion_output(response_dict):
         span.set_attribute("output", output_json)

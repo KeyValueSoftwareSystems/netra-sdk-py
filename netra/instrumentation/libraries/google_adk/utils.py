@@ -4,6 +4,7 @@ from typing import Any, Dict, List
 from opentelemetry.semconv_ai import SpanAttributes
 
 from netra.instrumentation.message_builder import build_messages, tool_call_entry, tool_result_entry
+from netra.instrumentation.span_utils import should_send_prompts
 from netra.netra_logger import get_logger
 
 logger = get_logger(__name__)
@@ -88,6 +89,9 @@ def extract_llm_request_attributes(llm_request_dict: Dict[str, Any]) -> Dict[str
                         attributes[f"gen_ai.request.tools.{func_index}.name"] = func.get("name", "")
                         attributes[f"gen_ai.request.tools.{func_index}.description"] = func.get("description", "")
                         func_index += 1
+
+    if not should_send_prompts():
+        return attributes
 
     all_inputs: List[Dict[str, Any]] = []
 
@@ -207,6 +211,8 @@ def extract_llm_response_attributes(last_response: Any, accumulated_text: List[s
     """
     attributes: Dict[str, Any] = {}
     attributes.update(_extract_event_attributes(last_response))
+    if not should_send_prompts():
+        return attributes
 
     content = getattr(last_response, "content", None)
     parts = (content.parts or []) if content else []
@@ -246,7 +252,7 @@ def extract_agent_attributes(instance: Any) -> Dict[str, Any]:
         attributes["gen_ai.agent.description"] = instance.description
     if hasattr(instance, "model") and instance.model:
         attributes["gen_ai.agent.model"] = instance.model
-    if hasattr(instance, "instruction") and instance.instruction:
+    if hasattr(instance, "instruction") and instance.instruction and should_send_prompts():
         attributes["gen_ai.agent.instruction"] = instance.instruction
     if hasattr(instance, "tools"):
         for idx, tool in enumerate(instance.tools):

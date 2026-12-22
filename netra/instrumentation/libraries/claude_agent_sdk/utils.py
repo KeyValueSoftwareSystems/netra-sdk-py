@@ -22,7 +22,7 @@ from opentelemetry.trace.status import Status
 
 from netra.config import Config
 from netra.instrumentation.message_builder import build_messages
-from netra.instrumentation.span_utils import record_span_timing
+from netra.instrumentation.span_utils import record_span_timing, should_send_prompts
 from netra.netra_logger import get_logger
 from netra.span_wrapper import SpanType
 
@@ -198,11 +198,11 @@ def _start_tool_call_span(
         tool_span = tracer.start_span(block.name, context=parent_ctx, kind=SpanKind.CLIENT)
         tool_ctx = trace.set_span_in_context(tool_span)
         try:
-            tool_input = _serialize(block.input)
             tool_span.set_attribute(f"{Config.LIBRARY_NAME}.span.type", "TOOL")
             tool_span.set_attribute("gen_ai.tool.name", block.name)
             tool_span.set_attribute("gen_ai.tool.call.id", block.id)
-            tool_span.set_attribute("input", _build_message_array("assistant", tool_input))
+            if should_send_prompts():
+                tool_span.set_attribute("input", _build_message_array("assistant", _serialize(block.input)))
             if message.model:
                 tool_span.set_attribute(SpanAttributes.LLM_RESPONSE_MODEL, message.model)
             if message.session_id:
@@ -251,8 +251,8 @@ def _end_tool_call_span(block: ToolResultBlock) -> None:
 
         span = tool_entry["span"]
         try:
-            result_content = _serialize(block.content)
-            span.set_attribute("output", _build_message_array("tool", result_content))
+            if should_send_prompts():
+                span.set_attribute("output", _build_message_array("tool", _serialize(block.content)))
 
             if block.is_error:
                 span.set_status(Status(StatusCode.ERROR))
@@ -315,7 +315,7 @@ def set_request_attributes(span: Span, prompt: Any, options: ClaudeAgentOptions 
     except Exception as e:
         logger.error(f"Cannot extract prompt from request: {e}")
 
-    if input_messages:
+    if input_messages and should_send_prompts():
         span.set_attribute("input", build_messages(input_messages))
 
 
@@ -428,7 +428,8 @@ def set_assistant_message_attributes(
                     if message.error:
                         span.set_status(Status(StatusCode.ERROR, str(message.error)))
                         span.set_attribute("gen_ai.error", str(message.error))
-                    span.set_attribute("output", _build_message_array(role, content))
+                    if should_send_prompts():
+                        span.set_attribute("output", _build_message_array(role, content))
                     record_span_timing(
                         span, TIME_TO_FIRST_TOKEN, token_time, reference_time=start_time, record_event_timestamp=True
                     )
@@ -484,11 +485,13 @@ def set_result_message_attributes(
     Returns:
         None
     """
+    send_content = should_send_prompts()
     # structured_output is the canonical LLM response when present; fall back to result.
-    if message.structured_output is not None:
-        span.set_attribute("output", _build_message_array("assistant", _serialize(message.structured_output)))
-    elif message.result:
-        span.set_attribute("output", _build_message_array("assistant", message.result))
+    if send_content:
+        if message.structured_output is not None:
+            span.set_attribute("output", _build_message_array("assistant", _serialize(message.structured_output)))
+        elif message.result:
+            span.set_attribute("output", _build_message_array("assistant", message.result))
 
     try:
         if message.num_turns is not None:
@@ -500,9 +503,10 @@ def set_result_message_attributes(
             span.set_attribute(SpanAttributes.LLM_RESPONSE_STOP_REASON, message.stop_reason)
         if message.is_error:
             span.set_status(Status(StatusCode.ERROR))
-        if message.structured_output is not None:
+        if send_content and message.structured_output is not None:
             span.set_attribute(ATTR_CLAUDE_CODE_STRUCTURED_OUTPUT, _serialize(message.structured_output))
-        if message.permission_denials:
+        # Each denial carries the denied tool call's input.
+        if send_content and message.permission_denials:
             span.set_attribute(ATTR_CLAUDE_CODE_PERMISSION_DENIALS, _serialize(message.permission_denials))
         if message.errors:
             span.set_attribute(ATTR_CLAUDE_CODE_ERRORS, _serialize(message.errors))
