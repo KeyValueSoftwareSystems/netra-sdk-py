@@ -12,7 +12,12 @@ from netra.instrumentation.libraries.openai.utils import (
     set_response_attributes,
     should_suppress_instrumentation,
 )
-from netra.instrumentation.message_builder import merge_tool_call_deltas, model_as_dict, order_tool_calls
+from netra.instrumentation.message_builder import (
+    collect_response_output,
+    merge_tool_call_deltas,
+    model_as_dict,
+    order_tool_calls,
+)
 from netra.instrumentation.span_utils import record_span_timing
 from netra.netra_logger import get_logger
 
@@ -474,17 +479,7 @@ class StreamingWrapper(ObjectProxy):  # type: ignore[misc]
                 if response.get("model"):
                     self._complete_response["model"] = response["model"]
 
-                response_output = response.get("output") or []
-                for output in response_output:
-                    if output.get("type") == "function_call":
-                        self._complete_response.setdefault("output", []).append(output)
-                    else:
-                        assistant_text = ""
-                        for content_chunk in output.get("content") or []:
-                            assistant_text += content_chunk.get("text", "")
-                        self._complete_response["choices"] = [
-                            {"message": {"role": "assistant", "content": assistant_text}}
-                        ]
+                collect_response_output(self._complete_response, response)
 
                 usage = response.get("usage", {})
                 self._complete_response["usage"] = usage
@@ -654,17 +649,7 @@ class AsyncStreamingWrapper(ObjectProxy):  # type: ignore[misc]
                 if response.get("model"):
                     self._complete_response["model"] = response["model"]
 
-                response_output = response.get("output") or []
-                for output in response_output:
-                    if output.get("type") == "function_call":
-                        self._complete_response.setdefault("output", []).append(output)
-                    else:
-                        assistant_text = ""
-                        for content_chunk in output.get("content") or []:
-                            assistant_text += content_chunk.get("text", "")
-                        self._complete_response["choices"] = [
-                            {"message": {"role": "assistant", "content": assistant_text}}
-                        ]
+                collect_response_output(self._complete_response, response)
 
                 usage = response.get("usage", {})
                 self._complete_response["usage"] = usage

@@ -131,3 +131,56 @@ def test_stream_records_function_calls(tracer):
         {"role": "assistant", "content": "Let me check"},
         WEATHER_CALL_ENTRY,
     ]
+
+
+def _candidate(parts, finish_reason=None):
+    return SimpleNamespace(content=SimpleNamespace(parts=parts), finish_reason=finish_reason)
+
+
+def test_response_with_thoughts_records_the_answer_text(tracer):
+    """With ``include_thoughts``, the thought summary is left out and the answer's text parts are joined."""
+    thought = SimpleNamespace(text="Thinking it over", thought=True, function_call=None, function_response=None)
+    parts = [thought, _part(text="The answer"), _part(text=" is 4.")]
+    response = SimpleNamespace(usage_metadata=_usage(), candidates=[_candidate(parts)])
+
+    attributes = _recorded(tracer, lambda span: set_response_attributes(span, response))
+
+    assert json.loads(attributes["output"]) == [{"role": "assistant", "content": "The answer is 4."}]
+
+
+def test_response_without_usage_still_records_output_and_finish_reason(tracer):
+    finish_reason = SimpleNamespace(value="MAX_TOKENS")
+    response = SimpleNamespace(usage_metadata=None, candidates=[_candidate([_part(text="Hi")], finish_reason)])
+
+    attributes = _recorded(tracer, lambda span: set_response_attributes(span, response))
+
+    assert json.loads(attributes["output"]) == [{"role": "assistant", "content": "Hi"}]
+    assert attributes["gen_ai.response.finish_reason"] == "MAX_TOKENS"
+
+
+def test_finish_reason_is_recorded_with_content_off(tracer, monkeypatch):
+    """An empty, blocked reply still records why it stopped."""
+    monkeypatch.setenv("TRACELOOP_TRACE_CONTENT", "false")
+    response = SimpleNamespace(
+        usage_metadata=_usage(), candidates=[SimpleNamespace(content=None, finish_reason="SAFETY")]
+    )
+
+    attributes = _recorded(tracer, lambda span: set_response_attributes(span, response))
+
+    assert "output" not in attributes
+    assert attributes["llm.response.finish_reason"] == "SAFETY"
+    assert attributes["gen_ai.response.finish_reason"] == "SAFETY"
+
+
+def test_stream_records_the_last_chunk_finish_reason(tracer):
+    chunks = [
+        SimpleNamespace(text="Hel", function_calls=None, usage_metadata=None, candidates=[_candidate([])]),
+        SimpleNamespace(text="lo", function_calls=None, usage_metadata=_usage(), candidates=[_candidate([], "STOP")]),
+    ]
+    span = tracer.start_span("gemini")
+
+    list(StreamingWrapper(span, iter(chunks)))
+
+    (finished,) = tracer.exporter.get_finished_spans()
+    assert json.loads(finished.attributes["output"]) == [{"role": "assistant", "content": "Hello"}]
+    assert finished.attributes["gen_ai.response.finish_reason"] == "STOP"

@@ -12,7 +12,12 @@ from netra.instrumentation.libraries.litellm.utils import (
     set_response_attributes,
     should_suppress_instrumentation,
 )
-from netra.instrumentation.message_builder import merge_tool_call_deltas, model_as_dict, order_tool_calls
+from netra.instrumentation.message_builder import (
+    collect_response_output,
+    merge_tool_call_deltas,
+    model_as_dict,
+    order_tool_calls,
+)
 from netra.instrumentation.span_utils import record_span_timing
 from netra.netra_logger import get_logger
 
@@ -442,15 +447,8 @@ class StreamingWrapper(ObjectProxy):  # type: ignore[misc]
             record_span_timing(self._span, RELATIVE_TIME_TO_FIRST_TOKEN, first_token_time, use_root_span=True)
         if chunk_dict.get("response"):
             response = chunk_dict.get("response", {})
-            if response.get("status") == "completed":
-                response_output = response.get("output", {})
-                for output in response_output:
-                    content = output.get("content")
-                    for index, chunk in enumerate(content):
-                        assistant_text = chunk.get("text", "")
-                        self._complete_response["choices"] = [
-                            {"message": {"role": "assistant", "content": assistant_text}}
-                        ]
+            if response.get("status") in ("completed", "incomplete"):
+                collect_response_output(self._complete_response, response)
 
                 usage = response.get("usage", {})
                 self._complete_response["usage"] = usage
@@ -577,15 +575,8 @@ class AsyncStreamingWrapper(ObjectProxy):  # type: ignore[misc]
             record_span_timing(self._span, RELATIVE_TIME_TO_FIRST_TOKEN, first_token_time, use_root_span=True)
         if chunk_dict.get("response"):
             response = chunk_dict.get("response", {})
-            if response.get("status") == "completed":
-                response_output = response.get("output", {})
-                for output in response_output:
-                    content = output.get("content")
-                    for index, chunk in enumerate(content):
-                        assistant_text = chunk.get("text", "")
-                        self._complete_response["choices"] = [
-                            {"message": {"role": "assistant", "content": assistant_text}}
-                        ]
+            if response.get("status") in ("completed", "incomplete"):
+                collect_response_output(self._complete_response, response)
 
                 usage = response.get("usage", {})
                 self._complete_response["usage"] = usage

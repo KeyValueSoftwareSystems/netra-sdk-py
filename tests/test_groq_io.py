@@ -69,3 +69,53 @@ def test_content_off_records_no_input_or_output(monkeypatch):
     assert "output" not in span.attributes
     assert span.attributes["gen_ai.request.model"] == "llama-3"
     assert span.attributes["llm.usage.total_tokens"] == 7
+
+
+class _FakeStream:
+    """Stands in for groq.Stream, which (unlike a list iterator) accepts the proxy's attributes."""
+
+    def __init__(self, chunks):
+        self._chunks = iter(chunks)
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        return next(self._chunks)
+
+
+def _streamed_usage(last_chunk):
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    from netra.instrumentation.libraries.groq.wrappers import StreamingWrapper
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    span = provider.get_tracer(__name__).start_span("groq.chat")
+    first = {"choices": [{"index": 0, "delta": {"role": "assistant", "content": "Hi"}}]}
+    request = {"model": "llama-3", "messages": [{"role": "user", "content": "Hi"}]}
+    list(StreamingWrapper(span, _FakeStream([first, last_chunk]), request))
+    (finished,) = exporter.get_finished_spans()
+    return {key: value for key, value in finished.attributes.items() if "usage" in key}
+
+
+def test_stream_usage_is_read_from_x_groq():
+    """Groq sends a stream's usage in ``x_groq`` on the last chunk."""
+    usage = {"prompt_tokens": 3, "completion_tokens": 4, "total_tokens": 7}
+    last_chunk = {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "x_groq": {"usage": usage}}
+
+    assert _streamed_usage(last_chunk) == {
+        "gen_ai.usage.prompt_tokens": 3,
+        "gen_ai.usage.completion_tokens": 4,
+        "llm.usage.total_tokens": 7,
+    }
+
+
+def test_stream_top_level_usage_is_preferred():
+    usage = {"prompt_tokens": 3, "completion_tokens": 4, "total_tokens": 7}
+    last_chunk = {"choices": [], "usage": usage, "x_groq": {"usage": {"total_tokens": 99}}}
+
+    assert _streamed_usage(last_chunk)["llm.usage.total_tokens"] == 7

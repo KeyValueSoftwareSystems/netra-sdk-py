@@ -208,3 +208,19 @@ def test_async_stream_records_tool_calls(mistral):
 
     assert asyncio.run(consume()) == STREAMED_TOOL_CALLS
     assert json.loads(span.attributes["output"]) == STREAMED_OUTPUT
+
+
+def test_stream_with_thinking_and_text_chunks_records_the_text(mistral):
+    """Magistral streams content as chunk lists; the text chunks are joined and thinking is left out."""
+    span = _span()
+    thinking = {"type": "thinking", "thinking": [{"type": "text", "text": "Let me think"}]}
+    events = [
+        _stream_event(SimpleNamespace(role="assistant", content=[thinking], tool_calls=None)),
+        _stream_event(SimpleNamespace(role=None, content=[{"type": "text", "text": "The answer"}], tool_calls=None)),
+        _stream_event(SimpleNamespace(role=None, content=" is 4.", tool_calls=None), "stop"),
+    ]
+
+    assert list(mistral._accumulate_streaming_response(span, LLMRequestTypeValues.CHAT, iter(events))) == events
+    assert json.loads(span.attributes["output"]) == [
+        {"role": "assistant", "content": "The answer is 4.", "finish_reason": "stop"}
+    ]

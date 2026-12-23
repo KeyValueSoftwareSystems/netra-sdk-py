@@ -440,3 +440,112 @@ class _RecordingSpan:
 
     def set_attribute(self, key: str, value: object) -> None:
         self.attributes[key] = value
+
+
+CUSTOM_TOOL_CALL = {"type": "custom_tool_call", "call_id": "call_2", "name": "run_sql", "input": "SELECT 1"}
+CUSTOM_TOOL_CALL_ENTRY = {
+    "role": "assistant",
+    "content": json.dumps({"name": "run_sql", "arguments": "SELECT 1"}),
+    "tool_call_id": "call_2",
+}
+
+
+class TestRefusalsAndCustomTools:
+    def test_chat_refusal_without_content_is_the_reply(self) -> None:
+        response = {
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": None, "refusal": "I can't help with that."},
+                }
+            ]
+        }
+
+        assert json.loads(build_completion_output(response)) == [
+            {"role": "assistant", "content": "I can't help with that.", "finish_reason": "stop"}
+        ]
+
+    def test_chat_content_is_kept_over_refusal(self) -> None:
+        response = {"choices": [{"message": {"role": "assistant", "content": "Hi", "refusal": None}}]}
+
+        assert json.loads(build_completion_output(response)) == [{"role": "assistant", "content": "Hi"}]
+
+    def test_responses_refusal_part_is_the_reply(self) -> None:
+        refusal = {"type": "refusal", "refusal": "I can't help with that."}
+        response = {"output": [{"type": "message", "role": "assistant", "content": [refusal]}]}
+
+        assert json.loads(build_completion_output(response)) == [
+            {"role": "assistant", "content": "I can't help with that."}
+        ]
+
+    def test_responses_custom_tool_call_output_item(self) -> None:
+        text = {"type": "output_text", "text": "Running"}
+        response = {"output": [{"type": "message", "content": [text]}, CUSTOM_TOOL_CALL]}
+
+        assert json.loads(build_completion_output(response)) == [
+            {"role": "assistant", "content": "Running"},
+            CUSTOM_TOOL_CALL_ENTRY,
+        ]
+
+    def test_responses_input_custom_tool_call_and_output(self) -> None:
+        items = [
+            {"role": "user", "content": "Count rows"},
+            _SdkItem(**CUSTOM_TOOL_CALL),
+            {"type": "custom_tool_call_output", "call_id": "call_2", "output": "42"},
+        ]
+
+        assert json.loads(build_response_api_input({"input": items})) == [
+            {"role": "user", "content": "Count rows"},
+            CUSTOM_TOOL_CALL_ENTRY,
+            {"role": "tool", "content": "42", "tool_call_id": "call_2"},
+        ]
+
+
+class TestResponsesIncompleteAndStreamOutput:
+    @pytest.mark.parametrize("reason", ["max_output_tokens", "content_filter"])
+    def test_incomplete_reason_is_set_on_the_span(self, reason: str) -> None:
+        span = _RecordingSpan()
+
+        message_builder.set_incomplete_reason(span, {"status": "incomplete", "incomplete_details": {"reason": reason}})
+
+        assert span.attributes == {"llm.response.finish_reason": reason, "gen_ai.response.finish_reason": reason}
+
+    @pytest.mark.parametrize("response", [{"status": "completed", "incomplete_details": None}, {"choices": []}])
+    def test_complete_reply_sets_nothing(self, response: dict) -> None:
+        span = _RecordingSpan()
+
+        message_builder.set_incomplete_reason(span, response)
+
+        assert span.attributes == {}
+
+    def test_stream_output_keeps_text_and_tool_calls_and_skips_items_without_content(self) -> None:
+        function_call = {"type": "function_call", "call_id": "call_1", "name": "get_weather", "arguments": "{}"}
+        parts = [{"type": "output_text", "text": "Part one. "}, {"type": "output_text", "text": "Part two."}]
+        response = {
+            "status": "incomplete",
+            "incomplete_details": {"reason": "max_output_tokens"},
+            "output": [
+                {"type": "reasoning", "summary": [], "content": None},
+                {"type": "message", "role": "assistant", "content": parts},
+                function_call,
+                CUSTOM_TOOL_CALL,
+            ],
+        }
+        complete_response: dict = {"choices": [], "model": ""}
+
+        message_builder.collect_response_output(complete_response, response)
+
+        assert complete_response == {
+            "choices": [{"message": {"role": "assistant", "content": "Part one. Part two."}}],
+            "model": "",
+            "output": [function_call, CUSTOM_TOOL_CALL],
+            "incomplete_details": {"reason": "max_output_tokens"},
+        }
+
+    def test_stream_output_plain_text_reply(self) -> None:
+        response = {"status": "completed", "output": [{"type": "message", "content": [{"text": "Hello"}]}]}
+        complete_response: dict = {"choices": [], "model": ""}
+
+        message_builder.collect_response_output(complete_response, response)
+
+        assert complete_response == {"choices": [{"message": {"role": "assistant", "content": "Hello"}}], "model": ""}

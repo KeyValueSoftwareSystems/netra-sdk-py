@@ -105,7 +105,8 @@ class StreamingWrapper(ObjectProxy):  # type: ignore[misc]
                 if finish_reason:
                     self._complete_response["choices"][index]["finish_reason"] = finish_reason
 
-        usage = chunk_dict.get("usage")
+        # Groq reports a stream's usage in ``x_groq`` on its last chunk.
+        usage = chunk_dict.get("usage") or (chunk_dict.get("x_groq") or {}).get("usage")
         if usage and isinstance(usage, dict):
             self._complete_response["usage"] = usage
 
@@ -202,7 +203,8 @@ class AsyncStreamingWrapper(ObjectProxy):  # type: ignore[misc]
                 if finish_reason:
                     self._complete_response["choices"][index]["finish_reason"] = finish_reason
 
-        usage = chunk_dict.get("usage")
+        # Groq reports a stream's usage in ``x_groq`` on its last chunk.
+        usage = chunk_dict.get("usage") or (chunk_dict.get("x_groq") or {}).get("usage")
         if usage and isinstance(usage, dict):
             self._complete_response["usage"] = usage
 

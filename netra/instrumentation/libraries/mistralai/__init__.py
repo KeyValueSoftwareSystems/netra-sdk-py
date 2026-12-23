@@ -28,6 +28,7 @@ from netra.instrumentation.message_builder import (
     build_messages,
     content_text,
     merge_tool_call_deltas,
+    model_as_dict,
     ordered_tool_calls,
     set_finish_reason,
     tool_call_entries,
@@ -219,6 +220,14 @@ def _set_response_attributes(span: Any, llm_request_type: LLMRequestTypeValues, 
     )
 
 
+def _delta_text(content: Any) -> str:
+    """Return a streamed delta's text: a string as-is, or the text of its ``text`` chunks, leaving out thinking."""
+    if isinstance(content, str):
+        return content
+    chunks = [model_as_dict(chunk) for chunk in content]
+    return "".join(str(chunk.get("text") or "") for chunk in chunks if chunk.get("type") == "text")
+
+
 def _accumulate_streaming_response(
     span: Any, llm_request_type: LLMRequestTypeValues, response: Any, token: Any = None
 ) -> Generator[Any, None, None]:
@@ -267,7 +276,7 @@ def _accumulate_streaming_response(
                 delta = getattr(choice, "delta", None)
                 if delta:
                     if hasattr(delta, "content") and delta.content:
-                        accumulated_response.choices[idx].message.content += delta.content
+                        accumulated_response.choices[idx].message.content += _delta_text(delta.content)
                     if hasattr(delta, "role") and delta.role:
                         accumulated_response.choices[idx].message.role = delta.role
                     if delta_tool_calls := getattr(delta, "tool_calls", None):
@@ -331,7 +340,7 @@ async def _aaccumulate_streaming_response(
                 delta = getattr(choice, "delta", None)
                 if delta:
                     if hasattr(delta, "content") and delta.content:
-                        accumulated_response.choices[idx].message.content += delta.content
+                        accumulated_response.choices[idx].message.content += _delta_text(delta.content)
                     if hasattr(delta, "role") and delta.role:
                         accumulated_response.choices[idx].message.role = delta.role
                     if delta_tool_calls := getattr(delta, "tool_calls", None):

@@ -281,6 +281,10 @@ def tool_result_entry(result: Any, call_id: Any = None) -> Dict[str, Any]:
 # Span attributes for the reply's finish reason, the same keys the JS SDK writes.
 FINISH_REASON_ATTRIBUTES = ("llm.response.finish_reason", "gen_ai.response.finish_reason")
 
+# Responses API tool-call item types, mapped to the key holding the call's arguments.
+RESPONSE_TOOL_CALL_ARGUMENT_KEYS: Dict[str, str] = {"function_call": "arguments", "custom_tool_call": "input"}
+RESPONSE_TOOL_OUTPUT_TYPES = ("function_call_output", "custom_tool_call_output")
+
 
 def set_finish_reason(span: Any, choices: Any) -> None:
     """Record the first choice's finish reason on the span.
@@ -296,6 +300,40 @@ def set_finish_reason(span: Any, choices: Any) -> None:
         reason = getattr(reason, "value", reason)
         for attribute in FINISH_REASON_ATTRIBUTES:
             span.set_attribute(attribute, str(reason))
+
+
+def set_incomplete_reason(span: Any, response_dict: Dict[str, Any]) -> None:
+    """Record why a Responses API reply is incomplete (``incomplete_details.reason``) as its finish reason."""
+    details = response_dict.get("incomplete_details")
+    if isinstance(details, dict) and (reason := details.get("reason")):
+        for attribute in FINISH_REASON_ATTRIBUTES:
+            span.set_attribute(attribute, str(reason))
+
+
+def response_part_text(part: Any) -> str:
+    """Return the text of a Responses API message content part; a refusal part gives its refusal message."""
+    if not isinstance(part, dict):
+        return ""
+    text = part.get("refusal" if part.get("type") == "refusal" else "text")
+    return text if isinstance(text, str) else ""
+
+
+def collect_response_output(complete_response: Dict[str, Any], response: Dict[str, Any]) -> None:
+    """Copy a finished streamed Responses API reply into *complete_response*.
+
+    Tool-call items are kept as ``output`` items, the text of a message item becomes the
+    assistant message in ``choices``, and items without content (e.g. reasoning) are skipped.
+    """
+    for item in response.get("output") or []:
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") in RESPONSE_TOOL_CALL_ARGUMENT_KEYS:
+            complete_response.setdefault("output", []).append(item)
+        elif content := item.get("content"):
+            text = "".join(response_part_text(part) for part in content)
+            complete_response["choices"] = [{"message": {"role": "assistant", "content": text}}]
+    if response.get("incomplete_details"):
+        complete_response["incomplete_details"] = response["incomplete_details"]
 
 
 def tool_call_entries(tool_calls: Any) -> List[Dict[str, Any]]:
@@ -402,12 +440,12 @@ def build_response_api_input(kwargs: Dict[str, Any]) -> Optional[str]:
 
             msg_type = message.get("type", "")
 
-            if msg_type == "function_call":
+            if msg_type in RESPONSE_TOOL_CALL_ARGUMENT_KEYS:
                 name = message.get("name", "")
-                arguments = message.get("arguments", "")
+                arguments = message.get(RESPONSE_TOOL_CALL_ARGUMENT_KEYS[msg_type], "")
                 if name or arguments:
                     entries.append(tool_call_entry(name, arguments, message.get("call_id")))
-            elif msg_type == "function_call_output":
+            elif msg_type in RESPONSE_TOOL_OUTPUT_TYPES:
                 if output_val := message.get("output"):
                     entries.append(tool_result_entry(output_val, message.get("call_id")))
             elif msg_type in ("reasoning", "reasoning_summary"):
@@ -441,15 +479,13 @@ def build_completion_output(response_dict: Any) -> Optional[str]:
         for element in output:
             if not isinstance(element, dict):
                 continue
-            if element.get("type") == "function_call":
-                entries.append(
-                    tool_call_entry(element.get("name", ""), element.get("arguments", ""), element.get("call_id"))
-                )
+            if (element_type := element.get("type")) in RESPONSE_TOOL_CALL_ARGUMENT_KEYS:
+                arguments = element.get(RESPONSE_TOOL_CALL_ARGUMENT_KEYS[element_type], "")
+                entries.append(tool_call_entry(element.get("name", ""), arguments, element.get("call_id")))
             elif content := element.get("content"):
                 for chunk in content:
-                    if isinstance(chunk, dict):
-                        if text := chunk.get("text"):
-                            entries.append({"role": "assistant", "content": text})
+                    if part_text := response_part_text(chunk):
+                        entries.append({"role": "assistant", "content": part_text})
 
     # Chat Completions / legacy Completions API
     if choices := response_dict.get("choices"):
@@ -462,6 +498,8 @@ def build_completion_output(response_dict: Any) -> Optional[str]:
             if isinstance(message, dict):
                 if content := message.get("content"):
                     choice_entries.append({"role": message.get("role", "assistant"), "content": content_text(content)})
+                elif refusal := message.get("refusal"):
+                    choice_entries.append({"role": message.get("role", "assistant"), "content": str(refusal)})
                 for tc in message.get("tool_calls") or []:
                     tc_entry = _extract_tool_call(tc)
                     if tc_entry:

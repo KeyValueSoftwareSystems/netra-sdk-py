@@ -22,7 +22,13 @@ from netra.instrumentation.libraries.openai.utils import (
     _items_entry,
     _join_json_array,
 )
-from netra.instrumentation.message_builder import build_messages, content_text, tool_call_entry, tool_result_entry
+from netra.instrumentation.message_builder import (
+    build_messages,
+    content_text,
+    set_finish_reason,
+    tool_call_entry,
+    tool_result_entry,
+)
 from netra.instrumentation.span_utils import should_send_prompts
 from netra.netra_logger import get_logger
 
@@ -131,35 +137,43 @@ def set_response_attributes(span: Any, response: Any) -> None:
         if (prompt := getattr(usage, "prompt_token_count", None)) is not None:
             span.set_attribute(SpanAttributes.LLM_USAGE_PROMPT_TOKENS, prompt)
 
-        if not should_send_prompts():
+    # A stream's finish reason comes on its last chunk.
+    last_response = response.get("chunk") if isinstance(response, dict) else response
+    set_finish_reason(span, getattr(last_response, "candidates", None))
+
+    if not should_send_prompts():
+        return
+
+    if isinstance(response, dict):
+        stream_entries = []
+        if isinstance(text := response.get("content"), str) and text:
+            stream_entries.append({"role": "assistant", "content": text})
+        stream_entries.extend(_function_call_entries(response.get("function_calls")))
+        if stream_entries:
+            span.set_attribute("output", build_messages(stream_entries))
             return
 
-        if isinstance(response, dict):
-            stream_entries = []
-            if isinstance(text := response.get("content"), str) and text:
-                stream_entries.append({"role": "assistant", "content": text})
-            stream_entries.extend(_function_call_entries(response.get("function_calls")))
-            if stream_entries:
-                span.set_attribute("output", build_messages(stream_entries))
-                return
-
-        candidates = getattr(response, "candidates", None)
-        if isinstance(candidates, list):
-            entries = []
-            for candidate in candidates:
-                content = getattr(candidate, "content", None)
-                if content is None:
-                    continue
-                parts = getattr(content, "parts", None)
-                if not isinstance(parts, list):
-                    continue
-                for part in parts:
-                    if isinstance(text := getattr(part, "text", None), str):
-                        entries.append({"role": "assistant", "content": text})
-                        break
-                entries.extend(_function_part_entries(parts))
-            if entries:
-                span.set_attribute("output", build_messages(entries))
+    candidates = getattr(response, "candidates", None)
+    if isinstance(candidates, list):
+        entries = []
+        for candidate in candidates:
+            content = getattr(candidate, "content", None)
+            if content is None:
+                continue
+            parts = getattr(content, "parts", None)
+            if not isinstance(parts, list):
+                continue
+            # Like ``response.text``: every text part joined, thought summaries left out.
+            texts = [
+                part.text
+                for part in parts
+                if isinstance(getattr(part, "text", None), str) and getattr(part, "thought", None) is not True
+            ]
+            if texts:
+                entries.append({"role": "assistant", "content": "".join(texts)})
+            entries.extend(_function_part_entries(parts))
+        if entries:
+            span.set_attribute("output", build_messages(entries))
 
 
 def _function_call_entries(function_calls: Any) -> List[Dict[str, Any]]:

@@ -255,3 +255,16 @@ def test_llm_stream_keeps_text_and_tool_calls(exporter):
         *TOOL_CALL_ENTRIES,
     ]
     assert stream._netra_output == "Let me check"
+
+
+def test_input_tool_result_keeps_its_tool_call_id():
+    """A tool message records the id of the call it answers."""
+    messages = [
+        SimpleNamespace(role="assistant", content=None, tool_calls=TOOL_CALLS[:1]),
+        SimpleNamespace(role="tool", content="20C", tool_call_id="c1"),
+    ]
+
+    assert json.loads(format_messages_as_input(messages)) == [
+        TOOL_CALL_ENTRIES[0],
+        {"role": "tool", "content": "20C", "tool_call_id": "c1"},
+    ]

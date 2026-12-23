@@ -741,7 +741,10 @@ def format_messages_as_input(messages: Any) -> Optional[str]:
                 logger.debug("netra.instrumentation.libraries.agno: failed to normalize tool_calls in message: %s", e)
 
         if content or not call_entries:
-            msg_list.append({"role": str(role), "content": content})
+            entry: Dict[str, Any] = {"role": str(role), "content": content}
+            if str(role) == "tool" and (tool_call_id := getattr(msg, "tool_call_id", None)):
+                entry["tool_call_id"] = tool_call_id
+            msg_list.append(entry)
         msg_list.extend(call_entries)
 
     if not msg_list:
