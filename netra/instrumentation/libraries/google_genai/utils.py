@@ -21,8 +21,15 @@ from netra.instrumentation.libraries.openai.utils import (
     _encode_entry_within,
     _items_entry,
     _join_json_array,
-    should_send_prompts,
 )
+from netra.instrumentation.message_builder import (
+    build_messages,
+    content_text,
+    set_finish_reason,
+    tool_call_entry,
+    tool_result_entry,
+)
+from netra.instrumentation.span_utils import should_send_prompts
 from netra.netra_logger import get_logger
 
 logger = get_logger(__name__)
@@ -68,34 +75,37 @@ def set_request_attributes(span: Any, args: Tuple[Any, ...], kwargs: Dict[str, A
             if (value := getattr(config, attr_name, None)) is not None:
                 span.set_attribute(span_attr, value)
 
-    if contents := kwargs.get("contents"):
+    if should_send_prompts() and (contents := kwargs.get("contents")):
         if isinstance(contents, str):
-            span.set_attribute(f"{SpanAttributes.LLM_PROMPTS}.0.content", contents)
-            span.set_attribute(f"{SpanAttributes.LLM_PROMPTS}.0.role", "user")
+            span.set_attribute("input", build_messages([{"role": "user", "content": contents}]))
             return
 
         content_list = contents if isinstance(contents, list) else [contents]
+        entries = []
 
-        for index, content in enumerate(content_list):
-            role = getattr(content, "role", "user")
+        for content in content_list:
+            role = getattr(content, "role", None) or "user"
             text = None
+            parts: List[Any] = []
 
             if hasattr(content, "parts"):
-                text = next((part.text for part in content.parts if hasattr(part, "text") and part.text), None)
+                parts = content.parts or []
+                text = next((part.text for part in parts if getattr(part, "text", None)), None)
             elif hasattr(content, "text"):
+                # A bare ``Part``: its text, or the function call or result it carries.
+                parts = [content]
                 text = content.text
                 role = "user"
-            elif hasattr(content, "function_call"):
-                fc = content.function_call
-                text = f"Function Call: {fc.name}, Args: {fc.args}"
-                role = "model"
             else:
-                text = str(content)
+                text = content_text(content)
                 role = "user"
 
             if text:
-                span.set_attribute(f"{SpanAttributes.LLM_PROMPTS}.{index}.content", text)
-                span.set_attribute(f"{SpanAttributes.LLM_PROMPTS}.{index}.role", role)
+                entries.append({"role": role, "content": text})
+            entries.extend(_function_part_entries(parts))
+
+        if entries:
+            span.set_attribute("input", build_messages(entries))
 
 
 def set_response_attributes(span: Any, response: Any) -> None:
@@ -104,8 +114,8 @@ def set_response_attributes(span: Any, response: Any) -> None:
         return
 
     if isinstance(response, str):
-        span.set_attribute(f"{SpanAttributes.LLM_COMPLETIONS}.0.content", response)
-        span.set_attribute(f"{SpanAttributes.LLM_COMPLETIONS}.0.role", "assistant")
+        if should_send_prompts():
+            span.set_attribute("output", build_messages([{"role": "assistant", "content": response}]))
         return
 
     usage = _extract_usage_metadata(response)
@@ -127,28 +137,73 @@ def set_response_attributes(span: Any, response: Any) -> None:
         if (prompt := getattr(usage, "prompt_token_count", None)) is not None:
             span.set_attribute(SpanAttributes.LLM_USAGE_PROMPT_TOKENS, prompt)
 
-        if isinstance(response, dict):
-            if isinstance(text := response.get("content"), str) and text:
-                span.set_attribute(f"{SpanAttributes.LLM_COMPLETIONS}.0.content", text)
-                span.set_attribute(f"{SpanAttributes.LLM_COMPLETIONS}.0.role", "assistant")
-                return
+    # A stream's finish reason comes on its last chunk.
+    last_response = response.get("chunk") if isinstance(response, dict) else response
+    set_finish_reason(span, getattr(last_response, "candidates", None))
 
-        candidates = getattr(response, "candidates", None)
-        if isinstance(candidates, list):
-            for index, candidate in enumerate(candidates):
-                content = getattr(candidate, "content", None)
-                if content is None:
-                    continue
+    if not should_send_prompts():
+        return
 
-                parts = getattr(content, "parts", None)
-                if not isinstance(parts, list):
-                    continue
+    if isinstance(response, dict):
+        stream_entries = []
+        if isinstance(text := response.get("content"), str) and text:
+            stream_entries.append({"role": "assistant", "content": text})
+        stream_entries.extend(_function_call_entries(response.get("function_calls")))
+        if stream_entries:
+            span.set_attribute("output", build_messages(stream_entries))
+            return
 
-                for part in parts:
-                    if isinstance(text := getattr(part, "text", None), str):
-                        span.set_attribute(f"{SpanAttributes.LLM_COMPLETIONS}.{index}.content", text)
-                        span.set_attribute(f"{SpanAttributes.LLM_COMPLETIONS}.{index}.role", "assistant")
-                        break
+    candidates = getattr(response, "candidates", None)
+    if isinstance(candidates, list):
+        entries = []
+        for candidate in candidates:
+            content = getattr(candidate, "content", None)
+            if content is None:
+                continue
+            parts = getattr(content, "parts", None)
+            if not isinstance(parts, list):
+                continue
+            # Like ``response.text``: every text part joined, thought summaries left out.
+            texts = [
+                part.text
+                for part in parts
+                if isinstance(getattr(part, "text", None), str) and getattr(part, "thought", None) is not True
+            ]
+            if texts:
+                entries.append({"role": "assistant", "content": "".join(texts)})
+            entries.extend(_function_part_entries(parts))
+        if entries:
+            span.set_attribute("output", build_messages(entries))
+
+
+def _function_call_entries(function_calls: Any) -> List[Dict[str, Any]]:
+    """Build one tool-call entry per Gemini ``FunctionCall``.
+
+    A call to a tool without parameters can come without ``args``; it is recorded as ``{}``
+    so the entry still reads as a tool call.
+    """
+    if not isinstance(function_calls, list):
+        return []
+    return [
+        tool_call_entry(
+            getattr(call, "name", None) or "", _to_plain(getattr(call, "args", None)) or {}, getattr(call, "id", None)
+        )
+        for call in function_calls
+        if call is not None
+    ]
+
+
+def _function_part_entries(parts: Any) -> List[Dict[str, Any]]:
+    """Build tool-call and tool-result entries from the ``function_call`` / ``function_response`` parts."""
+    if not isinstance(parts, list):
+        return []
+    entries: List[Dict[str, Any]] = []
+    for part in parts:
+        if (call := getattr(part, "function_call", None)) is not None:
+            entries.extend(_function_call_entries([call]))
+        if (result := getattr(part, "function_response", None)) is not None:
+            entries.append(tool_result_entry(_to_plain(getattr(result, "response", None)), getattr(result, "id", None)))
+    return entries
 
 
 def _extract_usage_metadata(response: Any) -> Any:

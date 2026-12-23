@@ -16,7 +16,7 @@ from netra.instrumentation.libraries.google_adk.utils import (
     extract_llm_request_attributes,
     extract_llm_response_attributes,
 )
-from netra.instrumentation.span_utils import record_span_timing
+from netra.instrumentation.span_utils import record_span_timing, should_send_prompts
 from netra.netra_logger import get_logger
 from netra.span_wrapper import SpanType
 
@@ -187,7 +187,7 @@ def base_agent_run_async_wrapper(tracer: Tracer) -> Callable[..., AsyncIterator[
                     if hasattr(invocation_context, "invocation_id"):
                         span.set_attribute("adk.invocation_id", invocation_context.invocation_id)
                     user_content = getattr(invocation_context, "user_content", None)
-                    if user_content:
+                    if user_content and should_send_prompts():
                         parts = getattr(user_content, "parts", []) or []
                         user_texts = [
                             str(getattr(p, "text", "")) for p in parts if getattr(p, "text", None) is not None
@@ -212,7 +212,7 @@ def base_agent_run_async_wrapper(tracer: Tracer) -> Callable[..., AsyncIterator[
                 scope.record_error(e)
                 raise
             finally:
-                if last_text_output:
+                if last_text_output and should_send_prompts():
                     try:
                         span.set_attribute("output", "\n".join(last_text_output))
                     except Exception as e:
@@ -399,7 +399,7 @@ def call_tool_async_wrapper(tracer: Tracer) -> Callable[..., Any]:
                 if tool is not None and hasattr(tool, "is_long_running"):
                     span.set_attribute("gen_ai.tool.is_long_running", tool.is_long_running)
 
-                if tool_args is not None:
+                if tool_args is not None and should_send_prompts():
                     try:
                         span.set_attribute(
                             "input", json.dumps(tool_args) if isinstance(tool_args, dict) else str(tool_args)
@@ -418,7 +418,7 @@ def call_tool_async_wrapper(tracer: Tracer) -> Callable[..., Any]:
             try:
                 result = await wrapped(*args, **kwargs)
 
-                if result is not None:
+                if result is not None and should_send_prompts():
                     try:
                         span.set_attribute("output", json.dumps(result) if isinstance(result, dict) else str(result))
                     except Exception:

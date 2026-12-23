@@ -8,6 +8,8 @@ from opentelemetry.semconv_ai import SpanAttributes
 from opentelemetry.trace import Span
 
 from netra.instrumentation.http.headers import sanitize_asgi_headers
+from netra.instrumentation.message_builder import build_messages, content_text, tool_call_entries
+from netra.instrumentation.span_utils import should_send_prompts
 from netra.netra_logger import get_logger
 from netra.span_wrapper import SpanType
 
@@ -330,7 +332,7 @@ def build_agent_input(input_content: Any) -> str:
         - JSON-serialized list of user messages
     """
     if not input_content:
-        return json.dumps([{"role": "user", "content": ""}])
+        return build_messages([{"role": "user", "content": ""}])
     if isinstance(input_content, str):
         try:
             input_content = json.loads(input_content)
@@ -344,12 +346,12 @@ def build_agent_input(input_content: Any) -> str:
             if isinstance(item, dict):
                 messages.append(parse_input_message_item(item))
             elif item is not None:
-                messages.append({"role": "user", "content": str(item)})
+                messages.append({"role": "user", "content": content_text(item)})
     else:
-        messages = [{"role": "user", "content": str(input_content)}]
+        messages = [{"role": "user", "content": content_text(input_content)}]
 
     try:
-        return json.dumps(messages)
+        return build_messages(messages)
     except Exception as e:
         logger.warning("netra.instrumentation.libraries.agno: failed to convert input messages to JSON string: %s", e)
         return str(messages)
@@ -367,6 +369,8 @@ def update_active_span_with_system_prompt(messages: Any) -> None:
     The function updates the ``input`` attribute on the currently active OTel
     span (expected to be the enclosing agent/team span).
     """
+    if not should_send_prompts():
+        return
     try:
         from opentelemetry.trace import get_current_span
 
@@ -398,7 +402,7 @@ def update_active_span_with_system_prompt(messages: Any) -> None:
         if first_user_content is not None:
             msg_list.append({"role": "user", "content": first_user_content})
 
-        span.set_attribute("input", json.dumps(msg_list))
+        span.set_attribute("input", build_messages(msg_list))
     except Exception as e:
         logger.debug("netra.instrumentation.libraries.agno: failed to update span with system prompt: %s", e)
 
@@ -433,7 +437,8 @@ def extract_agent_attributes(instance: Any, run_kwargs: Optional[Dict[str, Any]]
         if model_id:
             attributes[ATTR_AGENT_MODEL] = _safe_str(model_id)
 
-    instructions = _safe_getattr(instance, "instructions")
+    # Instructions become the system prompt, so they are content.
+    instructions = _safe_getattr(instance, "instructions") if should_send_prompts() else None
     if instructions:
         if isinstance(instructions, list):
             attributes[ATTR_AGENT_INSTRUCTIONS] = "\n".join(str(i) for i in instructions)
@@ -590,7 +595,7 @@ def extract_memory_attributes(instance: Any, args: Tuple[Any, ...], operation: s
     if user_id:
         attributes[ATTR_MEMORY_USER_ID] = _safe_str(user_id)
 
-    if args:
+    if args and should_send_prompts():
         try:
             attributes[ATTR_MEMORY_INPUT] = _safe_str(args[0])
         except Exception as e:
@@ -695,7 +700,7 @@ def extract_output_content(response: Any) -> Optional[str]:
         return None
 
     try:
-        return json.dumps([{"role": "assistant", "content": content}])
+        return build_messages([{"role": "assistant", "content": content}])
     except Exception:
         return content
 
@@ -727,24 +732,26 @@ def format_messages_as_input(messages: Any) -> Optional[str]:
                 content = _normalize(raw, clean=False)
             except Exception:
                 content = _safe_str(raw)
-        if not content and str(role) == "assistant":
-            tool_calls = getattr(msg, "tool_calls", None)
-            if tool_calls:
-                try:
-                    msg_list.append({"role": str(role), "tool_calls": _normalize(tool_calls, clean=True)})
-                    continue
-                except Exception as e:
-                    logger.debug(
-                        "netra.instrumentation.libraries.agno: failed to normalize tool_calls in message: %s", e
-                    )
+        # An assistant reply can hold text and tool calls together ("Let me check the weather" + a call).
+        call_entries: List[Dict[str, Any]] = []
+        if str(role) == "assistant" and (tool_calls := getattr(msg, "tool_calls", None)):
+            try:
+                call_entries = tool_call_entries(_normalize(tool_calls, clean=True))
+            except Exception as e:
+                logger.debug("netra.instrumentation.libraries.agno: failed to normalize tool_calls in message: %s", e)
 
-        msg_list.append({"role": str(role), "content": content})
+        if content or not call_entries:
+            entry: Dict[str, Any] = {"role": str(role), "content": content}
+            if str(role) == "tool" and (tool_call_id := getattr(msg, "tool_call_id", None)):
+                entry["tool_call_id"] = tool_call_id
+            msg_list.append(entry)
+        msg_list.extend(call_entries)
 
     if not msg_list:
         return None
 
     try:
-        return json.dumps(msg_list)
+        return build_messages(msg_list)
     except Exception as e:
         logger.debug("netra.instrumentation.libraries.agno: failed to format messages as input: %s", e)
         return None
@@ -777,19 +784,22 @@ def format_response_as_output(response: Any) -> Optional[str]:
     if content is None and isinstance(response, str):
         content = response
 
-    if content is None:
-        tool_calls = _safe_getattr(response, "tool_calls")
-        if tool_calls:
-            try:
-                return json.dumps([{"role": "assistant", "tool_calls": _normalize(tool_calls, clean=True)}])
-            except Exception as e:
-                logger.debug("netra.instrumentation.libraries.agno: failed to serialize tool_calls as output: %s", e)
+    entries: List[Dict[str, Any]] = []
+    if content is not None:
+        entries.append({"role": "assistant", "content": content})
 
-    if content is None:
+    # A reply can hold text and tool calls together, so the calls are recorded after the text.
+    if tool_calls := _safe_getattr(response, "tool_calls"):
+        try:
+            entries.extend(tool_call_entries(_normalize(tool_calls, clean=True)))
+        except Exception as e:
+            logger.debug("netra.instrumentation.libraries.agno: failed to serialize tool_calls as output: %s", e)
+
+    if not entries:
         return None
 
     try:
-        return json.dumps([{"role": "assistant", "content": content}])
+        return build_messages(entries)
     except Exception as e:
         logger.debug("netra.instrumentation.libraries.agno: failed to format response as output: %s", e)
         return None
@@ -889,6 +899,9 @@ def set_request_attributes(
                 e,
             )
 
+    if not should_send_prompts():
+        return
+
     input_content = extract_input_content(args, kwargs)
     if entity_type == "agent":
         input_content = build_agent_input(input_content)
@@ -913,7 +926,7 @@ def set_response_attributes(span: Span, response: Any) -> Optional[str]:
         return None
 
     output = extract_output_content(response)
-    if output:
+    if output and should_send_prompts():
         span.set_attribute("output", output)
 
     response_id = extract_response_id(response)
@@ -1066,67 +1079,6 @@ def set_agentos_response_output(
         span.set_attribute("output", json.dumps(output_data))
     except Exception as e:
         logger.debug("netra.instrumentation.libraries.agno: failed to set agentos response output: %s", e)
-
-
-def set_llm_prompt_attributes(span: Span, messages: Any) -> None:
-    """Set ``gen_ai.prompt.N.role`` and ``gen_ai.prompt.N.content`` attributes from agno message objects.
-
-    Args:
-        span: The active OpenTelemetry span.
-        messages: Iterable of agno message objects with ``role`` and ``content`` attributes.
-    """
-    if not messages or not span.is_recording():
-        return
-    try:
-        for index, msg in enumerate(messages):
-            role = getattr(msg, "role", None)
-            if role is None:
-                continue
-            raw = getattr(msg, "content", None)
-            if raw is None:
-                tool_calls = getattr(msg, "tool_calls", None)
-                if tool_calls:
-                    try:
-                        content = json.dumps(_normalize(tool_calls, clean=True))
-                    except Exception:
-                        content = _safe_str(tool_calls)
-                else:
-                    content = ""
-            elif isinstance(raw, str):
-                content = raw
-            else:
-                try:
-                    content = json.dumps(_normalize(raw, clean=False))
-                except Exception:
-                    content = _safe_str(raw)
-            span.set_attribute(f"{SpanAttributes.LLM_PROMPTS}.{index}.role", str(role))
-            span.set_attribute(f"{SpanAttributes.LLM_PROMPTS}.{index}.content", content)
-    except Exception as e:
-        logger.debug("netra.instrumentation.libraries.agno: failed to set prompt attributes: %s", e)
-
-
-def set_llm_completion_attributes(span: Span, output_str: Optional[str]) -> None:
-    """Set ``gen_ai.completion.N.role`` and ``gen_ai.completion.N.content`` from a JSON output string.
-
-    Args:
-        span: The active OpenTelemetry span.
-        output_str: JSON string of the form ``[{"role": "...", "content": "..."}]``.
-    """
-    if not output_str or not span.is_recording():
-        return
-    try:
-        completions = json.loads(output_str)
-        for index, msg in enumerate(completions):
-            role = msg.get("role", "assistant")
-            content = msg.get("content") or msg.get("tool_calls", "")
-            if content:
-                span.set_attribute(f"{SpanAttributes.LLM_COMPLETIONS}.{index}.role", str(role))
-                span.set_attribute(
-                    f"{SpanAttributes.LLM_COMPLETIONS}.{index}.content",
-                    content if isinstance(content, str) else json.dumps(content),
-                )
-    except Exception as e:
-        logger.debug("netra.instrumentation.libraries.agno: failed to set completion attributes: %s", e)
 
 
 def extract_agentos_attributes(

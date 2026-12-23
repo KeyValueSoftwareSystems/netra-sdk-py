@@ -33,14 +33,19 @@ from netra.instrumentation.libraries.agno.utils import (
     serialize_value,
     set_agentos_request_input,
     set_agentos_response_output,
-    set_llm_completion_attributes,
-    set_llm_prompt_attributes,
     set_request_attributes,
     set_response_attributes,
     should_suppress_instrumentation,
     update_active_span_with_system_prompt,
 )
-from netra.instrumentation.span_utils import record_span_timing
+from netra.instrumentation.message_builder import (
+    build_messages,
+    merge_tool_call_deltas,
+    model_as_dict,
+    ordered_tool_calls,
+    tool_call_entries,
+)
+from netra.instrumentation.span_utils import record_span_timing, should_send_prompts
 from netra.netra_logger import get_logger
 from netra.span_wrapper import SpanType
 
@@ -231,8 +236,22 @@ class _AgentStreamOutputMixin:
             self._netra_output = output if output else ""
         if self._content_chunks:
             output = "".join(self._content_chunks)
-            self._span.set_attribute("output", output)
+            if should_send_prompts():
+                self._span.set_attribute("output", output)
             self._netra_output = output
+
+
+def _merge_streamed_tool_calls(tool_calls: List[Any]) -> List[Any]:
+    """Join streamed OpenAI-style tool-call fragments, which carry an ``index``, into whole calls.
+
+    Providers that stream whole calls carry no ``index``; their calls are returned as they are.
+    """
+    fragments = [model_as_dict(call) for call in tool_calls]
+    if not all(fragment.get("index") is not None for fragment in fragments):
+        return tool_calls
+    message: Dict[str, Any] = {}
+    merge_tool_call_deltas(message, fragments)
+    return ordered_tool_calls(message["tool_calls"])
 
 
 class _LlmStreamOutputMixin:
@@ -251,30 +270,33 @@ class _LlmStreamOutputMixin:
         """
         output_str = None
         self._netra_output = ""
+        entries: List[Dict[str, Any]] = []
         if self._content_chunks:
             content = "".join(self._content_chunks)
-            output_str = json.dumps([{"role": "assistant", "content": content}])
+            entries.append({"role": "assistant", "content": content})
             self._netra_output = content
-        elif self._tool_calls:
+        # A reply can stream text and tool calls together, so the calls are recorded after the text.
+        if self._tool_calls:
             try:
-                tc_serialized = serialize_value(self._tool_calls, clean=True)
+                tc_serialized = serialize_value(_merge_streamed_tool_calls(self._tool_calls), clean=True)
                 if tc_serialized:
                     try:
-                        tc_data = json.loads(tc_serialized)
+                        entries.extend(tool_call_entries(json.loads(tc_serialized)))
                     except (json.JSONDecodeError, ValueError):
-                        tc_data = tc_serialized
-                    output_str = json.dumps([{"role": "assistant", "tool_calls": tc_data}])
-                    self._netra_output = tc_serialized
+                        entries.append({"role": "assistant", "content": tc_serialized})
+                    if not self._content_chunks:
+                        self._netra_output = tc_serialized
             except Exception as e:
                 logger.debug(
                     "netra.instrumentation.libraries.agno: failed to serialize tool_calls for LLM output: %s", e
                 )
+        if entries:
+            output_str = build_messages(entries)
         elif self._last_response is not None:
             output_str = format_response_as_output(self._last_response)
             self._netra_output = output_str if output_str else ""
-        if output_str:
+        if output_str and should_send_prompts():
             self._span.set_attribute("output", output_str)
-            set_llm_completion_attributes(self._span, output_str)
         record_span_timing(self._span, LLM_RESPONSE_DURATION)
 
 
@@ -810,6 +832,8 @@ def _set_tool_span_attrs(
         logger.warning(
             "netra.instrumentation.libraries.agno: failed to set request attributes for %s: %s", tool_name, e
         )
+    if not should_send_prompts():
+        return
     try:
         arguments = get_tool_arguments(instance, kwargs)
         if arguments:
@@ -847,7 +871,7 @@ def tool_execute_wrapper(tracer: Tracer) -> Callable[..., Any]:
         try:
             response = wrapped(*args, **kwargs)
             try:
-                if response is not None:
+                if response is not None and should_send_prompts():
                     span.set_attribute("output", serialize_value(response, clean=True))
                 span.set_status(Status(StatusCode.OK))
             except Exception as e:
@@ -904,7 +928,7 @@ def tool_aexecute_wrapper(tracer: Tracer) -> Callable[..., Awaitable[Any]]:
         try:
             response = await wrapped(*args, **kwargs)
             try:
-                if response is not None:
+                if response is not None and should_send_prompts():
                     span.set_attribute("output", serialize_value(response, clean=True))
                 span.set_status(Status(StatusCode.OK))
             except Exception as e:
@@ -1014,7 +1038,7 @@ def _vectordb_search_attrs(span: Span, instance: Any, args: Tuple[Any, ...], _kw
     """
     _set_common_span_attributes(span, "vectordb")
     span.set_attributes(extract_vectordb_attributes(instance, "search"))
-    if args:
+    if args and should_send_prompts():
         span.set_attribute("input", str(args[0]))
 
 
@@ -1068,7 +1092,7 @@ def _knowledge_search_attrs(span: Span, instance: Any, args: Tuple[Any, ...], _k
     """
     _set_common_span_attributes(span, "knowledge")
     span.set_attributes(extract_knowledge_attributes(instance))
-    if args:
+    if args and should_send_prompts():
         span.set_attribute("input", str(args[0]))
 
 
@@ -1156,11 +1180,10 @@ def _setup_llm_span_with_input(
     except Exception as e:
         logger.error("netra.instrumentation.libraries.agno: failed to attach LLM span context: %s", e)
 
-    if messages:
+    if messages and should_send_prompts():
         input_str = format_messages_as_input(messages)
         if input_str:
             span.set_attribute("input", input_str)
-        set_llm_prompt_attributes(span, messages)
 
     return span, ctx_token
 
@@ -1194,9 +1217,8 @@ def model_response_capture_wrapper(tracer: Tracer) -> Callable[..., Any]:
                 output_str = format_response_as_output(assistant_message)
                 if not output_str and response is not None:
                     output_str = format_response_as_output(response)
-                if output_str:
+                if output_str and should_send_prompts():
                     span.set_attribute("output", output_str)
-                    set_llm_completion_attributes(span, output_str)
                 record_span_timing(span, LLM_RESPONSE_DURATION, end_time)
                 record_span_timing(span, TIME_TO_FIRST_TOKEN, end_time, record_event_timestamp=True)
                 record_span_timing(span, RELATIVE_TIME_TO_FIRST_TOKEN, end_time, use_root_span=True)
@@ -1292,9 +1314,8 @@ def model_aresponse_capture_wrapper(tracer: Tracer) -> Callable[..., Any]:
                 output_str = format_response_as_output(assistant_message)
                 if not output_str and response is not None:
                     output_str = format_response_as_output(response)
-                if output_str:
+                if output_str and should_send_prompts():
                     span.set_attribute("output", output_str)
-                    set_llm_completion_attributes(span, output_str)
                 record_span_timing(span, LLM_RESPONSE_DURATION, end_time)
                 record_span_timing(span, TIME_TO_FIRST_TOKEN, end_time, record_event_timestamp=True)
                 record_span_timing(span, RELATIVE_TIME_TO_FIRST_TOKEN, end_time, use_root_span=True)

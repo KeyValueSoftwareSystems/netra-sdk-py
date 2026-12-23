@@ -1,6 +1,5 @@
 """OpenTelemetry Mistral AI instrumentation"""
 
-import json
 import os
 from typing import Any, AsyncGenerator, Callable, Collection, Dict, Generator, Optional, Tuple, Union
 
@@ -25,6 +24,15 @@ from wrapt import wrap_function_wrapper
 from netra.instrumentation.libraries.mistralai.config import Config
 from netra.instrumentation.libraries.mistralai.utils import dont_throw
 from netra.instrumentation.libraries.mistralai.version import __version__
+from netra.instrumentation.message_builder import (
+    build_messages,
+    content_text,
+    merge_tool_call_deltas,
+    model_as_dict,
+    ordered_tool_calls,
+    set_finish_reason,
+    tool_call_entries,
+)
 from netra.netra_logger import get_logger
 
 logger = get_logger(__name__)
@@ -81,6 +89,11 @@ WRAPPED_METHODS = [
 _TRACER_NAME = "netra.instrumentation.mistralai"
 
 
+def _field(value: Any, name: str) -> Any:
+    """Read ``name`` from a dict or an SDK model object."""
+    return value.get(name) if isinstance(value, dict) else getattr(value, name, None)
+
+
 def should_send_prompts() -> bool:
     return (os.getenv("TRACELOOP_TRACE_CONTENT") or "true").lower() == "true" or context_api.get_value(
         "override_enable_content_tracing"
@@ -108,91 +121,67 @@ def _set_input_attributes(
     if should_send_prompts():
         if llm_request_type == LLMRequestTypeValues.CHAT:
             messages = kwargs.get("messages", [])
-            for index, message in enumerate(messages):
-                # Handle both dict and object message formats
-                if hasattr(message, "content"):
-                    content = message.content
-                    role = message.role
-                else:
-                    content = message.get("content", "")
-                    role = message.get("role", "user")
-
-                _set_span_attribute(
-                    span,
-                    f"{SpanAttributes.LLM_PROMPTS}.{index}.content",
-                    content,
-                )
-                _set_span_attribute(
-                    span,
-                    f"{SpanAttributes.LLM_PROMPTS}.{index}.role",
-                    role,
-                )
+            entries = []
+            for message in messages:
+                role = _field(message, "role") or "user"
+                if content := _field(message, "content"):
+                    entry = {"role": role, "content": content_text(content)}
+                    if role == "tool" and (tool_call_id := _field(message, "tool_call_id")):
+                        entry["tool_call_id"] = tool_call_id
+                    entries.append(entry)
+                entries.extend(tool_call_entries(_field(message, "tool_calls")))
+            if entries:
+                span.set_attribute("input", build_messages(entries))
         else:
             input_data = kwargs.get("input") or kwargs.get("inputs")
-
             if isinstance(input_data, str):
-                _set_span_attribute(span, f"{SpanAttributes.LLM_PROMPTS}.0.role", "user")
-                _set_span_attribute(span, f"{SpanAttributes.LLM_PROMPTS}.0.content", input_data)
+                span.set_attribute("input", build_messages([{"role": "user", "content": input_data}]))
             elif isinstance(input_data, list):
-                for index, prompt in enumerate(input_data):
-                    _set_span_attribute(
-                        span,
-                        f"{SpanAttributes.LLM_PROMPTS}.{index}.role",
-                        "user",
-                    )
-                    _set_span_attribute(
-                        span,
-                        f"{SpanAttributes.LLM_PROMPTS}.{index}.content",
-                        str(prompt),
-                    )
+                entries = [{"role": "user", "content": content_text(p)} for p in input_data]
+                if entries:
+                    span.set_attribute("input", build_messages(entries))
 
 
 @dont_throw
 def _set_response_attributes(span: Any, llm_request_type: LLMRequestTypeValues, response: Any) -> None:
     # Handle both object and dict response formats
-    response_id = getattr(response, "id", None) or response.get("id") if hasattr(response, "get") else None
+    response_id = getattr(response, "id", None) or (response.get("id") if hasattr(response, "get") else None)
     _set_span_attribute(span, GEN_AI_RESPONSE_ID, response_id)
 
     if llm_request_type == LLMRequestTypeValues.EMBEDDING:
         return
 
+    choices = getattr(response, "choices", None) or (response.get("choices", []) if hasattr(response, "get") else [])
+    set_finish_reason(span, choices)
     if should_send_prompts():
-        choices = getattr(response, "choices", None) or response.get("choices", []) if hasattr(response, "get") else []
-        for index, choice in enumerate(choices):
-            prefix = f"{SpanAttributes.LLM_COMPLETIONS}.{index}"
-
-            # Handle both object and dict choice formats
+        entries = []
+        for choice in choices:
             if hasattr(choice, "finish_reason"):
                 finish_reason = choice.finish_reason
-                message = choice.message
-            else:
+            elif isinstance(choice, dict):
                 finish_reason = choice.get("finish_reason")
-                message = choice.get("message", {})
-
-            _set_span_attribute(
-                span,
-                f"{prefix}.finish_reason",
-                finish_reason,
-            )
-
-            # Handle message content
-            if hasattr(message, "content"):
-                content = message.content
-                role = message.role
             else:
-                content = message.get("content", "")
-                role = message.get("role", "assistant")
+                finish_reason = None
 
-            _set_span_attribute(
-                span,
-                f"{prefix}.content",
-                (content if isinstance(content, str) else json.dumps(content)),
-            )
-            _set_span_attribute(
-                span,
-                f"{prefix}.role",
-                role,
-            )
+            if hasattr(choice, "message"):
+                message = choice.message
+            elif isinstance(choice, dict):
+                message = choice.get("message", {})
+            else:
+                continue
+
+            choice_entries = []
+            if content := _field(message, "content"):
+                choice_entries.append(
+                    {"role": _field(message, "role") or "assistant", "content": content_text(content)}
+                )
+            choice_entries.extend(tool_call_entries(_field(message, "tool_calls")))
+            # finish_reason belongs to the choice; record it on the choice's last entry.
+            if choice_entries and finish_reason:
+                choice_entries[-1]["finish_reason"] = finish_reason
+            entries.extend(choice_entries)
+        if entries:
+            span.set_attribute("output", build_messages(entries))
 
     # Handle model attribute
     if hasattr(response, "model"):
@@ -231,6 +220,14 @@ def _set_response_attributes(span: Any, llm_request_type: LLMRequestTypeValues, 
     )
 
 
+def _delta_text(content: Any) -> str:
+    """Return a streamed delta's text: a string as-is, or the text of its ``text`` chunks, leaving out thinking."""
+    if isinstance(content, str):
+        return content
+    chunks = [model_as_dict(chunk) for chunk in content]
+    return "".join(str(chunk.get("text") or "") for chunk in chunks if chunk.get("type") == "text")
+
+
 def _accumulate_streaming_response(
     span: Any, llm_request_type: LLMRequestTypeValues, response: Any, token: Any = None
 ) -> Generator[Any, None, None]:
@@ -242,6 +239,8 @@ def _accumulate_streaming_response(
         choices=[],
         usage=UsageInfo(prompt_tokens=0, total_tokens=0, completion_tokens=0),
     )
+    # Streamed tool calls per choice, merged as they arrive (see merge_tool_call_deltas).
+    tool_calls: Dict[int, Dict[str, Any]] = {}
 
     try:
         for res in response:
@@ -277,10 +276,14 @@ def _accumulate_streaming_response(
                 delta = getattr(choice, "delta", None)
                 if delta:
                     if hasattr(delta, "content") and delta.content:
-                        accumulated_response.choices[idx].message.content += delta.content
+                        accumulated_response.choices[idx].message.content += _delta_text(delta.content)
                     if hasattr(delta, "role") and delta.role:
                         accumulated_response.choices[idx].message.role = delta.role
+                    if delta_tool_calls := getattr(delta, "tool_calls", None):
+                        merge_tool_call_deltas(tool_calls.setdefault(idx, {}), delta_tool_calls)
 
+        for idx, message in tool_calls.items():
+            accumulated_response.choices[idx].message.tool_calls = ordered_tool_calls(message["tool_calls"])
         _set_response_attributes(span, llm_request_type, accumulated_response)
         span.set_status(Status(StatusCode.OK))
     finally:
@@ -300,6 +303,8 @@ async def _aaccumulate_streaming_response(
         choices=[],
         usage=UsageInfo(prompt_tokens=0, total_tokens=0, completion_tokens=0),
     )
+    # Streamed tool calls per choice, merged as they arrive (see merge_tool_call_deltas).
+    tool_calls: Dict[int, Dict[str, Any]] = {}
 
     try:
         async for res in response:
@@ -335,10 +340,14 @@ async def _aaccumulate_streaming_response(
                 delta = getattr(choice, "delta", None)
                 if delta:
                     if hasattr(delta, "content") and delta.content:
-                        accumulated_response.choices[idx].message.content += delta.content
+                        accumulated_response.choices[idx].message.content += _delta_text(delta.content)
                     if hasattr(delta, "role") and delta.role:
                         accumulated_response.choices[idx].message.role = delta.role
+                    if delta_tool_calls := getattr(delta, "tool_calls", None):
+                        merge_tool_call_deltas(tool_calls.setdefault(idx, {}), delta_tool_calls)
 
+        for idx, message in tool_calls.items():
+            accumulated_response.choices[idx].message.tool_calls = ordered_tool_calls(message["tool_calls"])
         _set_response_attributes(span, llm_request_type, accumulated_response)
         span.set_status(Status(StatusCode.OK))
     finally:

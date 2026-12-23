@@ -6,6 +6,7 @@ Minimal tests focusing on core functionality and happy path scenarios.
 import asyncio
 import json
 import types
+from types import SimpleNamespace
 from typing import Collection
 from unittest.mock import Mock, patch
 
@@ -485,3 +486,66 @@ class TestDecisionWrappers:
 
         (span,) = exp.get_finished_spans()
         assert span.status.status_code == StatusCode.ERROR
+
+
+class TestRequestAttributes:
+    """Test structured ``input`` built from GenAI request contents."""
+
+    @staticmethod
+    def _input(contents):
+        from netra.instrumentation.libraries.google_genai.utils import set_request_attributes
+
+        span = Mock()
+        captured: dict = {}
+        span.set_attribute.side_effect = lambda key, value: captured.__setitem__(key, value)
+        set_request_attributes(span, (), {"contents": contents})
+        return json.loads(captured["input"])
+
+    def test_string_contents_become_a_user_message(self):
+        assert self._input("hello") == [{"role": "user", "content": "hello"}]
+
+    def test_content_without_a_role_defaults_to_user(self):
+        content = SimpleNamespace(role=None, parts=[SimpleNamespace(text="hi")])
+
+        assert self._input([content]) == [{"role": "user", "content": "hi"}]
+
+    def test_dict_contents_are_recorded_as_json_with_inline_data_replaced(self):
+        image = {"inline_data": {"mime_type": "image/png", "data": "data:image/png;base64,iVBORw0KGgo="}}
+        contents = {"role": "user", "parts": [{"text": "Hi there"}, image]}
+
+        [entry] = self._input(contents)
+
+        assert entry["role"] == "user"
+        assert json.loads(entry["content"]) == {
+            "role": "user",
+            "parts": [{"text": "Hi there"}, {"inline_data": {"mime_type": "image/png", "data": "[image]"}}],
+        }
+
+
+def test_content_is_not_recorded_when_content_tracing_is_off(monkeypatch):
+    """With content tracing off, contents and replies are left out; model and usage stay."""
+    from netra.instrumentation.libraries.google_genai.utils import set_request_attributes, set_response_attributes
+
+    monkeypatch.setenv("TRACELOOP_TRACE_CONTENT", "false")
+    span = Mock()
+    captured: dict = {}
+    span.set_attribute.side_effect = lambda key, value: captured.__setitem__(key, value)
+    usage = SimpleNamespace(
+        total_token_count=5,
+        candidates_token_count=2,
+        thoughts_token_count=None,
+        cached_content_token_count=None,
+        prompt_token_count=3,
+    )
+    candidate = SimpleNamespace(content=SimpleNamespace(parts=[SimpleNamespace(text="Hi")]))
+    response = SimpleNamespace(usage_metadata=usage, candidates=[candidate])
+
+    set_request_attributes(span, (), {"model": "gemini-2.5-flash", "contents": "Hello"})
+    set_request_attributes(span, (), {"model": "gemini-2.5-flash", "contents": [{"role": "user", "parts": []}]})
+    set_response_attributes(span, response)
+    set_response_attributes(span, "Hi")
+
+    assert "input" not in captured
+    assert "output" not in captured
+    assert captured[SpanAttributes.LLM_REQUEST_MODEL] == "gemini-2.5-flash"
+    assert captured[SpanAttributes.LLM_USAGE_TOTAL_TOKENS] == 5

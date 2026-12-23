@@ -1,6 +1,5 @@
 import json
 import math
-import os
 from typing import Any, Dict, List, Optional, TypeGuard
 
 from opentelemetry import context as context_api
@@ -11,6 +10,17 @@ from opentelemetry.semconv_ai import (
 from opentelemetry.trace import Span
 
 from netra.config import Config, get_attribute_max_len
+from netra.instrumentation.message_builder import (
+    CharBudget,
+    build_chat_input,
+    build_completion_output,
+    build_response_api_input,
+    model_as_dict,
+    set_finish_reason,
+    set_incomplete_reason,
+    without_inline_data,
+)
+from netra.instrumentation.span_utils import should_send_prompts
 from netra.netra_logger import get_logger
 from netra.span_wrapper import ATTRIBUTE, UsageModel
 
@@ -38,9 +48,6 @@ OUTPUT_ATTRIBUTE = "output"
 # Decision input item types that carry a tool invocation, mapped to the key holding its arguments.
 _DECISION_TOOL_CALL_ARGUMENT_KEYS: Dict[str, str] = {"function_call": "arguments", "custom_tool_call": "input"}
 _DECISION_TOOL_OUTPUT_TYPES = ("function_call_output", "custom_tool_call_output")
-# A data URL's header (``data:<mime>;base64,``) is short; only this many leading
-# characters are scanned for its comma so a large non-data-URL string is not walked.
-_MAX_DATA_URL_HEADER_LEN = 256
 # Separator ``json.dumps`` puts between array items; used when arrays are assembled from pre-encoded items.
 _JSON_ITEM_SEPARATOR = ", "
 # Decisions API (``client.decisions.create``): the questions are recorded as the last
@@ -54,33 +61,6 @@ _DECISION_QUESTIONS_MAX_SHARE = 2
 def should_suppress_instrumentation() -> bool:
     """Check if instrumentation should be suppressed"""
     return context_api.get_value(_SUPPRESS_INSTRUMENTATION_KEY) is True
-
-
-def should_send_prompts() -> bool:
-    """Whether prompt/completion content may be recorded on spans.
-
-    Content capture is on unless TRACELOOP_TRACE_CONTENT is "false" (Config sets that
-    env var from its ``trace_content`` setting), and can be force-enabled per-context
-    via ``override_enable_content_tracing``.
-    """
-    return (os.getenv("TRACELOOP_TRACE_CONTENT") or "true").lower() == "true" or bool(
-        context_api.get_value("override_enable_content_tracing")
-    )
-
-
-def model_as_dict(input_object: Any) -> Any:
-    """Convert OpenAI model object to dictionary"""
-    if hasattr(input_object, "model_dump"):
-        return input_object.model_dump()
-
-    elif hasattr(input_object, "to_dict"):
-        return input_object.to_dict()
-
-    elif isinstance(input_object, dict):
-        return input_object
-
-    else:
-        return {}
 
 
 def set_request_attributes(span: Span, kwargs: Dict[str, Any], operation_type: str) -> None:
@@ -147,66 +127,6 @@ def _set_decision_request_attributes(span: Span, kwargs: Dict[str, Any]) -> None
         logger.warning("netra.instrumentation.libraries.openai: failed to record decision input", exc_info=True)
 
 
-def _data_url_placeholder(value: str) -> Optional[str]:
-    """Return a short placeholder if ``value`` is a base64 data URL, else None.
-
-    ``data:image/png;base64,...`` becomes ``[image]``; any other media type
-    (e.g. an inline PDF in ``file_data``) becomes ``[file]``.
-    """
-    if not value.startswith("data:"):
-        return None
-    header_end = value.find(",", 0, _MAX_DATA_URL_HEADER_LEN)
-    if header_end == -1 or not value[:header_end].endswith(";base64"):
-        return None
-    return "[image]" if value.startswith("data:image/") else "[file]"
-
-
-class _CharBudget:
-    """Characters of string content one copy may still keep, shared across the whole walk."""
-
-    __slots__ = ("remaining",)
-
-    def __init__(self, remaining: int) -> None:
-        self.remaining = remaining
-
-    def take(self, text: str) -> str:
-        """Return as much of ``text`` as the budget still allows, and charge it."""
-        kept = text[: max(self.remaining, 0)]
-        self.remaining -= len(kept)
-        return kept
-
-
-def _without_inline_data(value: Any, budget: Optional[_CharBudget] = None) -> Any:
-    """Copy ``value`` with every base64 data URL replaced by a short placeholder.
-
-    Image and file content parts usually carry their bytes as base64 data URLs;
-    serialising those in full only for the attribute length limit to cut them
-    leaves unreadable base64 on the span. When a ``budget`` is given, all the
-    strings in the copy together keep at most that many characters, and list
-    items past the point it runs out are left out, so serialising the copy
-    never encodes more text than the attribute could hold, however the content
-    is split into parts. The caller's objects are never mutated.
-    """
-    if isinstance(value, str):
-        if placeholder := _data_url_placeholder(value):
-            if budget is not None:
-                budget.remaining -= len(placeholder)
-            return placeholder
-        return value if budget is None else budget.take(value)
-    if isinstance(value, dict):
-        return {key: _without_inline_data(item, budget) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        copy: List[Any] = []
-        for item in value:
-            if budget is not None and budget.remaining <= 0:
-                break
-            copy.append(_without_inline_data(item, budget))
-        return copy
-    if as_dict := model_as_dict(value):
-        return _without_inline_data(as_dict, budget)
-    return value
-
-
 def _as_prompt_content(content: Any, max_len: int) -> str:
     """Render message content as a string of at most ``max_len`` characters.
 
@@ -214,7 +134,7 @@ def _as_prompt_content(content: Any, max_len: int) -> str:
     and at most ``max_len`` characters of text across all parts kept before
     anything is encoded.
     """
-    elided = _without_inline_data(content, _CharBudget(max_len))
+    elided = without_inline_data(content, CharBudget(max_len))
     rendered = elided if isinstance(elided, str) else json.dumps(elided, default=str)
     return rendered[:max_len]
 
@@ -354,8 +274,8 @@ def _encode_items_within(items: List[Any], max_len: int) -> List[str]:
     used = len("[]")
     for item in items:
         room = max_len - used - (len(_JSON_ITEM_SEPARATOR) if encoded else 0)
-        budget = _CharBudget(room)
-        copy = _without_inline_data(item, budget)
+        budget = CharBudget(room)
+        copy = without_inline_data(item, budget)
         if budget.remaining <= 0:
             break
         value = json.dumps(copy, default=str)
@@ -475,90 +395,19 @@ def _set_tool_definitions(span: Span, tools: Any) -> None:
 
 
 def _set_chat_completion_input(span: Span, messages: Any) -> None:
-    """Set completion API input attributes"""
-    if not isinstance(messages, list) or not messages:
+    """Set structured input from Chat Completions messages."""
+    if not should_send_prompts():
         return
-
-    prompt_index = 0
-    for message in messages:
-        if not isinstance(message, dict):
-            message = model_as_dict(message)
-        if not message:
-            continue
-
-        role = message.get("role", "user")
-
-        if content := message.get("content"):
-            span.set_attribute(f"{SpanAttributes.LLM_PROMPTS}.{prompt_index}.role", role)
-            span.set_attribute(f"{SpanAttributes.LLM_PROMPTS}.{prompt_index}.content", str(content))
-            if role == "tool" and message.get("tool_call_id"):
-                span.set_attribute(f"{SpanAttributes.LLM_PROMPTS}.{prompt_index}.tool_call_id", message["tool_call_id"])
-            prompt_index += 1
-
-        for tc in message.get("tool_calls") or []:
-            func = tc.get("function", {}) if isinstance(tc, dict) else getattr(tc, "function", None)
-            if func is None:
-                continue
-            name = func.get("name", "") if isinstance(func, dict) else getattr(func, "name", "")
-            arguments = func.get("arguments", "") if isinstance(func, dict) else getattr(func, "arguments", "")
-            span.set_attribute(f"{SpanAttributes.LLM_PROMPTS}.{prompt_index}.role", "assistant")
-            span.set_attribute(
-                f"{SpanAttributes.LLM_PROMPTS}.{prompt_index}.content",
-                json.dumps({"name": name, "arguments": arguments}),
-            )
-            tc_id = tc.get("id") if isinstance(tc, dict) else getattr(tc, "id", None)
-            if tc_id:
-                span.set_attribute(f"{SpanAttributes.LLM_PROMPTS}.{prompt_index}.tool_call_id", tc_id)
-            prompt_index += 1
+    if input_json := build_chat_input(messages):
+        span.set_attribute("input", input_json)
 
 
 def _set_chat_response_input(span: Span, kwargs: Dict[str, Any]) -> None:
-    """Set response API input attributes"""
-    message_index = 0
-
-    # Handle instructions as system message
-    if instructions := kwargs.get("instructions"):
-        span.set_attribute(f"{SpanAttributes.LLM_PROMPTS}.{message_index}.role", "system")
-        span.set_attribute(f"{SpanAttributes.LLM_PROMPTS}.{message_index}.content", instructions)
-        message_index += 1
-
-    # Handle input messages
-    if input_data := kwargs.get("input"):
-        if isinstance(input_data, str):
-            span.set_attribute(f"{SpanAttributes.LLM_PROMPTS}.{message_index}.role", "user")
-            span.set_attribute(f"{SpanAttributes.LLM_PROMPTS}.{message_index}.content", input_data)
-        elif isinstance(input_data, list) and input_data:
-            for message in input_data:
-                if isinstance(message, dict):
-                    msg_type = message.get("type", "")
-                    if msg_type == "function_call":
-                        name = message.get("name", "")
-                        arguments = message.get("arguments", "")
-                        if name or arguments:
-                            span.set_attribute(f"{SpanAttributes.LLM_PROMPTS}.{message_index}.role", "assistant")
-                            span.set_attribute(
-                                f"{SpanAttributes.LLM_PROMPTS}.{message_index}.content",
-                                json.dumps({"name": name, "arguments": arguments}),
-                            )
-                            message_index += 1
-                    elif msg_type == "function_call_output":
-                        output_val = str(message.get("output") or "")
-                        if output_val:
-                            span.set_attribute(f"{SpanAttributes.LLM_PROMPTS}.{message_index}.role", "tool")
-                            span.set_attribute(
-                                f"{SpanAttributes.LLM_PROMPTS}.{message_index}.content",
-                                output_val,
-                            )
-                            message_index += 1
-                    elif msg_type in ("reasoning", "reasoning_summary"):
-                        continue
-                    else:
-                        role = message.get("role", "user")
-                        content = message.get("content")
-                        if content:
-                            span.set_attribute(f"{SpanAttributes.LLM_PROMPTS}.{message_index}.role", role)
-                            span.set_attribute(f"{SpanAttributes.LLM_PROMPTS}.{message_index}.content", str(content))
-                            message_index += 1
+    """Set structured input from Responses API kwargs."""
+    if not should_send_prompts():
+        return
+    if input_json := build_response_api_input(kwargs):
+        span.set_attribute("input", input_json)
 
 
 def set_response_attributes(span: Span, response_dict: Dict[str, Any]) -> None:
@@ -730,71 +579,11 @@ def _set_custom_usage_attribute(span: Span, usage: Dict[str, Any], model: str) -
     span.set_attribute(CUSTOM_USAGE_ATTRIBUTE, json.dumps([entry.model_dump(exclude={"units_used"})]))
 
 
-def _set_response_message_attributes(span: Span, response_dict: Dict[str, Any]) -> Any:
-    """Helper to set response message attributes."""
-    message_index = 0
-
-    if output_text := response_dict.get("output_text"):
-        span.set_attribute(f"{SpanAttributes.LLM_COMPLETIONS}.{message_index}.role", "assistant")
-        span.set_attribute(f"{SpanAttributes.LLM_COMPLETIONS}.{message_index}.content", output_text)
-        message_index += 1
-
-    if output := response_dict.get("output"):
-        for element in output:
-            if element.get("type") == "function_call":
-                name = element.get("name", "")
-                arguments = element.get("arguments", "")
-                span.set_attribute(f"{SpanAttributes.LLM_COMPLETIONS}.{message_index}.role", "assistant")
-                span.set_attribute(
-                    f"{SpanAttributes.LLM_COMPLETIONS}.{message_index}.content",
-                    json.dumps({"name": name, "arguments": arguments}),
-                )
-                message_index += 1
-            elif content := element.get("content"):
-                for chunk in content:
-                    if text := chunk.get("text"):
-                        span.set_attribute(f"{SpanAttributes.LLM_COMPLETIONS}.{message_index}.role", "assistant")
-                        span.set_attribute(f"{SpanAttributes.LLM_COMPLETIONS}.{message_index}.content", text)
-                        message_index += 1
-
-    if choices := response_dict.get("choices"):
-        for choice in choices:
-            if message := choice.get("message"):
-                if content := message.get("content"):
-                    span.set_attribute(
-                        f"{SpanAttributes.LLM_COMPLETIONS}.{message_index}.role", message.get("role", "assistant")
-                    )
-                    span.set_attribute(f"{SpanAttributes.LLM_COMPLETIONS}.{message_index}.content", content)
-                    message_index += 1
-                for tc in message.get("tool_calls") or []:
-                    func = tc.get("function", {})
-                    span.set_attribute(f"{SpanAttributes.LLM_COMPLETIONS}.{message_index}.role", "assistant")
-                    span.set_attribute(
-                        f"{SpanAttributes.LLM_COMPLETIONS}.{message_index}.content",
-                        json.dumps({"name": func.get("name", ""), "arguments": func.get("arguments", "")}),
-                    )
-                    if tc_id := tc.get("id"):
-                        span.set_attribute(f"{SpanAttributes.LLM_COMPLETIONS}.{message_index}.tool_call_id", tc_id)
-                    message_index += 1
-            elif delta := choice.get("delta"):
-                if content := delta.get("content"):
-                    span.set_attribute(
-                        f"{SpanAttributes.LLM_COMPLETIONS}.{message_index}.role", delta.get("role", "assistant")
-                    )
-                    span.set_attribute(f"{SpanAttributes.LLM_COMPLETIONS}.{message_index}.content", content)
-                    message_index += 1
-                for tc in delta.get("tool_calls") or []:
-                    func = tc.get("function", {})
-                    span.set_attribute(f"{SpanAttributes.LLM_COMPLETIONS}.{message_index}.role", "assistant")
-                    span.set_attribute(
-                        f"{SpanAttributes.LLM_COMPLETIONS}.{message_index}.content",
-                        json.dumps({"name": func.get("name", ""), "arguments": func.get("arguments", "")}),
-                    )
-                    if tc_id := tc.get("id"):
-                        span.set_attribute(f"{SpanAttributes.LLM_COMPLETIONS}.{message_index}.tool_call_id", tc_id)
-                    message_index += 1
-
-            if finish_reason := choice.get("finish_reason"):
-                span.set_attribute(f"{SpanAttributes.LLM_COMPLETIONS}.{message_index}.finish_reason", finish_reason)
-
-    return message_index
+def _set_response_message_attributes(span: Span, response_dict: Dict[str, Any]) -> None:
+    """Set the finish reason and structured output from a response dict."""
+    set_finish_reason(span, response_dict.get("choices"))
+    set_incomplete_reason(span, response_dict)
+    if not should_send_prompts():
+        return
+    if output_json := build_completion_output(response_dict):
+        span.set_attribute("output", output_json)

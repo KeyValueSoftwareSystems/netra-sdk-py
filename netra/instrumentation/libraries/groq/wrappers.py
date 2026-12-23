@@ -7,11 +7,11 @@ from opentelemetry.trace.status import Status, StatusCode
 from wrapt import ObjectProxy
 
 from netra.instrumentation.libraries.groq.utils import (
-    model_as_dict,
     set_request_attributes,
     set_response_attributes,
     should_suppress_instrumentation,
 )
+from netra.instrumentation.message_builder import merge_tool_call_deltas, model_as_dict, order_tool_calls
 from netra.instrumentation.span_utils import record_span_timing
 from netra.netra_logger import get_logger
 
@@ -95,12 +95,18 @@ class StreamingWrapper(ObjectProxy):  # type: ignore[misc]
                             "message", {"role": "assistant", "content": ""}
                         )
                         message["content"] += str(content)
+                    if tool_calls := delta.get("tool_calls"):
+                        message = self._complete_response["choices"][index].setdefault(
+                            "message", {"role": "assistant", "content": ""}
+                        )
+                        merge_tool_call_deltas(message, tool_calls)
 
                 finish_reason = choice.get("finish_reason")
                 if finish_reason:
                     self._complete_response["choices"][index]["finish_reason"] = finish_reason
 
-        usage = chunk_dict.get("usage")
+        # Groq reports a stream's usage in ``x_groq`` on its last chunk.
+        usage = chunk_dict.get("usage") or (chunk_dict.get("x_groq") or {}).get("usage")
         if usage and isinstance(usage, dict):
             self._complete_response["usage"] = usage
 
@@ -108,6 +114,7 @@ class StreamingWrapper(ObjectProxy):  # type: ignore[misc]
 
     def _finalize_span(self) -> None:
         record_span_timing(self._span, LLM_RESPONSE_DURATION)
+        order_tool_calls(self._complete_response.get("choices"))
         set_response_attributes(self._span, self._complete_response)
         self._netra_output = self._extract_content_text()
         self._span.set_status(Status(StatusCode.OK))
@@ -186,12 +193,18 @@ class AsyncStreamingWrapper(ObjectProxy):  # type: ignore[misc]
                             "message", {"role": "assistant", "content": ""}
                         )
                         message["content"] += str(content)
+                    if tool_calls := delta.get("tool_calls"):
+                        message = self._complete_response["choices"][index].setdefault(
+                            "message", {"role": "assistant", "content": ""}
+                        )
+                        merge_tool_call_deltas(message, tool_calls)
 
                 finish_reason = choice.get("finish_reason")
                 if finish_reason:
                     self._complete_response["choices"][index]["finish_reason"] = finish_reason
 
-        usage = chunk_dict.get("usage")
+        # Groq reports a stream's usage in ``x_groq`` on its last chunk.
+        usage = chunk_dict.get("usage") or (chunk_dict.get("x_groq") or {}).get("usage")
         if usage and isinstance(usage, dict):
             self._complete_response["usage"] = usage
 
@@ -199,6 +212,7 @@ class AsyncStreamingWrapper(ObjectProxy):  # type: ignore[misc]
 
     def _finalize_span(self) -> None:
         record_span_timing(self._span, LLM_RESPONSE_DURATION)
+        order_tool_calls(self._complete_response.get("choices"))
         set_response_attributes(self._span, self._complete_response)
         self._netra_output = self._extract_content_text()
         self._span.set_status(Status(StatusCode.OK))

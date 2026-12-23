@@ -7,6 +7,7 @@ from opentelemetry.trace import Span
 
 from netra.config import get_attribute_max_len
 from netra.instrumentation.libraries.honcho import constants as attrs
+from netra.instrumentation.span_utils import should_send_prompts
 from netra.netra_logger import get_logger
 from netra.utils import truncate_string
 
@@ -33,8 +34,12 @@ def should_suppress_instrumentation() -> bool:
     return context_api.get_value(_SUPPRESS_INSTRUMENTATION_KEY) is True
 
 
+# Attributes that carry caller or model content; not recorded when content tracing is off.
+_CONTENT_ATTRIBUTES = frozenset({attrs.INPUT, attrs.OUTPUT, attrs.MEMORY_QUERY_TEXT, attrs.RETRIEVAL_QUERY_TEXT})
+
+
 def _safe_set(span: Span, key: str, value: Any) -> None:
-    if value is None:
+    if value is None or (key in _CONTENT_ATTRIBUTES and not should_send_prompts()):
         return
     try:
         span.set_attribute(key, value)

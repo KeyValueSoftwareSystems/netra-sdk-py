@@ -1,3 +1,4 @@
+import json
 from typing import Collection
 from unittest.mock import MagicMock, Mock, patch
 
@@ -477,8 +478,7 @@ class TestUtilityFunctions:
         mock_span.set_attribute.assert_any_call(SpanAttributes.LLM_REQUEST_TEMPERATURE, 0.7)
         mock_span.set_attribute.assert_any_call(SpanAttributes.LLM_REQUEST_MAX_TOKENS, 100)
         mock_span.set_attribute.assert_any_call(SpanAttributes.LLM_IS_STREAMING, False)
-        mock_span.set_attribute.assert_any_call(f"{SpanAttributes.LLM_PROMPTS}.0.role", "user")
-        mock_span.set_attribute.assert_any_call(f"{SpanAttributes.LLM_PROMPTS}.0.content", "Hello")
+        mock_span.set_attribute.assert_any_call("input", json.dumps([{"role": "user", "content": "Hello"}]))
 
     def test_set_request_attributes_embedding(self):
         """Test set_request_attributes for embedding."""
@@ -528,8 +528,9 @@ class TestUtilityFunctions:
         mock_span.set_attribute.assert_any_call(SpanAttributes.LLM_USAGE_PROMPT_TOKENS, 10)
         mock_span.set_attribute.assert_any_call(SpanAttributes.LLM_USAGE_COMPLETION_TOKENS, 20)
         mock_span.set_attribute.assert_any_call(SpanAttributes.LLM_USAGE_TOTAL_TOKENS, 30)
-        mock_span.set_attribute.assert_any_call(f"{SpanAttributes.LLM_COMPLETIONS}.0.role", "assistant")
-        mock_span.set_attribute.assert_any_call(f"{SpanAttributes.LLM_COMPLETIONS}.0.content", "Hello!")
+        mock_span.set_attribute.assert_any_call(
+            "output", json.dumps([{"role": "assistant", "content": "Hello!", "finish_reason": "stop"}])
+        )
 
     def test_set_response_attributes_embedding(self):
         """Test set_response_attributes for embedding."""
@@ -591,3 +592,117 @@ class TestUtilityFunctions:
 
         # Assert
         mock_span.set_attribute.assert_not_called()
+
+
+def test_content_off_records_no_input_or_output(monkeypatch):
+    """With content tracing off, chat and Responses API content is left out but model and usage are kept."""
+    monkeypatch.setenv("TRACELOOP_TRACE_CONTENT", "false")
+    span = Mock()
+    attributes: dict = {}
+    span.set_attribute.side_effect = attributes.__setitem__
+    response_dict = {
+        "model": "gpt-4",
+        "usage": {"total_tokens": 30},
+        "choices": [{"message": {"role": "assistant", "content": "Hello!"}, "finish_reason": "stop"}],
+    }
+
+    set_request_attributes(span, {"model": "gpt-4", "messages": [{"role": "user", "content": "Hello"}]}, "chat")
+    set_request_attributes(span, {"model": "gpt-4", "input": "Hello", "instructions": "Be brief"}, "response")
+    set_response_attributes(span, response_dict)
+
+    assert "input" not in attributes
+    assert "output" not in attributes
+    assert attributes[SpanAttributes.LLM_REQUEST_MODEL] == "gpt-4"
+    assert attributes[SpanAttributes.LLM_USAGE_TOTAL_TOKENS] == 30
+
+
+class _FakeStream:
+    """Stands in for LiteLLM's stream, which (unlike a list iterator) accepts the proxy's attributes."""
+
+    def __init__(self, events):
+        self._events = iter(events)
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        return next(self._events)
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        try:
+            return next(self._events)
+        except StopIteration:
+            raise StopAsyncIteration
+
+
+RESPONSES_STREAM_EVENT = {
+    "type": "response.completed",
+    "response": {
+        "status": "incomplete",
+        "incomplete_details": {"reason": "max_output_tokens"},
+        "output": [
+            {"type": "reasoning", "summary": [], "content": None},
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": [
+                    {"type": "output_text", "text": "Part one. "},
+                    {"type": "output_text", "text": "Part two."},
+                ],
+            },
+            {"type": "function_call", "call_id": "call_1", "name": "get_weather", "arguments": '{"city": "Paris"}'},
+        ],
+        "usage": {"input_tokens": 5, "output_tokens": 7, "total_tokens": 12},
+    },
+}
+RESPONSES_STREAM_OUTPUT = [
+    {
+        "role": "assistant",
+        "content": json.dumps({"name": "get_weather", "arguments": '{"city": "Paris"}'}),
+        "tool_call_id": "call_1",
+    },
+    {"role": "assistant", "content": "Part one. Part two."},
+]
+
+
+def _responses_stream_span(is_async):
+    import asyncio
+
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    from netra.instrumentation.libraries.litellm.wrappers import AsyncStreamingWrapper, StreamingWrapper
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    span = provider.get_tracer(__name__).start_span("litellm.responses")
+    stream = _FakeStream([RESPONSES_STREAM_EVENT])
+    request = {"model": "gpt-5", "input": "Weather in Paris?"}
+    if is_async:
+
+        async def consume():
+            return [event async for event in AsyncStreamingWrapper(span, stream, request)]
+
+        events = asyncio.run(consume())
+    else:
+        events = list(StreamingWrapper(span, stream, request))
+    assert events == [RESPONSES_STREAM_EVENT]
+    (finished,) = exporter.get_finished_spans()
+    return finished.attributes
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+def test_responses_stream_records_text_tool_calls_and_incomplete_reason(monkeypatch, is_async):
+    """Items without content (reasoning) are skipped, not raised on; text parts and tool calls are kept."""
+    monkeypatch.setenv("TRACELOOP_TRACE_CONTENT", "true")
+
+    attributes = _responses_stream_span(is_async)
+
+    assert json.loads(attributes["output"]) == RESPONSES_STREAM_OUTPUT
+    assert attributes["gen_ai.response.finish_reason"] == "max_output_tokens"
+    assert attributes[SpanAttributes.LLM_USAGE_TOTAL_TOKENS] == 12

@@ -4,6 +4,34 @@ All notable changes to this project will be documented in this file.
 
 The format is based on Keep a Changelog and this project adheres to Semantic Versioning.
 
+## [Unreleased]
+
+### Removed
+
+- **Breaking: indexed `gen_ai.prompt.N.*` / `gen_ai.completion.N.*` attributes** - Each span carries its conversation only as JSON arrays of `{role, content}` messages in `input` and `output`. The indexed attributes are no longer exported, including ones written by third-party instrumentations (they are folded into `input` / `output`). Evaluator mappings and dashboards that read them must read the span's `input` / `output` instead, for example `metadata."gen_ai.completion.0.content"` becomes `output[0].content` and `metadata."gen_ai.prompt.1.content"` becomes `input[1].content`. Requires a Netra platform release that reads span `input`/`output`.
+
+### Changed
+
+- **Long conversations stay valid JSON** - When `input`/`output` exceed `NETRA_ATTRIBUTE_MAX_LEN`, long contents are shortened and marked `__truncated__`. When that isn't enough, the oldest messages are dropped.
+- **One shape for tool calls** - A tool call is recorded as an assistant entry whose `content` is `{"name", "arguments"}`, and a tool result as a `tool` entry; both carry the call id as `tool_call_id` when there is one. Exceptions: Cohere records no tool-call entries, only the response text; Pydantic AI records tool calls only in its own `pydantic_ai.*` attributes, not in `input`/`output`; Agno tool results have no `tool_call_id`.
+
+### Fixed
+
+- **Speech responses recorded as output** - Cartesia, ElevenLabs and Deepgram responses and transcripts are written to `output`.
+- **SDK object content kept** - Message content such as Mistral or Cohere chunk lists is serialised as JSON instead of being dropped. Base64 images and files inside Mistral chunks are recorded as `[image]` / `[file]`.
+- **Content tracing off respected by every provider** - With `trace_content=False`, the OpenAI, LiteLLM, Groq, Cerebras, Google GenAI, DSPy, Google ADK, Agno, Claude Agent SDK, Pydantic AI, Cartesia, ElevenLabs, Deepgram, LiveKit and Honcho instrumentations no longer record messages, prompts, replies, tool-call arguments and results, transcripts or instructions. Model, usage, ids, finish reasons, tool names and timings are still recorded. Spans from `@workflow`/`@task` decorators and HTTP client/server instrumentations still record their inputs and outputs.
+- **Streamed tool-call replies recorded** - Groq, LiteLLM and Cerebras streams that reply only with tool calls now record one tool-call entry per call in `output`, with its `tool_call_id` and the choice's `finish_reason`; before, `output` was empty.
+- **List content recorded as JSON** - Message content made of parts (text, images, files, audio) is recorded as JSON text instead of Python text for OpenAI (Chat Completions and Responses), LiteLLM, Groq, Cerebras, Google GenAI, Pydantic AI, DSPy and Agno, as Mistral already was. Cohere content-part lists, which were recorded as nested JSON, become JSON text the same way. Base64 images and files inside it become `[image]` / `[file]`, inline `input_audio` data becomes `[audio]` and remote URLs are kept, so a large image no longer pushes the text out of the length limit. Tool results get the same treatment. Plain string content is unchanged.
+- **Tool calls kept next to text** - An Agno reply that has text and tool calls ("Let me check the weather" plus a call) records both, in input, output and streams; before, the tool calls were dropped.
+- **Gemini function calls recorded** - `google-genai` function calls and function results are recorded as tool-call and tool-result entries in `input` and `output`, streams included; before, a reply that was only a function call left `output` empty. A call without `args` is recorded with `{}`.
+- **Mistral tool calls recorded** - Mistral tool calls are recorded in `input`, `output` and streams, and whole calls that a stream sends at the same index stay separate.
+- **Responses API output items passed back as input** - Items from `response.output` added to the next request's `input` (`input_list += response.output`) are recorded, so a tool result keeps its tool call.
+- **Finish reason recorded on the span** - OpenAI, LiteLLM, Groq, Cerebras and Mistral chat replies record the first choice's finish reason as `llm.response.finish_reason` and `gen_ai.response.finish_reason`, as the JS SDK does, also when content tracing is off or the reply is empty (`length`, `content_filter`).
+- **LiveKit turn registry no longer grows per call** - Ended `user_turn` spans are removed from the registry.
+- **LiveKit greeting no longer becomes the trace input** - An `agent_turn` with no user message (the agent speaking first) gets no `input`, instead of one holding only the system instructions. A turn the user spoke in still reads `[system, user]`.
+- **Mistral response objects recorded** - The response id and output are read from Mistral SDK response objects, not only from dicts.
+- **Scrubbing keeps `input`/`output` valid JSON** - Sensitive values and keys inside JSON `input`/`output` are scrubbed one by one, so the JSON stays parseable; keys inside it don't trigger key-based scrubbing. JSON nested too deep to walk is scrubbed as text, and an attribute that fails to scrub is replaced with `[SCRUBBED]` instead of leaving the whole span unscrubbed.
+
 ## [1.5.1] - 2026-12-11
 
 ### Fixed

@@ -3,6 +3,7 @@ Unit tests for ScrubbingSpanProcessor class.
 Tests scrubbing functionality for sensitive data patterns and edge cases.
 """
 
+import json
 from unittest.mock import Mock, patch
 
 from netra.processors.scrubbing_span_processor import ScrubbingSpanProcessor
@@ -362,3 +363,162 @@ class TestScrubbingSpanProcessor:
         assert result["normal_field"] == "This should not be scrubbed"
         assert result["request_data"]["user"]["profile"]["preferences"] == ["email_notifications", "sms_alerts"]
         assert result["response_list"][0]["role"] == "admin"
+
+    def test_input_output_message_lists_stay_valid_json(self):
+        """Scrubbing a message list must not consume the JSON around a matched value."""
+        processor = ScrubbingSpanProcessor()
+        mock_span = Mock()
+        mock_span._attributes = {
+            "input": json.dumps([{"role": "user", "content": "my password: hunter2"}]),
+            "output": json.dumps([{"role": "assistant", "content": "Authorization: abc123"}]),
+        }
+
+        processor.on_end(mock_span)
+
+        assert json.loads(mock_span._attributes["input"]) == [{"role": "user", "content": "my [SCRUBBED]"}]
+        assert json.loads(mock_span._attributes["output"]) == [{"role": "assistant", "content": "[SCRUBBED]"}]
+
+    def test_input_output_plain_text_and_clean_json_kept(self):
+        """Non-JSON input is scrubbed as text; JSON with nothing to scrub is left byte for byte."""
+        processor = ScrubbingSpanProcessor()
+        mock_span = Mock()
+        clean = '[{"role":"user","content":"hi"}]'
+        mock_span._attributes = {"input": "password: hunter2", "output": clean}
+
+        processor.on_end(mock_span)
+
+        assert mock_span._attributes["input"] == "[SCRUBBED]"
+        assert mock_span._attributes["output"] == clean
+
+    def test_input_json_keys_do_not_trigger_key_scrubbing(self):
+        """Ordinary keys inside JSON input keep their values, even when they contain a sensitive word."""
+        processor = ScrubbingSpanProcessor()
+        mock_span = Mock()
+        mock_span._attributes = {
+            "input": json.dumps(
+                {"token_count": 5, "monkey": "banana", "author": "Zoë", "contact": "user@company.com"},
+                ensure_ascii=False,
+            ),
+            "output": json.dumps({"card": 4111111111111111, "max_tokens": 256}),
+        }
+
+        processor.on_end(mock_span)
+
+        assert json.loads(mock_span._attributes["input"]) == {
+            "token_count": 5,
+            "monkey": "banana",
+            "author": "Zoë",
+            "contact": "[SCRUBBED]",
+        }
+        assert "Zoë" in mock_span._attributes["input"]
+        assert json.loads(mock_span._attributes["output"]) == {"card": "[SCRUBBED]", "max_tokens": 256}
+
+    def test_credential_keys_inside_tool_call_arguments_are_scrubbed(self):
+        """Tool-call arguments are JSON inside the content string; credential keys there are scrubbed."""
+        processor = ScrubbingSpanProcessor()
+        content = json.dumps({"name": "login", "arguments": json.dumps({"user": "jane", "password": "hunter2"})})
+        span = Mock()
+        span._attributes = {"output": json.dumps([{"role": "assistant", "content": content, "tool_call_id": "c1"}])}
+
+        processor.on_end(span)
+
+        (entry,) = json.loads(span._attributes["output"])
+        assert entry["tool_call_id"] == "c1"
+        assert json.loads(json.loads(entry["content"])["arguments"]) == {"user": "jane", "password": "[SCRUBBED]"}
+
+    def test_json_inside_a_string_stays_valid_when_a_pattern_is_scrubbed(self):
+        """A pattern match inside nested JSON is scrubbed value by value, so it can't swallow the JSON around it."""
+        processor = ScrubbingSpanProcessor()
+        content = json.dumps({"q": "my password: hunter2", "k": 1})
+        span = Mock()
+        span._attributes = {"input": json.dumps([{"role": "tool", "content": content}])}
+
+        processor.on_end(span)
+
+        (entry,) = json.loads(span._attributes["input"])
+        assert json.loads(entry["content"]) == {"q": "my [SCRUBBED]", "k": 1}
+
+    def test_credential_keys_inside_json_match_by_whole_word(self):
+        """Credential keys are matched by whole word, so ordinary argument names keep their values."""
+        processor = ScrubbingSpanProcessor()
+        args = {
+            "dbPassword": "p1",
+            "x-api-key": "k1",
+            "access_token": "t1",
+            "clientSecret": "s1",
+            "auth": "a1",
+            "author": "Tolkien",
+            "keyword": "rings",
+            "sort_key": "date",
+            "max_tokens": 100,
+            "timespan": "1d",
+            "token": None,
+        }
+        span = Mock()
+        span._attributes = {"output": json.dumps([{"role": "tool", "content": json.dumps(args)}])}
+
+        processor.on_end(span)
+
+        assert json.loads(json.loads(span._attributes["output"])[0]["content"]) == {
+            "dbPassword": "[SCRUBBED]",
+            "x-api-key": "[SCRUBBED]",
+            "access_token": "[SCRUBBED]",
+            "clientSecret": "[SCRUBBED]",
+            "auth": "[SCRUBBED]",
+            "author": "Tolkien",
+            "keyword": "rings",
+            "sort_key": "date",
+            "max_tokens": 100,
+            "timespan": "1d",
+            "token": None,
+        }
+
+    def test_text_that_only_starts_like_json_is_scrubbed_as_text(self):
+        """A nested string that starts with a bracket but isn't JSON is scrubbed as plain text."""
+        processor = ScrubbingSpanProcessor()
+
+        scrubbed = processor._scrub_json_string(
+            json.dumps([{"role": "user", "content": "[note] mail bob@example.com"}])
+        )
+
+        assert json.loads(scrubbed) == [{"role": "user", "content": "[note] mail [SCRUBBED]"}]
+
+    def test_json_keys_with_sensitive_patterns_are_scrubbed(self):
+        """Keys inside JSON input/output are user data and are scrubbed for patterns like values."""
+        processor = ScrubbingSpanProcessor()
+
+        assert processor._scrub_json_string('{"alice@example.com": 3}') == '{"[SCRUBBED]": 3}'
+
+    def test_json_keys_that_scrub_to_the_same_value_keep_every_value(self):
+        processor = ScrubbingSpanProcessor()
+
+        scrubbed = json.loads(processor._scrub_json_string('{"a@example.com": 1, "b@example.com": 2}'))
+
+        assert scrubbed == {"[SCRUBBED]": 1, "[SCRUBBED]_1": 2}
+
+    def test_deeply_nested_json_is_scrubbed_as_text(self):
+        """JSON too deep to walk falls back to scrubbing the text, and the rest of the span is still scrubbed."""
+        processor = ScrubbingSpanProcessor()
+        span = Mock()
+        span._attributes = {"output": "[" * 2_000 + '"bob@example.com"' + "]" * 2_000, "note": "call bob@example.com"}
+
+        processor.on_end(span)
+
+        assert "bob@example.com" not in span._attributes["output"]
+        assert span._attributes["note"] == "call [SCRUBBED]"
+
+    def test_an_attribute_that_fails_to_scrub_is_replaced_and_the_rest_still_scrubbed(self):
+        processor = ScrubbingSpanProcessor()
+        span = Mock()
+        span._attributes = {"input": "boom", "note": "mail bob@example.com"}
+        original = processor._scrub_key_value
+
+        def failing(key, value):
+            if key == "input":
+                raise RuntimeError("scrub failed")
+            return original(key, value)
+
+        with patch.object(processor, "_scrub_key_value", side_effect=failing):
+            processor.on_end(span)
+
+        assert span._attributes == {"input": "[SCRUBBED]", "note": "mail [SCRUBBED]"}
