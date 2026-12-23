@@ -38,6 +38,7 @@ from netra.instrumentation.libraries.livekit.call_span import (
     start_call_span,
 )
 from netra.instrumentation.libraries.livekit.recording import (
+    attach_recorder,
     finish_job_recordings,
     send_recording,
     start_recording,
@@ -491,8 +492,6 @@ async def _after_start(instance: "AgentSession", session_id: Optional[str]) -> N
     except Exception:
         logger.debug("netra.livekit: could not subscribe to room events", exc_info=True)
 
-    _register_job_shutdown()
-
     config = get_active_config()
     if config is None or not config.audio_capture_enabled:
         return
@@ -506,28 +505,53 @@ async def _after_start(instance: "AgentSession", session_id: Optional[str]) -> N
     )
 
 
-# Set on the job context once its shutdown work is registered, so a second session adds no second one.
-_SHUTDOWN_REGISTERED_FLAG = "_netra_job_shutdown_registered"
 _FLUSH_TIMEOUT_MILLIS = 5000
 
 
-def _register_job_shutdown() -> None:
-    """Have the job's shutdown send the call recordings and export the call's last spans."""
-    # One callback, so LiveKit's trace shows one ``shutdown_callback`` span for Netra.
-    job_ctx = _current_job()
-    if job_ctx is None or getattr(job_ctx, _SHUTDOWN_REGISTERED_FLAG, False):
-        return
+async def wrap_update_activity_task(
+    wrapped: WrappedAsync,
+    instance: "AgentSession",
+    args: Tuple[Any, ...],
+    kwargs: Dict[str, Any],
+) -> Any:
+    """Attach the call recorder before the session's first activity, where LiveKit attaches its own."""
+    old_task = args[0] if args else kwargs.get("old_task")
+    if old_task is None:
+        # None only for the activity ``start()`` begins; a handoff passes the previous one.
+        config = get_active_config()
+        if config is not None and config.audio_capture_enabled:
+            await attach_recorder(instance, config)
+    return await wrapped(*args, **kwargs)
 
-    async def netra_job_shutdown(_reason: str = "") -> None:
-        # Spans first: they are small, and a forced shutdown mid-upload then costs only the audio.
-        await _flush_spans()
-        await finish_job_recordings(job_ctx)
 
-    try:
-        job_ctx.add_shutdown_callback(netra_job_shutdown)
-        setattr(job_ctx, _SHUTDOWN_REGISTERED_FLAG, True)
-    except Exception:
-        logger.debug("netra.livekit: could not register Netra's job shutdown work", exc_info=True)
+async def wrap_job_session_end(
+    wrapped: WrappedAsync,
+    instance: Any,
+    args: Tuple[Any, ...],
+    kwargs: Dict[str, Any],
+) -> Any:
+    """Flush the call's spans, then send its recording alongside LiveKit's own session-end upload."""
+    # Here, before the job reports ``ShuttingDown``: from then on a worker or server shutdown kills
+    # the process after ``shutdown_process_timeout`` (10 s), and LiveKit uploads its own audio here too.
+    # Spans first: they are small, and a shutdown cut short then costs only the audio.
+    await _flush_spans()
+    results = await asyncio.gather(wrapped(*args, **kwargs), finish_job_recordings(instance), return_exceptions=True)
+    if isinstance(results[0], BaseException):
+        raise results[0]
+    return results[0]
+
+
+async def wrap_job_cleanup(
+    wrapped: WrappedAsync,
+    instance: Any,
+    args: Tuple[Any, ...],
+    kwargs: Dict[str, Any],
+) -> Any:
+    """Send anything left and export the job's last spans before LiveKit removes the job's files."""
+    await finish_job_recordings(instance)
+    # ``job_shutdown`` and ``job_entrypoint`` have ended by now, after every earlier flush.
+    await _flush_spans()
+    return await wrapped(*args, **kwargs)
 
 
 async def _flush_spans() -> None:
@@ -541,16 +565,6 @@ async def _flush_spans() -> None:
         await asyncio.to_thread(flush, _FLUSH_TIMEOUT_MILLIS)
     except Exception:
         logger.debug("netra.livekit: flushing spans at job shutdown failed", exc_info=True)
-
-
-def _current_job() -> Any:
-    """The current LiveKit job context, or None outside a job."""
-    try:
-        from livekit.agents import get_job_context
-
-        return get_job_context(required=False)
-    except Exception:
-        return None
 
 
 def _start_ms_of(span: Optional["Span"]) -> Optional[int]:
@@ -741,8 +755,8 @@ async def wrap_aclose(
 
     The recording upload starts after ``_aclose_impl`` (LiveKit closes its own
     recorder in there, and our ``RecorderIO`` must outlive the last reply) and
-    after the call span ends. It runs in the background, and the job's shutdown
-    waits for it, so neither the close nor the trace waits on the network.
+    after the call span ends. It runs in the background, and the job's session
+    end waits for it, so neither the close nor the trace waits on the network.
 
     The call span must end after ``_aclose_impl``: LiveKit ends ``agent_session``
     inside it, so ending the call span beforehand would close a parent before its
@@ -788,5 +802,5 @@ async def wrap_aclose(
             end_call_span_of_session(instance)
         except Exception:
             logger.warning("netra.livekit: could not end the call span", exc_info=True)
-        # Not awaited: the close stays quick, and the job's shutdown waits for the upload.
+        # Not awaited: the close stays quick, and the job's session end waits for the upload.
         send_recording(instance)

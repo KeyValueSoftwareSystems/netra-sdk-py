@@ -59,26 +59,17 @@ class _Server:
 
 
 class _FakeJob:
-    """Stands in for LiveKit's JobContext: a session directory and the shutdown callbacks."""
+    """Stands in for LiveKit's JobContext: a session directory."""
 
     def __init__(self, session_directory: Optional[Path] = None) -> None:
         self.session_directory = session_directory
-        self.shutdown_callbacks: List[Any] = []
-
-    def add_shutdown_callback(self, callback: Any) -> None:
-        self.shutdown_callbacks.append(callback)
-
-    def shut_down(self) -> None:
-        async def run() -> None:
-            await asyncio.gather(*(callback("test") for callback in self.shutdown_callbacks))
-
-        asyncio.run(run())
 
 
 @pytest.fixture
 def job(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> _FakeJob:
     job = _FakeJob(tmp_path / "job-session")
     monkeypatch.setattr(recording, "_job_context", lambda: job)
+    monkeypatch.setattr(recording, "_redaction_on", lambda: False)
     return job
 
 
@@ -120,16 +111,16 @@ class TestReusesLiveKitsRecorder:
         assert server.requests[0].content == b"OggS-recording"
         assert recorder.output_path.exists(), "LiveKit still uploads its own file"
 
-    def test_a_stopped_livekit_recorder_is_not_reused(
+    def test_livekits_recorder_is_reused_before_it_has_started_writing(
         self, server: _Server, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        own = _FakeRecorder(None)
-        monkeypatch.setattr(recording, "_start_own_recorder", _returning(own))
-        session = _session(_FakeRecorder(_ogg(tmp_path), recording=False))
+        monkeypatch.setattr(recording, "_start_own_recorder", _returning(_FakeRecorder(None)))
+        livekits = _FakeRecorder(_ogg(tmp_path), recording=False)
+        session = _session(livekits)
 
         _start(session)
 
-        assert getattr(session, recording._RECORDING_FIELD).recorder is own
+        assert getattr(session, recording._RECORDING_FIELD).recorder is livekits, "start() starts it concurrently"
 
 
 class TestOwnRecorder:
@@ -335,12 +326,54 @@ class TestUploadRequest:
 
 
 class TestNotRecorded:
-    def test_without_a_session_id(self, server: _Server, tmp_path: Path) -> None:
+    def test_without_a_session_id_nothing_is_sent(self, server: _Server, tmp_path: Path) -> None:
         session = _session(_FakeRecorder(_ogg(tmp_path)))
 
         _start(session, session_id="")
+        asyncio.run(recording.finish_recording(session))
+
+        assert server.requests == []
+
+    def test_an_attached_recorder_never_labelled_sends_nothing_but_is_cleaned_up(
+        self, server: _Server, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        own = _FakeRecorder(None)
+        monkeypatch.setattr(recording, "_start_own_recorder", _returning(own))
+        session = _session()
+
+        asyncio.run(recording.attach_recorder(session, _config()))
+        tempdir = getattr(session, recording._RECORDING_FIELD).tempdir
+        asyncio.run(recording.finish_recording(session))
+
+        assert server.requests == []
+        assert own.closed == 1
+        assert not os.path.exists(tempdir)
+
+    def test_when_livekit_redaction_is_on(
+        self, server: _Server, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(recording, "_redaction_on", lambda: True)
+        session = _session(_FakeRecorder(_ogg(tmp_path)))
+
+        _start(session)
 
         assert not hasattr(session, recording._RECORDING_FIELD)
+
+    def test_a_session_other_than_the_jobs_primary(self, server: _Server, job: _FakeJob, tmp_path: Path) -> None:
+        session = _session(_FakeRecorder(_ogg(tmp_path)))
+        job._primary_agent_session = _session()  # type: ignore[attr-defined]
+
+        _start(session)
+
+        assert not hasattr(session, recording._RECORDING_FIELD)
+
+    def test_the_jobs_primary_session_is(self, server: _Server, job: _FakeJob, tmp_path: Path) -> None:
+        session = _session(_FakeRecorder(_ogg(tmp_path)))
+        job._primary_agent_session = session  # type: ignore[attr-defined]
+
+        _start(session)
+
+        assert hasattr(session, recording._RECORDING_FIELD)
 
     def test_without_an_endpoint(self, server: _Server, tmp_path: Path) -> None:
         session = _session(_FakeRecorder(_ogg(tmp_path)))
@@ -471,40 +504,115 @@ class TestRealRecorderIO:
         assert 0.8 < seconds < 2.0
 
 
-class TestSpanFlushAtJobShutdown:
-    """livekit-agents >= 1.8 flushes nothing at job end unless its own recording is on."""
+def _wrapped(order: List[str], name: str, error: Optional[Exception] = None) -> Any:
+    async def call(*args: Any, **kwargs: Any) -> str:
+        order.append(name)
+        if error is not None:
+            raise error
+        return name
 
-    def test_one_callback_flushes_spans_before_sending_the_recordings(
-        self, server: _Server, job: _FakeJob, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    return call
+
+
+@pytest.fixture
+def order(server: _Server, monkeypatch: pytest.MonkeyPatch) -> List[str]:
+    """Records flushes, uploads and LiveKit's own steps in the order they happen."""
+    from netra.instrumentation.libraries.livekit import wrappers
+
+    seen: List[str] = []
+    server_handle = server.handle
+
+    async def record_upload(request: httpx.Request) -> httpx.Response:
+        seen.append("upload")
+        return await server_handle(request)
+
+    server.handle = record_upload  # type: ignore[method-assign]
+    monkeypatch.setattr(
+        wrappers.trace,
+        "get_tracer_provider",
+        lambda: SimpleNamespace(force_flush=lambda timeout: seen.append("flush") or True),
+    )
+    return seen
+
+
+class TestJobHooks:
+    """Where the job's end sends the recording and exports spans, relative to LiveKit's own steps."""
+
+    def test_session_end_flushes_spans_then_uploads_alongside_livekit(
+        self, job: _FakeJob, order: List[str], tmp_path: Path
     ) -> None:
         from netra.instrumentation.libraries.livekit import wrappers
 
-        order: List[str] = []
-        server_handle = server.handle
-
-        async def record_order(request: httpx.Request) -> httpx.Response:
-            order.append("upload")
-            return await server_handle(request)
-
-        server.handle = record_order  # type: ignore[method-assign]
-        monkeypatch.setattr(wrappers, "_current_job", lambda: job)
-        monkeypatch.setattr(
-            wrappers.trace,
-            "get_tracer_provider",
-            lambda: SimpleNamespace(force_flush=lambda timeout: order.append("flush") or True),
-        )
         _start(_session(_FakeRecorder(_ogg(tmp_path))))
 
-        wrappers._register_job_shutdown()
-        wrappers._register_job_shutdown()
-        job.shut_down()
+        result = asyncio.run(wrappers.wrap_job_session_end(_wrapped(order, "livekit"), job, (), {}))
 
-        assert len(job.shutdown_callbacks) == 1, "LiveKit traces each callback as its own span"
-        assert order == ["flush", "upload"], "a forced shutdown mid-upload must cost only the audio"
+        assert result == "livekit"
+        assert order[0] == "flush", "a shutdown cut short must cost only the audio"
+        assert sorted(order[1:]) == ["livekit", "upload"]
 
-    def test_outside_a_job_nothing_is_registered(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_session_end_still_uploads_when_livekits_own_step_fails(
+        self, job: _FakeJob, order: List[str], tmp_path: Path
+    ) -> None:
         from netra.instrumentation.libraries.livekit import wrappers
 
-        monkeypatch.setattr(wrappers, "_current_job", lambda: None)
+        _start(_session(_FakeRecorder(_ogg(tmp_path))))
 
-        wrappers._register_job_shutdown()
+        with pytest.raises(RuntimeError, match="cloud down"):
+            asyncio.run(
+                wrappers.wrap_job_session_end(_wrapped(order, "livekit", RuntimeError("cloud down")), job, (), {})
+            )
+
+        assert "upload" in order
+
+    def test_cleanup_flushes_the_jobs_last_spans_before_livekit_removes_its_files(
+        self, job: _FakeJob, order: List[str]
+    ) -> None:
+        from netra.instrumentation.libraries.livekit import wrappers
+
+        asyncio.run(wrappers.wrap_job_cleanup(_wrapped(order, "livekit cleanup"), job, (), {}))
+
+        assert order == ["flush", "livekit cleanup"]
+
+    def test_the_recorder_is_attached_before_the_first_activity(
+        self, job: _FakeJob, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from netra.instrumentation.libraries.livekit import wrappers
+
+        steps: List[str] = []
+
+        async def start_own(session: Any, path: Path) -> _FakeRecorder:
+            steps.append("recorder")
+            return _FakeRecorder(path)
+
+        monkeypatch.setattr(recording, "_start_own_recorder", start_own)
+        monkeypatch.setattr(
+            wrappers,
+            "get_active_config",
+            lambda: SimpleNamespace(audio_capture_enabled=True, audio_endpoint=lambda: _URL, audio_api_key="k"),
+        )
+        session = _session()
+
+        asyncio.run(wrappers.wrap_update_activity_task(_wrapped(steps, "on_enter"), session, (None, "agent"), {}))
+
+        assert steps == ["recorder", "on_enter"]
+
+    def test_a_handoff_attaches_nothing(self, job: _FakeJob, monkeypatch: pytest.MonkeyPatch) -> None:
+        from netra.instrumentation.libraries.livekit import wrappers
+
+        steps: List[str] = []
+        monkeypatch.setattr(recording, "_start_own_recorder", _returning(_FakeRecorder(None)))
+        monkeypatch.setattr(
+            wrappers,
+            "get_active_config",
+            lambda: SimpleNamespace(audio_capture_enabled=True, audio_endpoint=lambda: _URL, audio_api_key="k"),
+        )
+        session = _session()
+
+        async def handoff() -> None:
+            previous = asyncio.ensure_future(asyncio.sleep(0))
+            await wrappers.wrap_update_activity_task(_wrapped(steps, "next agent"), session, (previous, "agent"), {})
+
+        asyncio.run(handoff())
+
+        assert not hasattr(session, recording._RECORDING_FIELD)
