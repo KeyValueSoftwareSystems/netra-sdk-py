@@ -12,7 +12,13 @@ from wrapt import wrap_function_wrapper
 from netra.config import Config, get_active_config
 from netra.instrumentation.libraries.livekit.provider_binding import bind_livekit_tracer
 from netra.instrumentation.libraries.livekit.trace_processor import SpanMappingProcessor
-from netra.instrumentation.libraries.livekit.wrappers import wrap_aclose, wrap_start
+from netra.instrumentation.libraries.livekit.wrappers import (
+    wrap_aclose,
+    wrap_job_cleanup,
+    wrap_job_session_end,
+    wrap_start,
+    wrap_update_activity_task,
+)
 from netra.netra_logger import get_logger
 
 logger = get_logger(__name__)
@@ -29,6 +35,16 @@ _ACLOSE_METHOD = "_aclose_impl"
 # — see ``_uninstrument``.
 _SESSION_START_METHOD = f"{_AGENT_SESSION_CLASS}.{_START_METHOD}"
 _SESSION_ACLOSE_METHOD = f"{_AGENT_SESSION_CLASS}.{_ACLOSE_METHOD}"
+# Runs the session's first activity inside ``start()``: the recorder is attached just before it.
+_ACTIVITY_METHOD = "_update_activity_task"
+_SESSION_ACTIVITY_METHOD = f"{_AGENT_SESSION_CLASS}.{_ACTIVITY_METHOD}"
+# The job's session-end upload (before ``ShuttingDown``) and its cleanup (after the job's spans end).
+_JOB_MODULE = "livekit.agents.job"
+_JOB_CLASS = "JobContext"
+_SESSION_END_METHOD = "_on_session_end"
+_CLEANUP_METHOD = "_on_cleanup"
+_JOB_SESSION_END_METHOD = f"{_JOB_CLASS}.{_SESSION_END_METHOD}"
+_JOB_CLEANUP_METHOD = f"{_JOB_CLASS}.{_CLEANUP_METHOD}"
 
 # Set on the provider once our processor is attached. OTel has no
 # remove_span_processor, so a double registration would silently double every
@@ -137,6 +153,11 @@ class NetraLiveKitInstrumentor(BaseInstrumentor):  # type: ignore[misc]
             # aclose hook not having been installed is not an error here.
             unwrap(AgentSession, _START_METHOD)
             unwrap(AgentSession, _ACLOSE_METHOD)
+            unwrap(AgentSession, _ACTIVITY_METHOD)
+            from livekit.agents.job import JobContext
+
+            unwrap(JobContext, _SESSION_END_METHOD)
+            unwrap(JobContext, _CLEANUP_METHOD)
         except (AttributeError, ImportError):
             logger.error("netra.livekit: failed to uninstrument %s", _AGENT_SESSION_CLASS)
 
@@ -225,6 +246,16 @@ def _install_session_hook() -> None:
                 "netra.livekit: could not wrap AgentSession._aclose_impl; per-session teardown "
                 "(call recording upload) is disabled"
             )
+
+        for module, method, wrapper, lost in (
+            (_AGENT_SESSION_MODULE, _SESSION_ACTIVITY_METHOD, wrap_update_activity_task, "a greeting from on_enter"),
+            (_JOB_MODULE, _JOB_SESSION_END_METHOD, wrap_job_session_end, "the recording upload before shutdown"),
+            (_JOB_MODULE, _JOB_CLEANUP_METHOD, wrap_job_cleanup, "the job's last spans"),
+        ):
+            try:
+                wrap_function_wrapper(module, method, wrapper)
+            except Exception:
+                logger.exception("netra.livekit: could not wrap %s; %s may be lost", method, lost)
 
         _session_hook_installed = True
 

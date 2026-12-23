@@ -53,46 +53,55 @@ HEADER_SESSION_START_MS = "x-audio-session-start-ms"
 
 @dataclass
 class _Recording:
-    """What finish_recording needs to close and send one call's recording."""
+    """One call's recorder, and where to send its file once ``start()`` has labelled it."""
 
     recorder: Any
     owned: bool
     tempdir: Optional[str]
     url: str
     api_key: str
-    session_id: str
-    trace_id: int
-    session_start_ms: Optional[int]
+    # Filled in by ``start_recording`` once ``start()`` has returned; unlabelled, nothing is sent.
+    session_id: str = ""
+    trace_id: Optional[int] = None
+    session_start_ms: Optional[int] = None
     task: Optional["asyncio.Task[None]"] = None
 
 
-async def start_recording(
-    session: "AgentSession",
-    *,
-    config: "Config",
-    session_id: str,
-    trace_id: int,
-    session_start_ms: Optional[int],
-) -> None:
-    """Make sure the started session is being recorded, and remember where to send it."""
+async def attach_recorder(session: "AgentSession", config: "Config") -> None:
+    """Record the session from before its first activity, as LiveKit attaches its own; never raises."""
+    # Attached any later, a greeting spoken from ``on_enter`` already plays through the bare output:
+    # it is missing from the file, its caption is cut short, and an interrupted one leaves the history.
+    try:
+        await _attach(session, config)
+    except Exception:
+        logger.warning("netra.livekit: could not start recording the call", exc_info=True)
+
+
+async def _attach(session: "AgentSession", config: "Config") -> None:
+    """Reuse LiveKit's recorder or start our own, and keep the state on the session."""
     url = config.audio_endpoint()
     api_key = config.audio_api_key
-    if not url or not api_key:
-        return
-    if not session_id:
-        logger.debug("netra.livekit: no session id; the call is not recorded")
-        return
-    if getattr(session, _RECORDING_FIELD, None) is not None:
+    if not url or not api_key or getattr(session, _RECORDING_FIELD, None) is not None:
         return
     job_ctx = _job_context()
     if job_ctx is None:
         # RecorderIO needs a job and a room; eval mode and direct library use have neither.
         return
+    if getattr(job_ctx, "_primary_agent_session", session) is not session:
+        # As LiveKit records only the primary session: every session of a room shares its session id,
+        # and the backend keeps one recording per session id.
+        logger.debug("netra.livekit: not the job's primary session; it is not recorded")
+        return
+    if _redaction_on():
+        # LiveKit redacts its own audio upload with the transcript; a raw copy here would keep audible
+        # what redaction strips from the text.
+        logger.info("netra.livekit: LiveKit redaction is on; the call audio is not recorded")
+        return
 
     recorder = getattr(session, "_recorder_io", None)
     owned = False
     tempdir: Optional[str] = None
-    if recorder is None or not getattr(recorder, "recording", False):
+    if recorder is None:
         # The customer has LiveKit recording off. Never turn it on with ``record=``:
         # that would also upload the call to the customer's LiveKit Cloud project.
         try:
@@ -107,19 +116,34 @@ async def start_recording(
             return
         owned = True
 
-    state = _Recording(
-        recorder=recorder,
-        owned=owned,
-        tempdir=tempdir,
-        url=url,
-        api_key=api_key,
-        session_id=session_id,
-        trace_id=trace_id,
-        session_start_ms=session_start_ms,
-    )
+    state = _Recording(recorder=recorder, owned=owned, tempdir=tempdir, url=url, api_key=api_key)
     setattr(session, _RECORDING_FIELD, state)
     _remember_for_job(job_ctx, state)
-    logger.debug("netra.livekit: recording session_id=%s (own recorder=%s)", session_id, owned)
+    logger.debug("netra.livekit: recording the call (own recorder=%s)", owned)
+
+
+async def start_recording(
+    session: "AgentSession",
+    *,
+    config: "Config",
+    session_id: str,
+    trace_id: int,
+    session_start_ms: Optional[int],
+) -> None:
+    """Label the started session's recording with its ids, attaching one first if none is."""
+    if getattr(session, _RECORDING_FIELD, None) is None:
+        # Only when the hook before the first activity did not run.
+        await attach_recorder(session, config)
+    state: Optional[_Recording] = getattr(session, _RECORDING_FIELD, None)
+    if state is None:
+        return
+    if not session_id:
+        logger.debug("netra.livekit: no session id; the call recording will not be sent")
+        return
+    state.session_id = session_id
+    state.trace_id = trace_id
+    state.session_start_ms = session_start_ms
+    logger.debug("netra.livekit: recording session_id=%s (own recorder=%s)", session_id, state.owned)
 
 
 def send_recording(session: "AgentSession") -> None:
@@ -210,6 +234,9 @@ async def _start_own_recorder(session: "AgentSession", path: Path) -> Any:
 
 async def _upload(state: _Recording) -> None:
     """POST the recording, retrying the way livekit-agents retries its own."""
+    if not state.session_id or state.trace_id is None:
+        logger.debug("netra.livekit: the recording was never labelled with a session; nothing sent")
+        return
     path = state.recorder.output_path
     started_at = state.recorder.recording_started_at
     if path is None or started_at is None:
@@ -304,6 +331,17 @@ def _make_tempdir(session_directory: Any) -> str:
     if base is not None:
         base.mkdir(parents=True, exist_ok=True)
     return tempfile.mkdtemp(prefix="netra-", dir=base)
+
+
+def _redaction_on() -> bool:
+    """Whether LiveKit redaction applies to this job; True when it cannot be told."""
+    try:
+        from livekit.agents.telemetry.utils import redaction_enabled
+
+        return bool(redaction_enabled())
+    except Exception:
+        logger.warning("netra.livekit: could not read LiveKit's redaction setting; the call is not recorded")
+        return True
 
 
 def _job_context() -> Any:
