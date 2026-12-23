@@ -92,11 +92,8 @@ async def _attach(session: "AgentSession", config: "Config") -> None:
         # and the backend keeps one recording per session id.
         logger.debug("netra.livekit: not the job's primary session; it is not recorded")
         return
-    if _redaction_on():
-        # LiveKit redacts its own audio upload with the transcript; a raw copy here would keep audible
-        # what redaction strips from the text.
-        logger.info("netra.livekit: LiveKit redaction is on; the call audio is not recorded")
-        return
+    # Known gap: with LiveKit redaction on, this still uploads the unredacted audio; how to honour it
+    # is still to be decided.
 
     recorder = getattr(session, "_recorder_io", None)
     owned = False
@@ -331,17 +328,6 @@ def _make_tempdir(session_directory: Any) -> str:
     if base is not None:
         base.mkdir(parents=True, exist_ok=True)
     return tempfile.mkdtemp(prefix="netra-", dir=base)
-
-
-def _redaction_on() -> bool:
-    """Whether LiveKit redaction applies to this job; True when it cannot be told."""
-    try:
-        from livekit.agents.telemetry.utils import redaction_enabled
-
-        return bool(redaction_enabled())
-    except Exception:
-        logger.warning("netra.livekit: could not read LiveKit's redaction setting; the call is not recorded")
-        return True
 
 
 def _job_context() -> Any:

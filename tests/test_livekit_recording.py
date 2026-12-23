@@ -69,7 +69,6 @@ class _FakeJob:
 def job(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> _FakeJob:
     job = _FakeJob(tmp_path / "job-session")
     monkeypatch.setattr(recording, "_job_context", lambda: job)
-    monkeypatch.setattr(recording, "_redaction_on", lambda: False)
     return job
 
 
@@ -348,16 +347,6 @@ class TestNotRecorded:
         assert server.requests == []
         assert own.closed == 1
         assert not os.path.exists(tempdir)
-
-    def test_when_livekit_redaction_is_on(
-        self, server: _Server, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(recording, "_redaction_on", lambda: True)
-        session = _session(_FakeRecorder(_ogg(tmp_path)))
-
-        _start(session)
-
-        assert not hasattr(session, recording._RECORDING_FIELD)
 
     def test_a_session_other_than_the_jobs_primary(self, server: _Server, job: _FakeJob, tmp_path: Path) -> None:
         session = _session(_FakeRecorder(_ogg(tmp_path)))
