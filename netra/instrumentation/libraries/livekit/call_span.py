@@ -20,8 +20,8 @@ for minutes underneath an already-finished root, with three consequences:
 **What it does.** ``livekit-call`` is created inside ``AgentSession.start`` and
 ends when the session closes, so it spans the call. It is created in the ambient
 context — inheriting the job's trace id rather than starting a fresh trace, which
-matters because ``audio_capture`` reads the ambient trace id after ``start()``
-returns — and is then rewritten to be the trace root, with ``job_entrypoint``
+matters because the call recording is filed under the ambient trace id read after
+``start()`` returns — and is then rewritten to be the trace root, with ``job_entrypoint``
 rewritten to be one of its two children:
 
     livekit-call            ROOT

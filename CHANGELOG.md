@@ -4,6 +4,22 @@ All notable changes to this project will be documented in this file.
 
 The format is based on Keep a Changelog and this project adheres to Semantic Versioning.
 
+## [Unreleased]
+
+### Changed
+
+- **LiveKit calls are now uploaded as one recording when the session closes** - Until now the LiveKit integration streamed both speakers' audio to `<otlp_endpoint>/v1/audio/chunk` in small batches, one stream per speaking span. It now records the whole call with livekit-agents' own `RecorderIO`: one stereo Ogg/Opus file, with the caller on the left channel and the agent on the right, and an interrupted reply cut where the caller cut in. The file is sent once, to `<otlp_endpoint>/v1/audio/recording`, after the session closes. If the application already records with LiveKit (`session.start(record=True)` or recording turned on for the job), Netra uploads that same file and does not record a second time. Otherwise Netra records to a temporary file and deletes it after the upload. The recorder is attached where LiveKit attaches its own, before the agent's first activity, so a greeting spoken from `on_enter` is recorded. Only the job's primary session is recorded, as LiveKit does, since every session in a room shares its session id. With LiveKit redaction on for the job, no audio is recorded, since a raw recording would keep audible what redaction strips from the text. Netra never turns on LiveKit's own recording, so nothing is sent to your LiveKit Cloud project. Netra records at 32 kbps, about 3.6 MB for a 15-minute call. The upload runs in the background once the session closes, so closing the session does not wait for it. The job waits for it at the end of the session, alongside LiveKit's own session-end upload and before the job reports that it is shutting down; from that point a worker or server shutdown kills the process after `shutdown_process_timeout` (10 seconds by default). It uses the same limits livekit-agents uses for its own recording upload: up to 15 minutes per attempt and 30 seconds to connect, with up to three retries after a failed connection, a 429 or a 5xx (jittered backoff, at most 8 seconds). It never raises into the agent. If the agent process dies before the session closes, that call's audio is lost. `NETRA_AUDIO_ENDPOINT` still overrides the URL. The credential must now be `NETRA_API_KEY` or an `x-api-key` header; an `Authorization` header alone no longer enables audio.
+- **livekit-agents 1.8.10 is now the minimum** - The LiveKit integration requires `livekit-agents >= 1.8.10, < 2.0.0` (1.8.10 is the first release whose `RecorderIO` takes a bit rate). With an older version installed, the integration is skipped with a version-conflict message. Only the `lk.pii.*` attribute names that 1.8 emits are mapped (`lk.pii.user_transcript`, `lk.pii.response.text`, `lk.pii.instructions`, `lk.pii.user_input`, `lk.pii.input_text`, `lk.pii.chat_ctx`, `lk.pii.function_tool.arguments`, `lk.pii.function_tool.output`). The `livekit-call` span now carries the room name as `lk.pii.room_name` instead of `lk.room_name`.
+
+### Fixed
+
+- **The last spans of a LiveKit call were lost on livekit-agents 1.8 and later** - With LiveKit's own recording off, livekit-agents no longer flushes the tracer when a job ends, so `agent_session` and `livekit-call`, which end at hangup, were often dropped when the job process exited. At the end of the session the job now flushes Netra's spans, before it waits for the call recording, so a shutdown that cuts the upload short loses only the audio. It flushes again during the job's cleanup, after the `job_shutdown` and `job_entrypoint` spans end, so those are exported too.
+
+### Removed
+
+- **The audio batching settings** - `NETRA_AUDIO_BATCH_BYTES`, `NETRA_AUDIO_BATCH_INTERVAL_MS`, `NETRA_AUDIO_BUFFER_BYTES` and `NETRA_AUDIO_MAX_REQUEST_BYTES` are no longer read.
+- **Per-turn audio markers and delivery stats** - `netra.audio.type` is now written only on `agent_session` (value `session`), not on `agent_turn` or `user_turn`. The `audio.delivery.metadata` span and the `netra.audio.*` delivery counters (bytes, chunks, dropped frames, drain status) are gone.
+
 ## [1.5.1] - 2026-12-11
 
 ### Fixed

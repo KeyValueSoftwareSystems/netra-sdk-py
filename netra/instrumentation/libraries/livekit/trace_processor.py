@@ -1,10 +1,7 @@
 """Normalises the shape of livekit-agents' trace into Netra's conventions.
 
-The trace half of this package's two span processors: it rewrites what LiveKit
-puts *on* a span — the ``lk.*`` attributes, the conversation events, the
-classification markers a span's name implies. The audio half,
-``audio_processor.py``, uses spans only as timing boundaries for captured PCM
-and shares none of this module's machinery.
+Rewrites what LiveKit puts *on* a span — the ``lk.*`` attributes, the
+conversation events, the classification markers a span's name implies.
 
 INVARIANT for anything added here: ``on_end`` must never mutate the span that is
 ending. By the time it runs, ``BatchSpanProcessor`` — registered earlier in the
@@ -260,7 +257,7 @@ _user_turn_spans: "weakref.WeakValueDictionary[int, Span]" = weakref.WeakValueDi
 _user_turn_lock = threading.Lock()
 
 # Streaming transcript for the open ``user_turn`` in each call, built from LiveKit's
-# ``user_input_transcribed`` events. LiveKit only writes ``lk.user_transcript`` onto
+# ``user_input_transcribed`` events. LiveKit only writes ``lk.pii.user_transcript`` onto
 # the span when end-of-utterance *commits* the turn — so a mid-speech hangup leaves
 # the span with no transcript even though the LiveKit UI already showed one. This
 # buffer is what lets ``end_orphaned_user_turn_span`` stamp what was heard.
@@ -320,7 +317,7 @@ def record_user_transcript(call_id: int, transcript: str, *, is_final: bool) -> 
     """Accumulate one LiveKit ``user_input_transcribed`` sample for the open turn.
 
     The LiveKit UI shows these as they stream; the OTel ``user_turn`` span only
-    receives ``lk.user_transcript`` when the turn is committed by EOU. Keeping the
+    receives ``lk.pii.user_transcript`` when the turn is committed by EOU. Keeping the
     running text here is what fills that gap when the session closes mid-speech.
 
     Args:
@@ -370,7 +367,7 @@ def end_orphaned_user_turn_span(call_id: int) -> None:
     leaving ``user_speaking`` orphaned in the backend: it carries a ``parent_id``
     that resolves to nothing.
 
-    LiveKit also never writes ``lk.user_transcript`` in that path — that attribute
+    LiveKit also never writes ``lk.pii.user_transcript`` in that path — that attribute
     is set only when EOU commits the turn — even though streaming transcripts were
     already emitted on ``user_input_transcribed``. Any text buffered by
     :func:`record_user_transcript` is stamped here before the span ends.
@@ -399,7 +396,7 @@ def end_orphaned_user_turn_span(call_id: int) -> None:
         try:
             # Goes through the set_attribute wrapper so CONVERSATION_MAP fills
             # gen_ai.completion the same way a normal committed turn does.
-            span.set_attribute("lk.user_transcript", transcript)
+            span.set_attribute("lk.pii.user_transcript", transcript)
         except Exception:
             logger.debug("netra.livekit: could not stamp orphaned user_turn transcript", exc_info=True)
     try:
@@ -524,7 +521,7 @@ class _ConversationRecorder:
             # can only drop what arrives last, so feeding it the whole context
             # oldest-first would preserve the opening of the call and discard the
             # turns this span is actually about. The full context stays on the span
-            # verbatim as ``lk.chat_ctx``.
+            # verbatim as ``lk.pii.chat_ctx``.
             if len(messages) > MAX_CONVERSATION_MESSAGES_PER_SIDE:
                 self._mark_truncated()
                 messages = messages[-MAX_CONVERSATION_MESSAGES_PER_SIDE:]
@@ -884,7 +881,7 @@ class SpanMappingProcessor(SpanProcessor):  # type: ignore[misc]
         too because the OTel SDK writes it straight to ``_attributes`` without
         going through ``set_attribute`` — LiveKit uses it, e.g. for the
         ``gen_ai.*`` request attributes on ``llm_request`` and for
-        ``lk.user_transcript`` on ``user_turn``.
+        ``lk.pii.user_transcript`` on ``user_turn``.
 
         Args:
             span: The LiveKit span to wrap.
