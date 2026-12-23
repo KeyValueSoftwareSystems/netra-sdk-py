@@ -9,6 +9,7 @@ from netra.instrumentation.message_builder import (
     build_chat_input,
     build_completion_output,
     build_messages,
+    set_finish_reason,
 )
 from netra.instrumentation.span_utils import should_send_prompts
 from netra.netra_logger import get_logger
@@ -98,7 +99,8 @@ def _set_usage_attributes(span: Span, usage: Dict[str, Any]) -> None:
 
 
 def _set_response_message_attributes(span: Span, response_dict: Dict[str, Any]) -> None:
-    """Set structured output from a response dict."""
+    """Set the finish reason and structured output from a response dict."""
+    set_finish_reason(span, response_dict.get("choices"))
     if not should_send_prompts():
         return
     if output_json := build_completion_output(response_dict):

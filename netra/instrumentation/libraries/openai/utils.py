@@ -16,6 +16,7 @@ from netra.instrumentation.message_builder import (
     build_completion_output,
     build_response_api_input,
     model_as_dict,
+    set_finish_reason,
     without_inline_data,
 )
 from netra.instrumentation.span_utils import should_send_prompts
@@ -578,7 +579,8 @@ def _set_custom_usage_attribute(span: Span, usage: Dict[str, Any], model: str) -
 
 
 def _set_response_message_attributes(span: Span, response_dict: Dict[str, Any]) -> None:
-    """Set structured output from a response dict."""
+    """Set the finish reason and structured output from a response dict."""
+    set_finish_reason(span, response_dict.get("choices"))
     if not should_send_prompts():
         return
     if output_json := build_completion_output(response_dict):

@@ -11,6 +11,7 @@ from netra.instrumentation.message_builder import (
     build_completion_output,
     build_messages,
     model_as_dict,
+    set_finish_reason,
 )
 from netra.instrumentation.span_utils import should_send_prompts
 from netra.netra_logger import get_logger
@@ -83,6 +84,7 @@ def set_response_attributes(span: Span, response: Any) -> None:
         if response_dict.get("id"):
             span.set_attribute(GEN_AI_RESPONSE_ID, response_dict.get("id"))
 
+        set_finish_reason(span, response_dict.get("choices"))
         if should_send_prompts() and (output_json := build_completion_output(response_dict)):
             span.set_attribute("output", output_json)
 

@@ -278,6 +278,26 @@ def tool_result_entry(result: Any, call_id: Any = None) -> Dict[str, Any]:
     return entry
 
 
+# Span attributes for the reply's finish reason, the same keys the JS SDK writes.
+FINISH_REASON_ATTRIBUTES = ("llm.response.finish_reason", "gen_ai.response.finish_reason")
+
+
+def set_finish_reason(span: Any, choices: Any) -> None:
+    """Record the first choice's finish reason on the span.
+
+    It is recorded whether or not content is traced, and also when the reply is empty
+    (``length``, ``content_filter``) and so has no output entry to carry it.
+    """
+    if not isinstance(choices, (list, tuple)) or not choices:
+        return
+    choice = choices[0]
+    reason = choice.get("finish_reason") if isinstance(choice, dict) else getattr(choice, "finish_reason", None)
+    if reason:
+        reason = getattr(reason, "value", reason)
+        for attribute in FINISH_REASON_ATTRIBUTES:
+            span.set_attribute(attribute, str(reason))
+
+
 def tool_call_entries(tool_calls: Any) -> List[Dict[str, Any]]:
     """Build one entry per OpenAI-style tool call (``{id, function: {name, arguments}}``)."""
     return [entry for entry in map(_extract_tool_call, tool_calls or []) if entry]
@@ -374,7 +394,10 @@ def build_response_api_input(kwargs: Dict[str, Any]) -> Optional[str]:
         entries.append({"role": "user", "content": input_data})
     elif isinstance(input_data, list) and input_data:
         for message in input_data:
+            # ``input_list += response.output`` adds the SDK's own output items.
             if not isinstance(message, dict):
+                message = model_as_dict(message)
+            if not message:
                 continue
 
             msg_type = message.get("type", "")

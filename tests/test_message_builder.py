@@ -372,3 +372,71 @@ class TestStreamedToolCalls:
             {"id": "a", "type": "function", "function": {"name": "f", "arguments": '{"x": 1}'}},
             {"id": "b", "type": "function", "function": {"name": "g", "arguments": "{}"}},
         ]
+
+
+class _SdkItem:
+    """An SDK output item, like OpenAI's ``ResponseFunctionToolCall``."""
+
+    def __init__(self, **fields: object) -> None:
+        self._fields = fields
+
+    def model_dump(self) -> dict:
+        return self._fields
+
+
+class TestResponsesSdkItemsAndFinishReason:
+    def test_sdk_output_items_passed_back_as_input_are_kept(self) -> None:
+        """``input_list += response.output`` adds SDK objects; the call is kept next to its result."""
+        kwargs = {
+            "input": [
+                {"role": "user", "content": "Weather in Paris?"},
+                _SdkItem(type="reasoning", id="rs_1", summary=[]),
+                _SdkItem(type="function_call", call_id="call_1", name="get_weather", arguments='{"city": "Paris"}'),
+                {"type": "function_call_output", "call_id": "call_1", "output": "Sunny"},
+            ]
+        }
+
+        assert json.loads(build_response_api_input(kwargs)) == [
+            {"role": "user", "content": "Weather in Paris?"},
+            {
+                "role": "assistant",
+                "content": json.dumps({"name": "get_weather", "arguments": '{"city": "Paris"}'}),
+                "tool_call_id": "call_1",
+            },
+            {"role": "tool", "content": "Sunny", "tool_call_id": "call_1"},
+        ]
+
+    @pytest.mark.parametrize(
+        "choices",
+        [
+            [{"message": {"role": "assistant", "content": ""}, "finish_reason": "length"}],
+            [type("Choice", (), {"finish_reason": "content_filter"})()],
+        ],
+    )
+    def test_finish_reason_is_set_on_the_span(self, choices: list) -> None:
+        """The first choice's reason is recorded even when the reply is empty and has no output entry."""
+        span = _RecordingSpan()
+
+        message_builder.set_finish_reason(span, choices)
+
+        reason = choices[0]["finish_reason"] if isinstance(choices[0], dict) else choices[0].finish_reason
+        assert span.attributes == {
+            "llm.response.finish_reason": reason,
+            "gen_ai.response.finish_reason": reason,
+        }
+
+    @pytest.mark.parametrize("choices", [None, [], [{"message": {"content": "Hi"}}]])
+    def test_no_finish_reason_sets_nothing(self, choices: object) -> None:
+        span = _RecordingSpan()
+
+        message_builder.set_finish_reason(span, choices)
+
+        assert span.attributes == {}
+
+
+class _RecordingSpan:
+    def __init__(self) -> None:
+        self.attributes: dict = {}
+
+    def set_attribute(self, key: str, value: object) -> None:
+        self.attributes[key] = value

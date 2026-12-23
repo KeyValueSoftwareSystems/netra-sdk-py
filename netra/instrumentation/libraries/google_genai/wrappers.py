@@ -337,6 +337,9 @@ class StreamingWrapper:
                 record_span_timing(self._span, TIME_TO_FIRST_TOKEN, first_token_time, record_event_timestamp=True)
                 record_span_timing(self._span, RELATIVE_TIME_TO_FIRST_TOKEN, first_token_time, use_root_span=True)
             self._buffer["content"] += text
+        # Gemini streams each function call whole, in one chunk.
+        if isinstance(function_calls := getattr(chunk, "function_calls", None), list):
+            self._buffer.setdefault("function_calls", []).extend(function_calls)
         self._span.add_event("llm.content.completion.chunk")
 
     def _finalize_span(self) -> None:
@@ -381,6 +384,9 @@ class AsyncStreamingWrapper:
                 record_span_timing(self._span, TIME_TO_FIRST_TOKEN, first_token_time, record_event_timestamp=True)
                 record_span_timing(self._span, RELATIVE_TIME_TO_FIRST_TOKEN, first_token_time, use_root_span=True)
             self._buffer["content"] += text
+        # Gemini streams each function call whole, in one chunk.
+        if isinstance(function_calls := getattr(chunk, "function_calls", None), list):
+            self._buffer.setdefault("function_calls", []).extend(function_calls)
         self._span.add_event("llm.content.completion.chunk")
 
     def _finalize_span(self) -> None:

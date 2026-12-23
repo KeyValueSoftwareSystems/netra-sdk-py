@@ -270,24 +270,28 @@ class _LlmStreamOutputMixin:
         """
         output_str = None
         self._netra_output = ""
+        entries: List[Dict[str, Any]] = []
         if self._content_chunks:
             content = "".join(self._content_chunks)
-            output_str = build_messages([{"role": "assistant", "content": content}])
+            entries.append({"role": "assistant", "content": content})
             self._netra_output = content
-        elif self._tool_calls:
+        # A reply can stream text and tool calls together, so the calls are recorded after the text.
+        if self._tool_calls:
             try:
                 tc_serialized = serialize_value(_merge_streamed_tool_calls(self._tool_calls), clean=True)
                 if tc_serialized:
                     try:
-                        entries = tool_call_entries(json.loads(tc_serialized))
+                        entries.extend(tool_call_entries(json.loads(tc_serialized)))
                     except (json.JSONDecodeError, ValueError):
-                        entries = [{"role": "assistant", "content": tc_serialized}]
-                    output_str = build_messages(entries)
-                    self._netra_output = tc_serialized
+                        entries.append({"role": "assistant", "content": tc_serialized})
+                    if not self._content_chunks:
+                        self._netra_output = tc_serialized
             except Exception as e:
                 logger.debug(
                     "netra.instrumentation.libraries.agno: failed to serialize tool_calls for LLM output: %s", e
                 )
+        if entries:
+            output_str = build_messages(entries)
         elif self._last_response is not None:
             output_str = format_response_as_output(self._last_response)
             self._netra_output = output_str if output_str else ""

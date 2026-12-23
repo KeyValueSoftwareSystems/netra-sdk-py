@@ -22,7 +22,7 @@ from netra.instrumentation.libraries.openai.utils import (
     _items_entry,
     _join_json_array,
 )
-from netra.instrumentation.message_builder import build_messages, content_text
+from netra.instrumentation.message_builder import build_messages, content_text, tool_call_entry, tool_result_entry
 from netra.instrumentation.span_utils import should_send_prompts
 from netra.netra_logger import get_logger
 
@@ -80,22 +80,23 @@ def set_request_attributes(span: Any, args: Tuple[Any, ...], kwargs: Dict[str, A
         for content in content_list:
             role = getattr(content, "role", None) or "user"
             text = None
+            parts: List[Any] = []
 
             if hasattr(content, "parts"):
-                text = next((part.text for part in content.parts if hasattr(part, "text") and part.text), None)
+                parts = content.parts or []
+                text = next((part.text for part in parts if getattr(part, "text", None)), None)
             elif hasattr(content, "text"):
+                # A bare ``Part``: its text, or the function call or result it carries.
+                parts = [content]
                 text = content.text
                 role = "user"
-            elif hasattr(content, "function_call"):
-                fc = content.function_call
-                text = f"Function Call: {fc.name}, Args: {fc.args}"
-                role = "model"
             else:
                 text = content_text(content)
                 role = "user"
 
             if text:
                 entries.append({"role": role, "content": text})
+            entries.extend(_function_part_entries(parts))
 
         if entries:
             span.set_attribute("input", build_messages(entries))
@@ -134,8 +135,12 @@ def set_response_attributes(span: Any, response: Any) -> None:
             return
 
         if isinstance(response, dict):
+            stream_entries = []
             if isinstance(text := response.get("content"), str) and text:
-                span.set_attribute("output", build_messages([{"role": "assistant", "content": text}]))
+                stream_entries.append({"role": "assistant", "content": text})
+            stream_entries.extend(_function_call_entries(response.get("function_calls")))
+            if stream_entries:
+                span.set_attribute("output", build_messages(stream_entries))
                 return
 
         candidates = getattr(response, "candidates", None)
@@ -152,8 +157,39 @@ def set_response_attributes(span: Any, response: Any) -> None:
                     if isinstance(text := getattr(part, "text", None), str):
                         entries.append({"role": "assistant", "content": text})
                         break
+                entries.extend(_function_part_entries(parts))
             if entries:
                 span.set_attribute("output", build_messages(entries))
+
+
+def _function_call_entries(function_calls: Any) -> List[Dict[str, Any]]:
+    """Build one tool-call entry per Gemini ``FunctionCall``.
+
+    A call to a tool without parameters can come without ``args``; it is recorded as ``{}``
+    so the entry still reads as a tool call.
+    """
+    if not isinstance(function_calls, list):
+        return []
+    return [
+        tool_call_entry(
+            getattr(call, "name", None) or "", _to_plain(getattr(call, "args", None)) or {}, getattr(call, "id", None)
+        )
+        for call in function_calls
+        if call is not None
+    ]
+
+
+def _function_part_entries(parts: Any) -> List[Dict[str, Any]]:
+    """Build tool-call and tool-result entries from the ``function_call`` / ``function_response`` parts."""
+    if not isinstance(parts, list):
+        return []
+    entries: List[Dict[str, Any]] = []
+    for part in parts:
+        if (call := getattr(part, "function_call", None)) is not None:
+            entries.extend(_function_call_entries([call]))
+        if (result := getattr(part, "function_response", None)) is not None:
+            entries.append(tool_result_entry(_to_plain(getattr(result, "response", None)), getattr(result, "id", None)))
+    return entries
 
 
 def _extract_usage_metadata(response: Any) -> Any:

@@ -29,6 +29,7 @@ from netra.instrumentation.message_builder import (
     content_text,
     merge_tool_call_deltas,
     ordered_tool_calls,
+    set_finish_reason,
     tool_call_entries,
 )
 from netra.netra_logger import get_logger
@@ -149,10 +150,9 @@ def _set_response_attributes(span: Any, llm_request_type: LLMRequestTypeValues, 
     if llm_request_type == LLMRequestTypeValues.EMBEDDING:
         return
 
+    choices = getattr(response, "choices", None) or (response.get("choices", []) if hasattr(response, "get") else [])
+    set_finish_reason(span, choices)
     if should_send_prompts():
-        choices = getattr(response, "choices", None) or (
-            response.get("choices", []) if hasattr(response, "get") else []
-        )
         entries = []
         for choice in choices:
             if hasattr(choice, "finish_reason"):

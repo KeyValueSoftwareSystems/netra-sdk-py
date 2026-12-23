@@ -218,3 +218,40 @@ def test_list_input_items_are_json_not_python_repr():
         {"role": "user", "content": "Hi"},
         {"role": "user", "content": '["a", "b"]'},
     ]
+
+
+def test_input_assistant_text_and_tool_calls_are_both_kept():
+    """An assistant message with text and tool calls records the text, then one entry per call."""
+    messages = [SimpleNamespace(role="assistant", content="Let me check", tool_calls=TOOL_CALLS)]
+
+    assert json.loads(format_messages_as_input(messages)) == [
+        {"role": "assistant", "content": "Let me check"},
+        *TOOL_CALL_ENTRIES,
+    ]
+
+
+def test_output_text_and_tool_calls_are_both_kept():
+    """A response with text and tool calls records the text, then one entry per call."""
+    response = SimpleNamespace(content="Let me check", tool_calls=TOOL_CALLS)
+
+    assert json.loads(format_response_as_output(response)) == [
+        {"role": "assistant", "content": "Let me check"},
+        *TOOL_CALL_ENTRIES,
+    ]
+
+
+def test_llm_stream_keeps_text_and_tool_calls(exporter):
+    """A stream that sends text and tool calls records both, and hands only the text to root-output capture."""
+    span = exporter.tracer.start_span("gpt-4o")
+    stream = agno_wrappers.LlmSpanStreamingWrapper(span=span, response=iter([]))
+    stream._content_chunks = ["Let me ", "check"]
+    stream._tool_calls = TOOL_CALLS
+
+    stream._finalize()
+
+    (span,) = exporter.get_finished_spans()
+    assert json.loads(span.attributes["output"]) == [
+        {"role": "assistant", "content": "Let me check"},
+        *TOOL_CALL_ENTRIES,
+    ]
+    assert stream._netra_output == "Let me check"

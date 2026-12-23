@@ -732,18 +732,17 @@ def format_messages_as_input(messages: Any) -> Optional[str]:
                 content = _normalize(raw, clean=False)
             except Exception:
                 content = _safe_str(raw)
-        if not content and str(role) == "assistant":
-            tool_calls = getattr(msg, "tool_calls", None)
-            if tool_calls:
-                try:
-                    msg_list.extend(tool_call_entries(_normalize(tool_calls, clean=True)))
-                    continue
-                except Exception as e:
-                    logger.debug(
-                        "netra.instrumentation.libraries.agno: failed to normalize tool_calls in message: %s", e
-                    )
+        # An assistant reply can hold text and tool calls together ("Let me check the weather" + a call).
+        call_entries: List[Dict[str, Any]] = []
+        if str(role) == "assistant" and (tool_calls := getattr(msg, "tool_calls", None)):
+            try:
+                call_entries = tool_call_entries(_normalize(tool_calls, clean=True))
+            except Exception as e:
+                logger.debug("netra.instrumentation.libraries.agno: failed to normalize tool_calls in message: %s", e)
 
-        msg_list.append({"role": str(role), "content": content})
+        if content or not call_entries:
+            msg_list.append({"role": str(role), "content": content})
+        msg_list.extend(call_entries)
 
     if not msg_list:
         return None
@@ -782,19 +781,22 @@ def format_response_as_output(response: Any) -> Optional[str]:
     if content is None and isinstance(response, str):
         content = response
 
-    if content is None:
-        tool_calls = _safe_getattr(response, "tool_calls")
-        if tool_calls:
-            try:
-                return build_messages(tool_call_entries(_normalize(tool_calls, clean=True)))
-            except Exception as e:
-                logger.debug("netra.instrumentation.libraries.agno: failed to serialize tool_calls as output: %s", e)
+    entries: List[Dict[str, Any]] = []
+    if content is not None:
+        entries.append({"role": "assistant", "content": content})
 
-    if content is None:
+    # A reply can hold text and tool calls together, so the calls are recorded after the text.
+    if tool_calls := _safe_getattr(response, "tool_calls"):
+        try:
+            entries.extend(tool_call_entries(_normalize(tool_calls, clean=True)))
+        except Exception as e:
+            logger.debug("netra.instrumentation.libraries.agno: failed to serialize tool_calls as output: %s", e)
+
+    if not entries:
         return None
 
     try:
-        return build_messages([{"role": "assistant", "content": content}])
+        return build_messages(entries)
     except Exception as e:
         logger.debug("netra.instrumentation.libraries.agno: failed to format response as output: %s", e)
         return None
