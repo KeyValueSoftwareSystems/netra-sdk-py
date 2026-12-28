@@ -59,15 +59,16 @@ class Evaluation:
         tags: Optional[List[str]] = None,
     ) -> Any:
         """
-        Create an empty dataset and return its id on success, else None.
+        Create an empty dataset.
 
         Args:
             name: The name of the dataset.
-            tags: Optional list of tags to associate with the dataset.
+            dataset_type: The type of the dataset, either "text" or "image". Defaults to "text".
             turn_type: The turn type of the dataset, either "single" or "multi". Defaults to "single".
+            tags: Optional list of tags to associate with the dataset.
 
         Returns:
-            A backend JSON response containing dataset info (id, name, tags, etc.) on success,
+            A CreateDatasetResponse describing the new dataset (its id is in `.id`), or None on failure.
         """
         if not name:
             logger.notice(
@@ -107,13 +108,15 @@ class Evaluation:
             item: The dataset item to add.
 
         Returns:
-            A backend JSON response containing dataset item info (id, input, expected_output, etc.) on success
+            An AddDatasetItemResponse describing the new item (its id is in `.id`), or None on failure.
         """
 
         if not item.input:
             logger.notice("netra.evaluation: Skipping dataset item without required 'input'", level=NoticeLevel.ERROR)
             return None
         response = self._client.add_dataset_item(dataset_id=dataset_id, item=item)
+        if not response:
+            return None
 
         return AddDatasetItemResponse(
             dataset_id=response.get("datasetId", ""),
@@ -179,7 +182,8 @@ class Evaluation:
             dataset_id: The id of the dataset to retrieve.
 
         Returns:
-            A backend JSON response containing dataset info (id, input, expected_output etc.) on success,
+            A GetDatasetItemsResponse containing the dataset's items, or None on failure or if
+            the dataset has no items.
         """
         if not dataset_id:
             logger.notice("netra.evaluation: Failed to get dataset: dataset id is required", level=NoticeLevel.ERROR)
@@ -189,6 +193,9 @@ class Evaluation:
             return None
         dataset_items: List[DatasetItem] = []
         for item in response:
+            if not isinstance(item, dict):
+                logger.notice("netra.evaluation: Skipping dataset item (no id): not an object")
+                continue
             item_id = item.get("id")
             item_input = item.get("input")
             item_dataset_id = item.get("datasetId")
