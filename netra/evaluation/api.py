@@ -193,6 +193,9 @@ class Evaluation:
             return None
         dataset_items: List[DatasetItem] = []
         for item in response:
+            if not isinstance(item, dict):
+                logger.notice("netra.evaluation: Skipping dataset item (no id): not an object")
+                continue
             item_id = item.get("id")
             item_input = item.get("input")
             item_dataset_id = item.get("datasetId")

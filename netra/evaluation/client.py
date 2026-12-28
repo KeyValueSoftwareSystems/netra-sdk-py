@@ -141,9 +141,14 @@ class EvaluationHttpClient:
             response = self._client.post(url, json=payload)
             response.raise_for_status()
             data = response.json()
-            if isinstance(data, dict) and "data" in data:
-                logger.info("netra.evaluation: Dataset created successfully")
-                return data.get("data", {})
+            created_dataset = data.get("data") if isinstance(data, dict) else None
+            if not isinstance(created_dataset, dict) or not created_dataset:
+                logger.notice(
+                    "netra.evaluation: Failed to create dataset: response has no dataset data", level=NoticeLevel.ERROR
+                )
+                return None
+            logger.info("netra.evaluation: Dataset created successfully")
+            return created_dataset
         except Exception as exc:
             logger.notice(
                 "netra.evaluation: Failed to create dataset: %s",
@@ -257,9 +262,16 @@ class EvaluationHttpClient:
             response = self._client.get(url)
             response.raise_for_status()
             data = response.json()
-            if isinstance(data, dict) and "data" in data:
-                logger.info("netra.evaluation: Dataset fetched successfully")
-                return data.get("data", [])
+            items = data.get("data") if isinstance(data, dict) else None
+            if not isinstance(items, list):
+                logger.notice(
+                    "netra.evaluation: Failed to fetch dataset '%s': response has no item list",
+                    dataset_id,
+                    level=NoticeLevel.ERROR,
+                )
+                return None
+            logger.info("netra.evaluation: Dataset fetched successfully")
+            return items
         except Exception as exc:
             logger.notice(
                 "netra.evaluation: Failed to fetch dataset '%s': %s",

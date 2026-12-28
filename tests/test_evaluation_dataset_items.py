@@ -14,6 +14,7 @@ from netra.evaluation.models import DatasetItem, DatasetRecord, GetDatasetItemsR
 from netra.evaluation.utils import build_item_payload
 from netra.netra_logger import NOTICE_LOGGER_NAME
 
+CLIENT_LOGGER_NAME = "netra.evaluation.client"
 CREATED_DATASET = {
     "id": "dataset-1",
     "name": "Refunds",
@@ -204,6 +205,10 @@ def _error_notices(caplog: pytest.LogCaptureFixture) -> List[str]:
     return [r.getMessage() for r in caplog.records if r.name == NOTICE_LOGGER_NAME and r.levelno == logging.ERROR]
 
 
+def _client_info_logs(caplog: pytest.LogCaptureFixture) -> List[str]:
+    return [r.getMessage() for r in caplog.records if r.name == CLIENT_LOGGER_NAME and r.levelno == logging.INFO]
+
+
 def _server_error(_request: httpx.Request) -> httpx.Response:
     return httpx.Response(500, json={"error": {"message": "database unavailable"}})
 
@@ -227,6 +232,15 @@ BODIES_WITHOUT_DATA = [
     pytest.param({"data": {}}, id="empty_data"),
     pytest.param({"data": []}, id="empty_list_data"),
     pytest.param({"data": "created"}, id="non_object_data"),
+    pytest.param([], id="non_object_body"),
+]
+BODIES_WITHOUT_ITEM_LIST = [
+    pytest.param({"success": True}, id="missing_data"),
+    pytest.param({"data": None}, id="null_data"),
+    pytest.param({"data": {}}, id="empty_object_data"),
+    pytest.param({"data": {"input": "secret prompt text"}}, id="object_data"),
+    pytest.param({"data": "secret prompt text"}, id="string_data"),
+    pytest.param({"data": 5}, id="number_data"),
     pytest.param([], id="non_object_body"),
 ]
 
@@ -258,6 +272,19 @@ class TestCreateDatasetResult:
     ) -> None:
         assert _evaluation_with_backend(handler).create_dataset("Refunds") is None
         assert _error_notices(caplog) == [f"netra.evaluation: Failed to create dataset: {reason}"]
+
+    @pytest.mark.parametrize("body", BODIES_WITHOUT_DATA)
+    def test_response_without_data_returns_none_and_is_logged(
+        self, body: Any, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        evaluation = _evaluation_with_backend(lambda _request: httpx.Response(201, json=body))
+
+        with caplog.at_level(logging.INFO, logger=CLIENT_LOGGER_NAME):
+            result = evaluation.create_dataset("Refunds")
+
+        assert result is None
+        assert _error_notices(caplog) == ["netra.evaluation: Failed to create dataset: response has no dataset data"]
+        assert _client_info_logs(caplog) == []  # The client logs success at INFO.
 
 
 class TestAddDatasetItemResult:
@@ -301,12 +328,14 @@ class TestAddDatasetItemResult:
     ) -> None:
         evaluation = _evaluation_with_backend(lambda _request: httpx.Response(201, json=body))
 
-        result = evaluation.add_dataset_item("dataset-1", DatasetItem(input="hi"))
+        with caplog.at_level(logging.INFO, logger=CLIENT_LOGGER_NAME):
+            result = evaluation.add_dataset_item("dataset-1", DatasetItem(input="hi"))
 
         assert result is None
         assert _error_notices(caplog) == [
             "netra.evaluation: Failed to add item to dataset 'dataset-1': response has no item data"
         ]
+        assert _client_info_logs(caplog) == []
 
     def test_uninitialised_client_returns_none_and_is_logged(
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
@@ -326,4 +355,37 @@ class TestGetDatasetResult:
         assert _uninitialised_evaluation(monkeypatch).get_dataset("dataset-1") is None
         assert _error_notices(caplog) == [
             "netra.evaluation: Evaluation client is not initialized; cannot fetch dataset"
+        ]
+
+    @pytest.mark.parametrize("body", BODIES_WITHOUT_ITEM_LIST)
+    def test_response_without_item_list_returns_none_and_is_logged(
+        self, body: Any, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        evaluation = _evaluation_with_backend(lambda _request: httpx.Response(200, json=body))
+
+        with caplog.at_level(logging.INFO, logger=CLIENT_LOGGER_NAME):
+            result = evaluation.get_dataset("dataset-1")
+
+        assert result is None
+        assert _error_notices(caplog) == [
+            "netra.evaluation: Failed to fetch dataset 'dataset-1': response has no item list"
+        ]
+        assert _client_info_logs(caplog) == []
+
+    def test_empty_dataset_returns_none_without_logging_a_failure(self, caplog: pytest.LogCaptureFixture) -> None:
+        evaluation = _evaluation_with_backend(lambda _request: httpx.Response(200, json={"data": []}))
+
+        assert evaluation.get_dataset("dataset-1") is None
+        assert [r for r in caplog.records if r.name == NOTICE_LOGGER_NAME] == []
+
+    def test_items_that_are_not_objects_are_skipped_and_logged(self, caplog: pytest.LogCaptureFixture) -> None:
+        items = [None, CREATED_ITEM, "secret prompt text", {**CREATED_ITEM, "id": "item-2"}]
+        evaluation = _evaluation_with_backend(lambda _request: httpx.Response(200, json={"data": items}))
+
+        result = evaluation.get_dataset("dataset-1")
+
+        assert [record.id for record in result.items] == ["item-1", "item-2"]
+        assert [r.getMessage() for r in caplog.records if r.name == NOTICE_LOGGER_NAME] == [
+            "netra.evaluation: Skipping dataset item (no id): not an object",
+            "netra.evaluation: Skipping dataset item (no id): not an object",
         ]
