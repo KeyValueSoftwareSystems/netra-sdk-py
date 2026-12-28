@@ -161,14 +161,14 @@ class EvaluationHttpClient:
             item_payload: The dataset item to add.
 
         Returns:
-            A backend JSON response on success or {"success": False} on error.
+            The created item's fields on success, or None on failure.
         """
         if not self._client:
             logger.notice(
                 "netra.evaluation: Evaluation client is not initialized; cannot add item to dataset",
                 level=NoticeLevel.ERROR,
             )
-            return {"success": False}
+            return None
         response: Optional[httpx.Response] = None
         try:
             url = f"/evaluations/dataset/{dataset_id}/items"
@@ -182,9 +182,16 @@ class EvaluationHttpClient:
             response = self._client.post(url, json=item_payload)
             response.raise_for_status()
             data = response.json()
-            if isinstance(data, dict) and "data" in data:
-                logger.info("netra.evaluation: Dataset item added successfully")
-                return data.get("data", {})
+            created_item = data.get("data") if isinstance(data, dict) else None
+            if not isinstance(created_item, dict) or not created_item:
+                logger.notice(
+                    "netra.evaluation: Failed to add item to dataset '%s': response has no item data",
+                    dataset_id,
+                    level=NoticeLevel.ERROR,
+                )
+                return None
+            logger.info("netra.evaluation: Dataset item added successfully")
+            return created_item
         except Exception as exc:
             logger.notice(
                 "netra.evaluation: Failed to add item to dataset '%s': %s",
@@ -237,13 +244,13 @@ class EvaluationHttpClient:
             dataset_id: The id of the dataset to fetch.
 
         Returns:
-            A list of dataset items.
+            A list of dataset items on success, or None on failure.
         """
         if not self._client:
             logger.notice(
                 "netra.evaluation: Evaluation client is not initialized; cannot fetch dataset", level=NoticeLevel.ERROR
             )
-            return {"success": False}
+            return None
         response: Optional[httpx.Response] = None
         try:
             url = f"/evaluations/dataset/{dataset_id}"
