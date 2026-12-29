@@ -7,7 +7,12 @@ from opentelemetry import context as otel_context
 from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor
 
 from netra.config import Config, get_attribute_max_len
-from netra.instrumentation.http.headers import REDACTED, get_sensitive_headers, is_sensitive_header
+from netra.instrumentation.http.headers import (
+    REDACTED,
+    get_sensitive_headers,
+    is_sensitive_header,
+    redact_header_value,
+)
 from netra.instrumentation.http.url import redact_query_secrets, redact_url_secrets
 from netra.instrumentation.instruments import InstrumentSet, instrumentation_name_for_scope
 from netra.netra_logger import get_logger
@@ -83,7 +88,9 @@ def _redact_attribute(key: str, value: Any, sensitive_headers: FrozenSet[str]) -
     """Return *value* with credentials removed; an equal value when there is nothing to redact."""
     header = _header_name(key)
     if header is not None:
-        return (REDACTED,) if is_sensitive_header(header, sensitive_headers) else value
+        if is_sensitive_header(header, sensitive_headers):
+            return (REDACTED,)
+        return _redact_text(value, lambda text: redact_header_value(header, text, sensitive_headers))
     if key in _REDACTED_URL_ATTRIBUTE_KEYS:
         return _redact_text(value, redact_url_secrets)
     if key in _REDACTED_QUERY_ATTRIBUTE_KEYS:

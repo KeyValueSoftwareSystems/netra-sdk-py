@@ -23,6 +23,8 @@ REDACTED_VALUE = "REDACTED"
 # the rest of the URL is left as it was.
 _USERINFO = re.compile(r"^([^/?#]*//)[^/?#]*@")
 
+_PARAMETER_START = re.compile(r"[?#]")
+
 
 def is_sensitive_query_param(name: str, sensitive: FrozenSet[str]) -> bool:
     """Return whether a query parameter's value must be redacted, by the same rule as headers.
@@ -38,7 +40,8 @@ def redact_query_secrets(params: str) -> str:
     """Redact sensitive values in an ``&``-separated ``name=value`` string.
 
     Args:
-        params: A query string or fragment. A leading ``?`` is allowed.
+        params: A query string or fragment, which may hold a route or a leading ``?``
+            before its parameters.
 
     Returns:
         The same string with sensitive values replaced by :data:`REDACTED_VALUE`;
@@ -50,10 +53,16 @@ def redact_query_secrets(params: str) -> str:
     parts = params.split("&")
     changed = False
     for index, part in enumerate(parts):
-        name, _, value = part.partition("=")
-        if value and is_sensitive_query_param(name.lstrip("?"), sensitive):
-            parts[index] = f"{name}={REDACTED_VALUE}"
-            changed = True
+        # A second ``?`` or ``#`` starts another parameter (``x=1?code=...``, ``#/route?code=...``).
+        # Everything after the first secret name in the part is redacted: its value may contain them too.
+        start = 0
+        for piece in _PARAMETER_START.split(part):
+            name, _, value = piece.partition("=")
+            if value and is_sensitive_query_param(name, sensitive):
+                parts[index] = f"{part[:start]}{name}={REDACTED_VALUE}"
+                changed = True
+                break
+            start += len(piece) + 1
     return "&".join(parts) if changed else params
 
 

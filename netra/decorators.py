@@ -2,6 +2,7 @@ import asyncio
 import functools
 import inspect
 import json
+import weakref
 from contextlib import contextmanager
 from typing import (
     Any,
@@ -27,6 +28,7 @@ try:
 except Exception:  # pragma: no cover - starlette may not be installed in some environments
     StreamingResponse = None
 
+from opentelemetry import baggage
 from opentelemetry import context as otel_context
 from opentelemetry import trace
 from opentelemetry.trace import Status, StatusCode
@@ -237,26 +239,35 @@ def _record_failure(span: trace.Span, exc: BaseException) -> None:
             return
         if isinstance(exc, SystemExit) and exc.code in (0, None):
             return
-        span.set_attribute(f"{Config.LIBRARY_NAME}.entity.error", str(exc))
-        span.record_exception(exc)
-        span.set_status(Status(StatusCode.ERROR, f"{type(exc).__name__}: {exc}"))
+        message = _exception_message(exc)
+        span.set_status(Status(StatusCode.ERROR, f"{type(exc).__name__}: {message}"))
+        span.set_attribute(f"{Config.LIBRARY_NAME}.entity.error", message)
+        _add_exception_event(span, exc, message)
     except Exception:
         logger.debug("Failed to record exception on span", exc_info=True)
 
 
-def _end_span(span: trace.Span, span_name: str) -> None:
+def _exception_message(exc: BaseException) -> str:
+    """Return ``str(exc)``, or a placeholder when the exception's own ``__str__`` raises."""
+    try:
+        return str(exc)
+    except Exception:
+        return "<exception str() failed>"
+
+
+def _add_exception_event(span: trace.Span, exc: BaseException, message: str) -> None:
     """
-    End the span and remove it from the SessionManager registry.
+    Add the standard ``exception`` event, also for an exception that can't be converted to text.
 
     Args:
-        span: The span to end.
-        span_name: The name the span was registered under.
+        span: The span to annotate.
+        exc: The exception to record.
+        message: The text to record when ``record_exception`` fails on ``str(exc)``.
     """
-    span.end()
     try:
-        SessionManager.unregister_span(span_name, span)
+        span.record_exception(exc)
     except Exception:
-        logger.exception("Failed to unregister span '%s' from SessionManager", span_name)
+        span.add_event("exception", {"exception.type": type(exc).__qualname__, "exception.message": message})
 
 
 def _finalize_span(span: trace.Span, span_name: str, entity_type: str, entity_token: Optional[object]) -> None:
@@ -272,7 +283,24 @@ def _finalize_span(span: trace.Span, span_name: str, entity_type: str, entity_to
         entity_type: The entity type pushed for this span.
         entity_token: Detach token from the matching ``push_entity`` call.
     """
-    _end_span(span, span_name)
+    span.end()
+    _release_session_state(span, span_name, entity_type, entity_token)
+
+
+def _release_session_state(span: trace.Span, span_name: str, entity_type: str, entity_token: Optional[object]) -> None:
+    """
+    Remove the span and its entity frame from the caller's SessionManager state.
+
+    Args:
+        span: The registered span.
+        span_name: The name the span was registered under.
+        entity_type: The entity type pushed for this span.
+        entity_token: Detach token from the matching ``push_entity`` call.
+    """
+    try:
+        SessionManager.unregister_span(span_name, span)
+    except Exception:
+        logger.exception("Failed to unregister span '%s' from SessionManager", span_name)
     SessionManager.pop_entity(entity_type, entity_token)
 
 
@@ -322,97 +350,207 @@ def _is_sync_generator(obj: Any) -> bool:
 
 class _IterationContext:
     """
-    The OpenTelemetry context of a decorated generator or stream body.
+    The tracing state of a decorated generator or stream body.
 
-    It is current only while the body produces an item, and the consumer gets its own
-    context back at every ``yield``. An async generator that is abandoned (a plain
-    ``break``) is closed later from another task, which cannot restore the consumer's
-    context, so a span left current across the ``yield`` would become the parent of
-    everything the consumer traces afterwards.
+    It is current only while the body runs, and the reader gets its own state back at every
+    ``yield``. So what the body sets or opens (a session id, a span) lasts from one item to
+    the next without reaching the reader, and a reader that stops early is left with nothing
+    to clean up. That matters for async generators: an abandoned one is closed from another
+    task, which can't undo changes made in the reader's.
+
+    Session, user and tenant ids and custom attributes also flow in from the reader, because
+    applications often set them after creating the generator. The rule for each id is that
+    **the last change wins**: a value the reader changed since the previous item replaces the
+    body's, and otherwise the body keeps its own. An id that is merely missing when the first
+    item is read doesn't count as a change, because a streaming response is often read in a
+    task that never had it.
     """
 
-    def __init__(self, span: trace.Span, entity_type: str, entity_token: Optional[object]) -> None:
+    def __init__(self, context: otel_context.Context) -> None:
         """
-        Capture the current context with ``span`` as its current span.
-
-        The entity frame pushed for ``span`` moves into the captured context, so it is
-        removed from the caller's.
+        Capture the state the body starts from.
 
         Args:
-            span: The span of the decorated function.
-            entity_type: The entity type pushed for the span.
-            entity_token: Token from the matching ``push_entity`` call.
+            context: The OpenTelemetry context for the first item. Its current span is the
+                parent of what the body traces.
         """
-        self._context = trace.set_span_in_context(span)
-        SessionManager.pop_entity(entity_type, entity_token)
+        self.is_started = False
+        self._context = context
+        self._registry = SessionManager.get_span_registry()
+        self._reader_baggage = baggage.get_all()
 
     @contextmanager
     def active(self) -> Iterator[None]:
-        """Make the context current, and keep what the body changed in it for the next item."""
+        """Make the state current, and keep what the body changed in it for the next item."""
+        reader_registry = SessionManager.get_span_registry()
+        self._apply_reader_changes()
+        self.is_started = True
         token = otel_context.attach(self._context)
+        SessionManager.set_span_registry(self._registry)
         try:
             yield
         finally:
             self._context = otel_context.get_current()
+            self._registry = SessionManager.get_span_registry()
             otel_context.detach(token)
+            SessionManager.set_span_registry(reader_registry)
+
+    def _apply_reader_changes(self) -> None:
+        """Copy the baggage the reader changed since the previous item into the body's context."""
+        previous, current = self._reader_baggage, baggage.get_all()
+        if current == previous:
+            return
+        for name, value in current.items():
+            if previous.get(name) != value:
+                self._context = baggage.set_baggage(name, value, self._context)
+        if self.is_started:
+            for name in previous.keys() - current.keys():
+                self._context = baggage.remove_baggage(name, self._context)
+        self._reader_baggage = current
+
+
+def _trace_iteration(
+    span: trace.Span, iterable: Any, span_name: str, entity_type: str, entity_token: Optional[object]
+) -> Any:
+    """
+    Wrap a generator or stream body returned by a decorated function, whose span has already started.
+
+    Args:
+        span: The span of the decorated function. Ends when the iteration does.
+        iterable: The sync or async iterable to wrap.
+        span_name: The name the span was registered under.
+        entity_type: The entity type pushed for the span.
+        entity_token: Token from the matching ``push_entity`` call.
+
+    Returns:
+        A generator of the same kind as ``iterable``.
+    """
+    context = _IterationContext(trace.set_span_in_context(span))
+    _release_session_state(span, span_name, entity_type, entity_token)
+
+    iterate = _aiterate_with_span if hasattr(iterable, "__aiter__") else _iterate_with_span
+    traced = iterate(iterable, context, lambda: span)
+    # Python runs none of a generator that is never iterated, not even its ``finally``.
+    weakref.finalize(traced, _end_unread_span, span, context)
+    return traced
+
+
+def _end_unread_span(span: trace.Span, context: _IterationContext) -> None:
+    """
+    End the span of a generator that was discarded before its first item.
+
+    Args:
+        span: The span to end.
+        context: The state of the iteration, which ends the span itself once started.
+    """
+    if context.is_started:
+        return
+    _record_failure(span, GeneratorExit())
+    span.end()
 
 
 def _iterate_with_span(
-    span: trace.Span, iterable: Iterable[Any], span_name: str, context: _IterationContext
-) -> Generator[Any, None, None]:
+    iterable: Iterable[Any], context: _IterationContext, get_span: Callable[[], trace.Span]
+) -> Generator[Any, Any, Any]:
     """
-    Yield the items of ``iterable`` and end ``span`` when the iteration ends, however it ends.
+    Behave like ``iterable`` and end its span when the iteration ends, however it ends.
+
+    Equivalent to ``return (yield from iterable)`` with the body running in ``context``:
+    values and exceptions sent in reach the body, and stopping early closes it. The body is
+    closed before the span ends, so that spans it holds open end first, inside ``context``.
 
     Args:
-        span: The span covering the iteration.
         iterable: The generator or stream body to iterate.
-        span_name: The name the span was registered under.
-        context: The context to produce each item in.
+        context: The state to run the body in.
+        get_span: Returns the span covering the iteration, starting it if needed. Called once,
+            in ``context``, when the first item is requested.
     """
+    with context.active():
+        span = get_span()
+    del get_span  # it holds the call's arguments
     try:
         with context.active():
             iterator = iter(iterable)
+        next_item: Callable[[], Any] = functools.partial(next, iterator)
+        resume = next_item
         while True:
             with context.active():
                 try:
-                    item = next(iterator)
-                except StopIteration:
-                    break
-            yield item
+                    item = resume()
+                except StopIteration as stop:
+                    return stop.value
+                finally:
+                    resume = next_item
+            try:
+                sent = yield item
+            except GeneratorExit:
+                if hasattr(iterator, "close"):
+                    with context.active():
+                        iterator.close()
+                raise
+            except BaseException as e:
+                if not hasattr(iterator, "throw"):
+                    raise
+                resume = functools.partial(iterator.throw, e)
+            else:
+                if sent is not None:
+                    resume = functools.partial(cast(Generator[Any, Any, Any], iterator).send, sent)
     except BaseException as e:
         _record_failure(span, e)
         raise
     finally:
-        _end_span(span, span_name)
+        span.end()
 
 
 async def _aiterate_with_span(
-    span: trace.Span, iterable: AsyncIterable[Any], span_name: str, context: _IterationContext
-) -> AsyncGenerator[Any, None]:
+    iterable: AsyncIterable[Any], context: _IterationContext, get_span: Callable[[], trace.Span]
+) -> AsyncGenerator[Any, Any]:
     """
     Async version of :func:`_iterate_with_span`.
 
     Args:
-        span: The span covering the iteration.
         iterable: The async generator or stream body to iterate.
-        span_name: The name the span was registered under.
-        context: The context to produce each item in.
+        context: The state to run the body in.
+        get_span: Returns the span covering the iteration, starting it if needed. Called once,
+            in ``context``, when the first item is requested.
     """
+    with context.active():
+        span = get_span()
+    del get_span  # it holds the call's arguments
     try:
         with context.active():
             iterator = aiter(iterable)
+        next_item: Callable[[], Awaitable[Any]] = functools.partial(anext, iterator)
+        resume = next_item
         while True:
             with context.active():
                 try:
-                    item = await anext(iterator)
+                    item = await resume()
                 except StopAsyncIteration:
-                    break
-            yield item
+                    return
+                finally:
+                    resume = next_item
+            try:
+                sent = yield item
+            except GeneratorExit:
+                # ``ag_running``: at loop shutdown asyncio closes every generator at once, and
+                # may already be closing this one.
+                if hasattr(iterator, "aclose") and not getattr(iterator, "ag_running", False):
+                    with context.active():
+                        await iterator.aclose()
+                raise
+            except BaseException as e:
+                if not hasattr(iterator, "athrow"):
+                    raise
+                resume = functools.partial(iterator.athrow, e)
+            else:
+                if sent is not None:
+                    resume = functools.partial(cast(AsyncGenerator[Any, Any], iterator).asend, sent)
     except BaseException as e:
         _record_failure(span, e)
         raise
     finally:
-        _end_span(span, span_name)
+        span.end()
 
 
 def _wrap_streaming_response_with_span(
@@ -439,12 +577,8 @@ def _wrap_streaming_response_with_span(
         body_iter = getattr(resp, "body_iterator", None)
         if body_iter is None:
             return resp
-        if inspect.isasyncgen(body_iter) or hasattr(body_iter, "__aiter__"):
-            context = _IterationContext(span, entity_type, entity_token)
-            resp.body_iterator = _aiterate_with_span(span, body_iter, span_name, context)
-        elif inspect.isgenerator(body_iter) or hasattr(body_iter, "__iter__"):
-            context = _IterationContext(span, entity_type, entity_token)
-            resp.body_iterator = _iterate_with_span(span, body_iter, span_name, context)
+        if hasattr(body_iter, "__aiter__") or hasattr(body_iter, "__iter__"):
+            resp.body_iterator = _trace_iteration(span, body_iter, span_name, entity_type, entity_token)
     except Exception:
         logger.exception("Failed to wrap StreamingResponse with span '%s'", span_name)
     return resp
@@ -470,7 +604,55 @@ def _create_function_wrapper(
     """
     module_name = func.__name__
     is_async = inspect.iscoroutinefunction(func)
+    is_generator_function = inspect.isgeneratorfunction(func) or inspect.isasyncgenfunction(func)
     span_name = name if name is not None else func.__name__
+
+    def start_entity_span() -> Tuple[trace.Span, Optional[object]]:
+        """Start and register the span of one call. Returns it with its ``pop_entity`` token."""
+        # Push entity before span starts so processors can capture it
+        entity_token = SessionManager.push_entity(entity_type, span_name)
+
+        tracer = trace.get_tracer(module_name)
+        span = tracer.start_span(span_name)
+        SessionManager.bind_span_to_entity(span, entity_type, entity_token)
+        # Set span type if provided
+        if as_type is not None:
+            try:
+                span.set_attribute("netra.span.type", as_type.value)
+            except Exception:
+                pass
+        # Register and activate span
+        try:
+            SessionManager.register_span(span_name, span)
+            SessionManager.set_current_span(span)
+        except Exception:
+            logger.exception("Failed to register span '%s' with SessionManager", span_name)
+        return span, entity_token
+
+    def call_generator_function(*args: Any, **kwargs: Any) -> Any:
+        """
+        Call a decorated generator function, starting its span when the first item is requested.
+
+        A generator that is never iterated runs none of its body, so it gets no span. The
+        span's parent is the span that is active now, not where the generator is read.
+        """
+        context = _IterationContext(otel_context.get_current())
+        try:
+            generator = func(*args, **kwargs)
+        except BaseException as e:  # wrong arguments; the body has not run
+            span, entity_token = start_entity_span()
+            _record_failure(span, e)
+            _finalize_span(span, span_name, entity_type, entity_token)
+            raise
+
+        def start_span() -> trace.Span:
+            span, _ = start_entity_span()
+            otel_context.attach(trace.set_span_in_context(span))
+            _add_span_attributes(span, func, args, kwargs, entity_type)
+            return span
+
+        iterate = _aiterate_with_span if _is_async_generator(generator) else _iterate_with_span
+        return iterate(cast(Any, generator), context, start_span)
 
     if is_async:
 
@@ -483,22 +665,7 @@ def _create_function_wrapper(
                 logger.notice("netra: Invalid span type: %s", as_type, level=NoticeLevel.ERROR)
                 return
 
-            # Push entity before span starts so processors can capture it
-            entity_token = SessionManager.push_entity(entity_type, span_name)
-
-            tracer = trace.get_tracer(module_name)
-            span = tracer.start_span(span_name)
-            SessionManager.bind_span_to_entity(span, entity_type, entity_token)
-            try:
-                span.set_attribute("netra.span.type", as_type.value)
-            except Exception:
-                pass
-            # Register and activate span
-            try:
-                SessionManager.register_span(span_name, span)
-                SessionManager.set_current_span(span)
-            except Exception:
-                logger.exception("Failed to register span '%s' with SessionManager", span_name)
+            span, entity_token = start_entity_span()
 
             # BaseException, not Exception: cancellation, Ctrl-C and sys.exit must
             # still end the span, or the whole trace is never exported. The
@@ -516,10 +683,8 @@ def _create_function_wrapper(
             # If result is streaming, defer span end to when stream completes
             if _is_streaming_response(result):
                 return _wrap_streaming_response_with_span(span, result, span_name, entity_type, entity_token)
-            if _is_async_generator(result):
-                return _aiterate_with_span(span, result, span_name, _IterationContext(span, entity_type, entity_token))
-            if _is_sync_generator(result):
-                return _iterate_with_span(span, result, span_name, _IterationContext(span, entity_type, entity_token))
+            if _is_async_generator(result) or _is_sync_generator(result):
+                return _trace_iteration(span, result, span_name, entity_type, entity_token)
 
             # Non-streaming: finalize now
             _add_output_attributes(span, result)
@@ -540,24 +705,10 @@ def _create_function_wrapper(
                 logger.notice("netra: Invalid span type: %s", as_type, level=NoticeLevel.ERROR)
                 return
 
-            # Push entity before span starts so processors can capture it
-            entity_token = SessionManager.push_entity(entity_type, span_name)
+            if is_generator_function:
+                return call_generator_function(*args, **kwargs)
 
-            tracer = trace.get_tracer(module_name)
-            span = tracer.start_span(span_name)
-            SessionManager.bind_span_to_entity(span, entity_type, entity_token)
-            # Set span type if provided
-            if as_type is not None:
-                try:
-                    span.set_attribute("netra.span.type", as_type.value)
-                except Exception:
-                    pass
-            # Register and activate span
-            try:
-                SessionManager.register_span(span_name, span)
-                SessionManager.set_current_span(span)
-            except Exception:
-                logger.exception("Failed to register span '%s' with SessionManager", span_name)
+            span, entity_token = start_entity_span()
 
             # See the async wrapper: BaseException, and handled after ``use_span`` exits.
             try:
@@ -572,17 +723,8 @@ def _create_function_wrapper(
             # If result is streaming, defer span end to when stream completes
             if _is_streaming_response(result):
                 return _wrap_streaming_response_with_span(span, result, span_name, entity_type, entity_token)
-            if _is_async_generator(result):
-                return _aiterate_with_span(
-                    span,
-                    cast(AsyncIterable[Any], result),
-                    span_name,
-                    _IterationContext(span, entity_type, entity_token),
-                )
-            if _is_sync_generator(result):
-                return _iterate_with_span(
-                    span, cast(Iterable[Any], result), span_name, _IterationContext(span, entity_type, entity_token)
-                )
+            if _is_async_generator(result) or _is_sync_generator(result):
+                return _trace_iteration(span, result, span_name, entity_type, entity_token)
 
             # Non-streaming: finalize now
             _add_output_attributes(span, result)

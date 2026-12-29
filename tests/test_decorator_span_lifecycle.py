@@ -10,8 +10,10 @@ status UNSET instead of ERROR.
 """
 
 import asyncio
+import contextlib
 import gc
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, AsyncIterator, Callable, Iterator, List, Optional
 
 import pytest
@@ -21,9 +23,12 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from opentelemetry.trace import StatusCode
 
 import netra.decorators as decorators_module
+import netra.session_manager as session_manager_module
 from netra.decorators import task, workflow
 from netra.processors.root_span_processor import RootSpanProcessor
+from netra.processors.session_span_processor import SessionSpanProcessor
 from netra.session_manager import SessionManager
+from netra.span_wrapper import SpanWrapper
 
 CANCELLED_ATTR = "netra.entity.cancelled"
 ERROR_ATTR = "netra.entity.error"
@@ -35,6 +40,7 @@ def exporter(monkeypatch: pytest.MonkeyPatch) -> Iterator[InMemorySpanExporter]:
     exporter = InMemorySpanExporter()
     provider = TracerProvider()
     provider.add_span_processor(RootSpanProcessor())
+    provider.add_span_processor(SessionSpanProcessor())
     provider.add_span_processor(SimpleSpanProcessor(exporter))
     monkeypatch.setattr(decorators_module.trace, "get_tracer", lambda name, *a, **k: provider.get_tracer(name))
     yield exporter
@@ -43,11 +49,8 @@ def exporter(monkeypatch: pytest.MonkeyPatch) -> Iterator[InMemorySpanExporter]:
 
 def _run_in_thread(fn: Callable[[], Any]) -> Any:
     """Run ``fn`` on a fresh thread so context left behind cannot leak into other tests."""
-    box: List[Any] = []
-    thread = threading.Thread(target=lambda: box.append(fn()))
-    thread.start()
-    thread.join()
-    return box[0]
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(fn).result()
 
 
 def _only_span(exporter: InMemorySpanExporter) -> ReadableSpan:
@@ -58,6 +61,11 @@ def _only_span(exporter: InMemorySpanExporter) -> ReadableSpan:
 
 def _assert_no_leaked_state() -> None:
     assert SessionManager.get_stack_info() == {"workflows": [], "tasks": [], "agents": [], "spans": []}
+
+
+def _assert_no_registered_spans() -> None:
+    assert session_manager_module._active_spans_var.get() == ()
+    assert session_manager_module._spans_by_name_var.get() == {}
 
 
 class TestSyncFunctionWrapper:
@@ -445,3 +453,561 @@ def test_a_span_kept_open_across_yields_stays_the_parent_inside_the_generator(ex
     inner = _finished(exporter, "inner")
     assert inner.parent.span_id == _finished(exporter, "gen").context.span_id
     assert _finished(exporter, "child").parent.span_id == inner.context.span_id
+
+
+def _span(name: str) -> Any:
+    """Record a child span, as an instrumented call in the generator body would."""
+    return decorators_module.trace.get_tracer("app").start_as_current_span(name)
+
+
+def _record(name: str) -> None:
+    with _span(name):
+        pass
+
+
+class _HeldOpen:
+    """Decorated generators whose body holds spans open across every ``yield``."""
+
+    KINDS = ["generator", "method", "function", "async-function", "netra-span", "async-generator", "async-stream"]
+
+    @staticmethod
+    def items(open_span: Callable[[str], Any] = _span) -> Iterator[int]:
+        try:
+            with open_span("llm"):
+                yield 1
+                yield 2
+        finally:
+            _record("cleanup")
+
+    @staticmethod
+    async def aitems() -> AsyncIterator[int]:
+        try:
+            with _span("llm"):
+                yield 1
+                yield 2
+        finally:
+            await asyncio.sleep(0)
+            _record("cleanup")
+
+    @classmethod
+    async def start(cls, kind: str) -> Any:
+        @workflow(name="work")
+        def generator() -> Iterator[int]:
+            yield from cls.items()
+
+        @workflow(name="work")
+        def netra_span() -> Iterator[int]:
+            yield from cls.items(SpanWrapper)
+
+        class Worker:
+            def run(self) -> Iterator[int]:
+                yield from cls.items()
+
+        @workflow(name="work")
+        def function() -> Any:
+            return cls.items()
+
+        @workflow(name="work")
+        async def async_function() -> Any:
+            return cls.items()
+
+        @workflow(name="work")
+        async def async_generator() -> AsyncIterator[int]:
+            async with contextlib.aclosing(cls.aitems()) as items:
+                async for item in items:
+                    yield item
+
+        @workflow(name="work")
+        async def async_stream() -> Any:
+            return _Body._response(cls.aitems())
+
+        if kind == "async-function":
+            return await async_function()
+        if kind == "async-stream":
+            return (await async_stream()).body_iterator
+        if kind == "method":
+            method = decorators_module._create_function_wrapper(Worker.run, "workflow", "work")
+            return method(Worker())
+        starters = {"generator": generator, "netra-span": netra_span, "function": function}
+        return starters.get(kind, async_generator)()
+
+
+async def _stop(stream: Any, how: str) -> None:
+    """Read one item of ``stream`` and stop."""
+    is_async = hasattr(stream, "__aiter__")
+    await anext(stream) if is_async else next(stream)
+    if how == "close":
+        await stream.aclose() if is_async else stream.close()
+    elif how == "throw":
+        with pytest.raises(ValueError):
+            await stream.athrow(ValueError("stop")) if is_async else stream.throw(ValueError("stop"))
+
+
+@pytest.mark.parametrize("kind", _HeldOpen.KINDS)
+class TestStoppingWhileTheBodyHoldsASpanOpen:
+    @pytest.mark.parametrize("how", ["close", "throw", "discard"])
+    def test_the_body_is_closed_before_its_span_ends_and_nothing_is_left_behind(
+        self, exporter: InMemorySpanExporter, kind: str, how: str
+    ) -> None:
+        async def main() -> None:
+            await _stop(await _HeldOpen.start(kind), how)
+            _start_unrelated_span(exporter)
+            _assert_no_leaked_state()
+            await asyncio.sleep(0.01)  # asyncio closes a discarded async generator from a task of its own
+            _assert_no_registered_spans()
+
+        _run_in_thread(lambda: asyncio.run(main()))
+
+        work, llm, cleanup = (_finished(exporter, name) for name in ("work", "llm", "cleanup"))
+        assert _finished(exporter, "next").parent is None
+        assert llm.parent.span_id == work.context.span_id
+        assert llm.end_time <= work.end_time
+        assert cleanup.end_time <= work.end_time
+        if not (how == "discard" and kind.startswith("async-") and kind != "async-function"):
+            # OpenTelemetry can't restore the context of a span held open in a task other than its own.
+            assert cleanup.parent.span_id == work.context.span_id
+
+    def test_reading_to_the_end_keeps_the_same_trace_shape(self, exporter: InMemorySpanExporter, kind: str) -> None:
+        async def main() -> List[int]:
+            stream = await _HeldOpen.start(kind)
+            return [item async for item in stream] if hasattr(stream, "__aiter__") else list(stream)
+
+        assert _run_in_thread(lambda: asyncio.run(main())) == [1, 2]
+
+        work = _finished(exporter, "work")
+        assert work.parent is None
+        assert CANCELLED_ATTR not in work.attributes
+        for name in ("llm", "cleanup"):
+            assert _finished(exporter, name).parent.span_id == work.context.span_id
+
+
+@pytest.mark.parametrize("kind", ["generator", "method", "function", "async-function", "netra-span"])
+def test_an_error_in_the_reader_closes_the_body(exporter: InMemorySpanExporter, kind: str) -> None:
+    async def main() -> None:
+        stream = await _HeldOpen.start(kind)
+        with pytest.raises(KeyError):
+            for _ in stream:
+                raise KeyError("reader")
+        del stream
+        _start_unrelated_span(exporter)
+        _assert_no_leaked_state()
+
+    _run_in_thread(lambda: asyncio.run(main()))
+
+    assert _finished(exporter, "next").parent is None
+    assert _finished(exporter, "work").attributes[CANCELLED_ATTR] is True
+
+
+def test_an_error_raised_while_closing_reaches_the_caller_and_is_recorded(exporter: InMemorySpanExporter) -> None:
+    @task(name="work")
+    def work() -> Iterator[int]:
+        try:
+            yield 1
+        finally:
+            raise ValueError("cleanup failed")
+
+    def run() -> None:
+        stream = work()
+        next(stream)
+        with pytest.raises(ValueError, match="cleanup failed"):
+            stream.close()
+
+    _run_in_thread(run)
+
+    assert _finished(exporter, "work").status.status_code == StatusCode.ERROR
+
+
+def test_breaking_out_of_async_generators_leaves_no_registered_spans(exporter: InMemorySpanExporter) -> None:
+    @task(name="work")
+    async def work() -> AsyncIterator[int]:
+        yield 1
+        yield 2
+
+    async def main() -> int:
+        for _ in range(200):
+            async for _ in work():
+                break
+        return len(session_manager_module._active_spans_var.get())
+
+    assert _run_in_thread(lambda: asyncio.run(main())) == 0
+    assert len(exporter.get_finished_spans()) == 200
+
+
+class TestSessionIdsInGenerators:
+    """The body sees the ids the reader sets, keeps its own, and the last change wins."""
+
+    SESSION = "netra.session_id"
+
+    @staticmethod
+    def _read(body: Callable[[], Any], between: Callable[[int], None], before: Callable[[], None]) -> None:
+        """Create the generator, run ``before``, then read it, running ``between`` after each item."""
+
+        async def collect_async(stream: Any) -> None:
+            index = 0
+            async for _ in stream:
+                index += 1
+                between(index)
+
+        def run() -> Any:
+            stream = body()
+            before()
+            if hasattr(stream, "__aiter__"):
+                asyncio.run(collect_async(stream))
+            else:
+                for index, _ in enumerate(stream, start=1):
+                    between(index)
+
+        _run_in_thread(run)
+
+    @staticmethod
+    def _body(kind: str) -> Callable[[], Any]:
+        @task(name="work")
+        def generator() -> Iterator[int]:
+            _record("step1")
+            yield 1
+            _record("step2")
+            yield 2
+            _record("step3")
+
+        @task(name="work")
+        async def async_generator() -> AsyncIterator[int]:
+            for item in generator.__wrapped__():  # type: ignore[attr-defined]
+                yield item
+
+        @task(name="work")
+        def function() -> Any:
+            return generator.__wrapped__()  # type: ignore[attr-defined]
+
+        return {"generator": generator, "async-generator": async_generator, "function": function}[kind]
+
+    def _ids(self, exporter: InMemorySpanExporter, *names: str) -> List[Optional[str]]:
+        return [_finished(exporter, name).attributes.get(self.SESSION) for name in names]
+
+    @pytest.mark.parametrize("kind", ["generator", "async-generator", "function"])
+    def test_ids_the_reader_sets_reach_the_body(self, exporter: InMemorySpanExporter, kind: str) -> None:
+        self._read(
+            self._body(kind),
+            between=lambda item: SessionManager.set_session_context("session_id", f"S{item}"),
+            before=lambda: SessionManager.set_session_context("session_id", "S0"),
+        )
+
+        assert self._ids(exporter, "step1", "step2", "step3") == ["S0", "S1", "S2"]
+
+    def test_a_scope_around_the_loop_applies_to_the_body(self, exporter: InMemorySpanExporter) -> None:
+        body = self._body("generator")
+
+        def run() -> None:
+            stream = body()
+            with SessionManager.session_scope(session_id="S1", user_id="U1"):
+                next(stream)
+            next(stream)
+
+        _run_in_thread(run)
+
+        assert self._ids(exporter, "step1", "step2") == ["S1", None]
+        assert _finished(exporter, "step1").attributes["netra.user_id"] == "U1"
+
+    def test_ids_the_body_sets_last_and_stay_out_of_the_reader(self, exporter: InMemorySpanExporter) -> None:
+        @task(name="work")
+        def work() -> Iterator[int]:
+            SessionManager.set_session_context("session_id", "BODY")
+            yield 1
+            _record("step2")
+            yield 2
+            _record("step3")
+
+        def between(item: int) -> None:
+            _record(f"between{item}")
+            if item == 2:
+                SessionManager.set_session_context("session_id", "READER")
+
+        self._read(work, between=between, before=lambda: SessionManager.set_session_context("user_id", "U1"))
+
+        assert self._ids(exporter, "step2", "between1", "between2", "step3") == ["BODY", None, None, "READER"]
+        assert _finished(exporter, "step3").attributes["netra.user_id"] == "U1"
+
+    def test_ids_from_the_call_survive_a_read_in_a_context_without_them(self, exporter: InMemorySpanExporter) -> None:
+        body = self._body("generator")
+
+        def create() -> Any:
+            with SessionManager.session_scope(session_id="S1"):
+                return body()
+
+        stream = _run_in_thread(create)
+        _run_in_thread(lambda: list(stream))
+
+        assert self._ids(exporter, "step1", "step3", "work") == ["S1", "S1", "S1"]
+
+
+def test_the_parent_is_the_span_active_at_the_call_not_at_the_read(exporter: InMemorySpanExporter) -> None:
+    @task(name="work")
+    def work() -> Iterator[int]:
+        yield 1
+
+    def run() -> None:
+        with _span("caller"):
+            stream = work()
+        with _span("reader"):
+            list(stream)
+
+    _run_in_thread(run)
+
+    assert _finished(exporter, "work").parent.span_id == _finished(exporter, "caller").context.span_id
+
+
+class TestGeneratorProtocol:
+    """A decorated generator behaves like the generator it wraps."""
+
+    def test_contextmanager_runs_the_except_block_of_the_body(self, exporter: InMemorySpanExporter) -> None:
+        log: List[str] = []
+
+        @contextlib.contextmanager
+        @task(name="work")
+        def transaction() -> Iterator[str]:
+            log.append("begin")
+            try:
+                yield "connection"
+            except ValueError:
+                log.append("rollback")
+            finally:
+                log.append("close")
+
+        def run() -> None:
+            with transaction():
+                raise ValueError("query failed")
+
+        _run_in_thread(run)
+
+        assert log == ["begin", "rollback", "close"]
+        assert _finished(exporter, "work").status.status_code == StatusCode.UNSET
+
+    def test_asynccontextmanager_runs_the_except_block_of_the_body(self, exporter: InMemorySpanExporter) -> None:
+        log: List[str] = []
+
+        @contextlib.asynccontextmanager
+        @task(name="work")
+        async def transaction() -> AsyncIterator[str]:
+            try:
+                yield "connection"
+            except ValueError:
+                log.append("rollback")
+                raise
+
+        async def main() -> None:
+            with pytest.raises(ValueError, match="query failed"):
+                async with transaction():
+                    raise ValueError("query failed")
+
+        _run_in_thread(lambda: asyncio.run(main()))
+
+        assert log == ["rollback"]
+        assert _finished(exporter, "work").status.status_code == StatusCode.ERROR
+
+    def test_send_throw_and_the_return_value_are_forwarded(self, exporter: InMemorySpanExporter) -> None:
+        @task(name="work")
+        def work() -> Any:
+            received = yield "first"
+            try:
+                yield received
+            except ValueError as error:
+                yield f"caught {error}"
+            return "result"
+
+        def run() -> List[Any]:
+            stream = work()
+            seen = [next(stream), stream.send("sent"), stream.throw(ValueError("thrown"))]
+            with pytest.raises(StopIteration) as stop:
+                next(stream)
+            return [*seen, stop.value.value]
+
+        assert _run_in_thread(run) == ["first", "sent", "caught thrown", "result"]
+
+    def test_asend_and_athrow_are_forwarded(self, exporter: InMemorySpanExporter) -> None:
+        @task(name="work")
+        async def work() -> Any:
+            received = yield "first"
+            try:
+                yield received
+            except ValueError as error:
+                yield f"caught {error}"
+
+        async def main() -> List[Any]:
+            stream = work()
+            return [await anext(stream), await stream.asend("sent"), await stream.athrow(ValueError("thrown"))]
+
+        assert _run_in_thread(lambda: asyncio.run(main())) == ["first", "sent", "caught thrown"]
+
+    def test_aclose_returns_after_the_body_has_cleaned_up(self, exporter: InMemorySpanExporter) -> None:
+        log: List[str] = []
+
+        @task(name="work")
+        async def work() -> AsyncIterator[int]:
+            try:
+                yield 1
+            finally:
+                await asyncio.sleep(0)
+                log.append("cleanup")
+
+        async def main() -> None:
+            stream = work()
+            await anext(stream)
+            await stream.aclose()
+            log.append("closed")
+
+        _run_in_thread(lambda: asyncio.run(main()))
+
+        assert log == ["cleanup", "closed"]
+
+    @pytest.mark.parametrize("kind", ["function", "stream"])
+    def test_a_plain_iterator_without_generator_methods_still_works(
+        self, exporter: InMemorySpanExporter, kind: str
+    ) -> None:
+        class Items:
+            def __init__(self) -> None:
+                self._items = iter(["1", "2"])
+
+            def __iter__(self) -> "Items":
+                return self
+
+            def __next__(self) -> str:
+                return next(self._items)
+
+        @task(name="work")
+        def work() -> Any:
+            return _Body._response(Items())
+
+        def run() -> None:
+            stream = work().body_iterator
+            assert next(stream) == "1"
+            if kind == "function":
+                stream.close()
+            else:
+                with pytest.raises(ValueError):
+                    stream.throw(ValueError("stop"))
+
+        _run_in_thread(run)
+
+        expected = StatusCode.UNSET if kind == "function" else StatusCode.ERROR
+        assert _finished(exporter, "work").status.status_code == expected
+
+
+class TestNeverIterated:
+    @pytest.mark.parametrize("kind", ["generator", "async-generator"])
+    def test_a_generator_function_that_is_never_read_has_no_span(
+        self, exporter: InMemorySpanExporter, kind: str
+    ) -> None:
+        before = len(RootSpanProcessor._root_spans)
+
+        async def main() -> None:
+            stream = await _Body.start(kind, None)
+            assert len(RootSpanProcessor._root_spans) == before
+            del stream
+            _start_unrelated_span(exporter)
+            _assert_no_leaked_state()
+
+        _run_in_thread(lambda: asyncio.run(main()))
+
+        assert [span.name for span in exporter.get_finished_spans()] == ["next"]
+
+    @pytest.mark.parametrize("kind", ["function", "async-function", "sync-stream", "async-stream"])
+    def test_a_function_whose_generator_is_never_read_ends_its_span(
+        self, exporter: InMemorySpanExporter, kind: str
+    ) -> None:
+        before = len(RootSpanProcessor._root_spans)
+
+        async def main() -> None:
+            stream = await (_Body.start(kind, None) if "stream" in kind else _HeldOpen.start(kind))
+            assert exporter.get_finished_spans() == ()
+            del stream
+            gc.collect()
+
+        _run_in_thread(lambda: asyncio.run(main()))
+
+        span = _finished(exporter, "work")
+        assert span.attributes[CANCELLED_ATTR] is True
+        assert span.status.status_code == StatusCode.UNSET
+        assert len(RootSpanProcessor._root_spans) == before
+
+    def test_wrong_arguments_are_recorded_and_raised_by_the_call(self, exporter: InMemorySpanExporter) -> None:
+        @task(name="work")
+        def work(required: int) -> Iterator[int]:
+            yield required
+
+        def run() -> None:
+            with pytest.raises(TypeError):
+                work()  # type: ignore[call-arg]
+            _assert_no_leaked_state()
+
+        _run_in_thread(run)
+
+        assert _finished(exporter, "work").status.status_code == StatusCode.ERROR
+
+    def test_discarding_a_generator_while_the_root_registry_is_locked_does_not_deadlock(
+        self, exporter: InMemorySpanExporter
+    ) -> None:
+        """Garbage collection can run at any point, including inside the registry's own lock."""
+
+        @task(name="work")
+        def work() -> Any:
+            return iter_items()
+
+        def iter_items() -> Iterator[int]:
+            yield 1
+
+        def run() -> None:
+            stream = work()
+            with RootSpanProcessor._lock:
+                del stream
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        thread.join(timeout=5)
+
+        assert not thread.is_alive()
+        assert _finished(exporter, "work").attributes[CANCELLED_ATTR] is True
+
+
+@pytest.mark.parametrize("is_generator", [False, True], ids=["function", "generator"])
+def test_an_exception_that_cannot_be_converted_to_text_is_recorded_and_raised(
+    exporter: InMemorySpanExporter, is_generator: bool
+) -> None:
+    class Unprintable(Exception):
+        def __str__(self) -> str:
+            raise RuntimeError("no text")
+
+    original = Unprintable()
+
+    @task(name="work")
+    def function() -> None:
+        raise original
+
+    @task(name="work")
+    def generator() -> Iterator[int]:
+        raise original
+        yield 1
+
+    def run() -> None:
+        with pytest.raises(Unprintable) as raised:
+            list(generator()) if is_generator else function()
+        assert raised.value is original
+
+    _run_in_thread(run)
+
+    span = _finished(exporter, "work")
+    assert span.status.status_code == StatusCode.ERROR
+    assert "Unprintable" in span.status.description
+    assert [event.name for event in span.events] == ["exception"]
+    assert span.events[0].attributes["exception.type"].endswith("Unprintable")
+
+
+def test_a_finished_function_is_removed_from_the_span_registry(exporter: InMemorySpanExporter) -> None:
+    @task(name="work")
+    def work() -> None:
+        assert SessionManager.get_span_by_name("work") is not None
+
+    def run() -> None:
+        work()
+        _assert_no_registered_spans()
+
+    _run_in_thread(run)
+    _finished(exporter, "work")

@@ -1,14 +1,29 @@
 import json
+from datetime import date, time, timedelta
+from decimal import Decimal
 from inspect import signature
-from typing import Any, Callable, Dict, Iterator, Mapping, Optional, Tuple
+from pathlib import PurePath
+from typing import Any, Callable, Dict, FrozenSet, Iterable, Iterator, List, Mapping, Optional, Set, Tuple, Union
+from uuid import UUID
 
 from opentelemetry import context as context_api
 from opentelemetry.instrumentation.utils import _SUPPRESS_INSTRUMENTATION_KEY
 from opentelemetry.semconv_ai import SpanAttributes
 from opentelemetry.util.types import AttributeValue
 
+from netra.config import get_attribute_max_len
+from netra.instrumentation.http.headers import (
+    REDACTED,
+    SENSITIVE_HEADERS,
+    get_configured_sensitive_headers,
+    is_sensitive_header,
+    normalize_header_name,
+)
 from netra.instrumentation.message_builder import build_messages, content_text
 from netra.instrumentation.span_utils import should_send_prompts
+from netra.netra_logger import get_logger
+
+logger = get_logger(__name__)
 
 # Constants for span kinds
 SPAN_KIND_LLM = "llm"
@@ -28,9 +43,12 @@ def is_dspy_language_model(obj: Any) -> bool:
     Matched by class name and module rather than ``isinstance`` so this works
     without importing DSPy.
     """
-    return any(
-        cls.__name__ in ("LM", "BaseLM") and (cls.__module__ or "").startswith("dspy") for cls in type(obj).__mro__
-    )
+    return _is_dspy_instance(obj, "LM", "BaseLM")
+
+
+def _is_dspy_instance(obj: Any, *class_names: str) -> bool:
+    """Return whether the class of *obj* is, or derives from, a DSPy class with one of these names."""
+    return any(cls.__name__ in class_names and (cls.__module__ or "").startswith("dspy") for cls in type(obj).__mro__)
 
 
 def describe_language_model(lm: Any) -> Dict[str, Any]:
@@ -42,68 +60,148 @@ def describe_language_model(lm: Any) -> Dict[str, Any]:
     return {"model": getattr(lm, "model", None)}
 
 
-class DSPyJSONEncoder(json.JSONEncoder):
-    """
-    Provides support for non-JSON-serializable objects in DSPy.
-    """
+# Built-in types whose ``repr`` shows only their own value.
+_PRINTABLE_TYPES = (date, time, timedelta, Decimal, UUID, PurePath, complex, range)
 
-    def default(self, o: Any) -> Any:
-        try:
-            return super().default(o)
-        except TypeError:
-            try:
-                from dspy.primitives.example import Example
+# Objects nested deeper than this are recorded by type name.
+_MAX_DEPTH = 50
 
-                if hasattr(o, "_asdict"):
-                    # convert namedtuples to dictionaries
-                    return redact_sensitive_arguments(o._asdict())
-                if isinstance(o, Example):
-                    # handles Prediction objects and other sub-classes of Example
-                    return redact_sensitive_arguments(getattr(o, "_store", {}))
-            except ImportError:
-                pass
-
-            if is_dspy_language_model(o):
-                return describe_language_model(o)
-
-            if isinstance(o, type):  # e.g. a Pydantic model passed as ``response_format``
-                return repr(o)
-
-            # Fallback for other objects
-            if hasattr(o, "dict") and callable(o.dict):
-                return redact_sensitive_arguments(o.dict())
-            if hasattr(o, "__dict__"):
-                return redact_sensitive_arguments(o.__dict__)
-            return repr(o)
+# Python refuses to convert longer integers to text (its limit is 4300 digits).
+_MAX_INT_BITS = 10_000
 
 
-def safe_json_dumps(obj: Any, **kwargs: Any) -> str:
-    """
-    Safely serialize an object to JSON, handling non-serializable objects.
+def _type_name(obj: Any) -> str:
+    """Return the text recorded for a value that can't be shown."""
+    return f"<{type(obj).__name__}>"
 
-    Every DSPy input and output is recorded through here, so this is where
-    credential-like keys are dropped. When *obj* can't be serialized (a circular
-    reference), its parts that fail are recorded by type name; their ``repr``
-    could contain a credential.
-    """
-    if "cls" not in kwargs:
-        kwargs["cls"] = DSPyJSONEncoder
+
+def text_or_type_name(obj: Any) -> str:
+    """Return ``str(obj)``, or the type name when that raises."""
     try:
-        return json.dumps(redact_sensitive_arguments(obj), **kwargs)
-    except (TypeError, ValueError, RecursionError):
-        if isinstance(obj, dict):
-            return json.dumps(
-                {str(k): _to_json_value(v, **kwargs) for k, v in obj.items() if not is_sensitive_argument_name(k)}
-            )
-        return json.dumps(f"<{type(obj).__name__}>")
+        return str(obj)
+    except Exception:
+        return _type_name(obj)
 
 
-def _to_json_value(obj: Any, **kwargs: Any) -> Any:
-    """Return *obj* as plain JSON data without credentials, or its type name if it can't be serialized."""
-    try:
-        return json.loads(json.dumps(redact_sensitive_arguments(obj), **kwargs))
-    except (TypeError, ValueError, RecursionError):
-        return f"<{type(obj).__name__}>"
+def _read_object(obj: Any) -> Any:
+    """Return the data of an object that JSON has no form for.
+
+    An object is read field by field, so that credentials in it are found by name. Its
+    ``repr`` is never used: it can show a credential (``Config(api_key='...')``).
+    """
+    if _is_dspy_instance(obj, "Example"):  # and ``Prediction``
+        return getattr(obj, "_store", {})
+    if isinstance(obj, type):  # e.g. a Pydantic model passed as ``response_format``
+        return type.__repr__(obj)
+    if isinstance(obj, _PRINTABLE_TYPES):
+        return repr(obj)
+    if isinstance(obj, (bytes, bytearray)):
+        return repr(obj[: get_attribute_max_len()])
+    for method_name in ("model_dump", "dict", "tolist"):  # Pydantic 2, Pydantic 1 and similar, NumPy
+        method = getattr(obj, method_name, None)
+        if callable(method):
+            return method()
+    slots = _read_slots(obj)
+    if hasattr(obj, "__dict__"):
+        return {**slots, **obj.__dict__}
+    return slots or _type_name(obj)
+
+
+def _read_slots(obj: Any) -> Dict[str, Any]:
+    """Return the values an object keeps in ``__slots__``."""
+    values: Dict[str, Any] = {}
+    for cls in type(obj).__mro__:
+        slots = cls.__dict__.get("__slots__", ())
+        for name in (slots,) if isinstance(slots, str) else slots:
+            attribute = f"_{cls.__name__.lstrip('_')}{name}" if name.startswith("__") and name[-2:] != "__" else name
+            if name not in ("__dict__", "__weakref__") and hasattr(obj, attribute):
+                values[name] = getattr(obj, attribute)
+    return values
+
+
+class _JsonConverter:
+    """Turns one recorded value into plain JSON data, without credentials.
+
+    Never raises: a value that can't be read is recorded as its type name, and so is a value
+    inside itself. The work is bounded by the attribute length limit: each item takes at
+    least one character, so later items would be cut from the attribute anyway.
+    """
+
+    def __init__(self) -> None:
+        self._sensitive = _get_sensitive_argument_names()
+        self._items_left = get_attribute_max_len()
+        self._open_ids: Set[int] = set()  # the containers around the current value
+
+    def convert(self, value: Any) -> Any:
+        if value is None or type(value) in (str, float, bool):
+            return value
+        if id(value) in self._open_ids or len(self._open_ids) >= _MAX_DEPTH:
+            return _type_name(value)
+        self._open_ids.add(id(value))
+        try:  # even isinstance() can raise, on a proxy object
+            return self._convert(value)
+        except Exception:
+            logger.debug("DSPy: could not read a value of type %s", type(value).__name__, exc_info=True)
+            return _type_name(value)
+        finally:
+            self._open_ids.discard(id(value))
+
+    def _convert(self, value: Any) -> Any:
+        if isinstance(value, (str, float)):
+            return value
+        if isinstance(value, int):
+            return value if value.bit_length() <= _MAX_INT_BITS else _type_name(value)
+        if self._items_left <= 0:
+            return _type_name(value)
+        if is_dspy_language_model(value):
+            return describe_language_model(value)
+        if isinstance(value, tuple) and hasattr(value, "_asdict"):  # a namedtuple, whose field names JSON would lose
+            value = value._asdict()
+        if isinstance(value, Mapping):
+            return self._convert_mapping(value)
+        if isinstance(value, (list, tuple, set, frozenset)):
+            return self._convert_items(value)
+        return self.convert(_read_object(value))
+
+    def _convert_mapping(self, mapping: Mapping[Any, Any]) -> Dict[Any, Any]:
+        converted: Dict[Any, Any] = {}
+        for key, value in mapping.items():
+            self._items_left -= 1
+            is_sensitive = isinstance(key, str) and _is_sensitive_argument_name(key, self._sensitive)
+            converted[self._convert_key(key)] = REDACTED if is_sensitive else self.convert(value)
+        return converted
+
+    def _convert_items(self, items: Iterable[Any]) -> List[Any]:
+        converted: List[Any] = []
+        for item in items:
+            if self._items_left <= 0:
+                break
+            self._items_left -= 1
+            converted.append(self.convert(item))
+        return converted
+
+    @staticmethod
+    def _convert_key(key: Any) -> Union[str, int, float, None]:
+        if key is None or isinstance(key, (str, int, float)):
+            return key
+        if isinstance(key, tuple) and all(part is None or isinstance(part, (str, int, float)) for part in key):
+            return repr(key)
+        return _type_name(key)
+
+
+def redact_sensitive_arguments(obj: Any) -> Any:
+    """Return *obj* as plain JSON data, with the values of credential-like names replaced by ``[REDACTED]``."""
+    return _JsonConverter().convert(obj)
+
+
+def safe_json_dumps(obj: Any) -> str:
+    """
+    Serialize any object to JSON for recording. Never raises.
+
+    Every DSPy input and output is recorded through here, so this is where credentials
+    are redacted. A value that can't be read is recorded as its type name.
+    """
+    return json.dumps(redact_sensitive_arguments(obj))
 
 
 def flatten_attributes(mapping: Mapping[str, Any]) -> Iterator[Tuple[str, AttributeValue]]:
@@ -152,24 +250,40 @@ def bind_arguments(method: Callable[..., Any], *args: Any, **kwargs: Any) -> Dic
 def convert_to_dict(obj: Any) -> Any:
     """
     Recursively converts objects to dicts if they have conversion methods.
-    Handles nested lists and dictionaries.
+    Handles nested lists and dictionaries. Never raises: a value that can't be
+    converted, or that contains itself, becomes its type name.
     """
-    if is_dspy_language_model(obj):
-        return describe_language_model(obj)
-    if hasattr(obj, "model_dump") and callable(obj.model_dump):
-        return obj.model_dump()
-    elif hasattr(obj, "to_dict") and callable(obj.to_dict):
-        return obj.to_dict()
-    elif hasattr(obj, "dict") and callable(obj.dict):
-        return obj.dict()
-    elif hasattr(obj, "__dict__"):
-        return obj.__dict__
-    elif isinstance(obj, dict):
-        return {key: convert_to_dict(value) for key, value in obj.items()}
-    elif isinstance(obj, tuple) and hasattr(obj, "_asdict"):  # keep field names, so credentials are found by name
-        return convert_to_dict(obj._asdict())
-    elif isinstance(obj, (list, tuple)):
-        return [convert_to_dict(item) for item in obj]
+    return _convert_to_dict(obj, frozenset())
+
+
+def _convert_to_dict(obj: Any, parent_ids: FrozenSet[int]) -> Any:
+    if obj is None or type(obj) in (str, int, float, bool):
+        return obj
+    if id(obj) in parent_ids or len(parent_ids) >= _MAX_DEPTH:
+        return _type_name(obj)
+    try:
+        if isinstance(obj, (str, int, float, type)):
+            return obj
+        if is_dspy_language_model(obj):
+            return describe_language_model(obj)
+        if hasattr(obj, "model_dump") and callable(obj.model_dump):
+            return obj.model_dump()
+        elif hasattr(obj, "to_dict") and callable(obj.to_dict):
+            return obj.to_dict()
+        elif hasattr(obj, "dict") and callable(obj.dict):
+            return obj.dict()
+        elif hasattr(obj, "__dict__"):
+            return obj.__dict__
+        parent_ids = parent_ids | {id(obj)}
+        if isinstance(obj, dict):
+            return {key: _convert_to_dict(value, parent_ids) for key, value in obj.items()}
+        elif isinstance(obj, tuple) and hasattr(obj, "_asdict"):  # keep field names, so credentials are found by name
+            return _convert_to_dict(obj._asdict(), parent_ids)
+        elif isinstance(obj, (list, tuple)):
+            return [_convert_to_dict(item, parent_ids) for item in obj]
+    except Exception:
+        logger.debug("DSPy: could not convert a value of type %s", type(obj).__name__, exc_info=True)
+        return _type_name(obj)
     return obj
 
 
@@ -193,6 +307,7 @@ ALLOWED_INVOCATION_PARAMETERS = frozenset(
         "model",
         "temperature",
         "max_tokens",
+        "max_completion_tokens",
         "top_p",
         "n",
         "stop",
@@ -203,50 +318,28 @@ ALLOWED_INVOCATION_PARAMETERS = frozenset(
     }
 )
 
-_SENSITIVE_ARGUMENT_NAMES = frozenset(
-    {
-        "api_key",
-        "apikey",
-        "api_keys",
-        "api_base",
-        "base_url",
-        "token",
-        "access_token",
-        "password",
-        "secret",
-        "client_secret",
-        "authorization",
-        "headers",
-        "credentials",
-        "passwd",
-        "jwt",
-        "_secret_value",  # pydantic SecretStr
-    }
-)
-_SENSITIVE_ARGUMENT_SUFFIXES = ("_key", "_secret", "_token", "_password", "_headers", "_credentials")
+# Redacted on top of the rule for headers and query parameters. They hold endpoints.
+_SENSITIVE_ARGUMENT_NAMES = frozenset({"api-base", "apibase", "base-url", "baseurl"})
+
+# Secrets as query parameters, or by the ``-key`` rule, but ordinary data in a DSPy program.
+_NON_SENSITIVE_ARGUMENT_NAMES = frozenset({"code", "pass", "assertion", "primary-key", "answer-key"})
 
 
-def is_sensitive_argument_name(name: Any) -> bool:
-    """Return True for argument names that may hold credentials or endpoints."""
-    if not isinstance(name, str):
-        return False
-    lowered = name.lower().replace("-", "_")
-    return lowered in _SENSITIVE_ARGUMENT_NAMES or lowered.endswith(_SENSITIVE_ARGUMENT_SUFFIXES)
+def _get_sensitive_argument_names() -> FrozenSet[str]:
+    """Return the explicit names to redact. ``NETRA_REDACT_HEADERS`` wins over the exceptions, as for headers."""
+    built_in = (SENSITIVE_HEADERS | _SENSITIVE_ARGUMENT_NAMES) - _NON_SENSITIVE_ARGUMENT_NAMES
+    return built_in | get_configured_sensitive_headers()
 
 
-def redact_sensitive_arguments(obj: Any) -> Any:
-    """Recursively drop credential-like keys from dicts before they are exported.
+def _is_sensitive_argument_name(name: str, sensitive: FrozenSet[str]) -> bool:
+    """Return whether an argument may hold credentials or an endpoint.
 
-    Other objects are returned as they are; ``DSPyJSONEncoder`` calls this again on
-    what it turns them into.
+    ``sensitive`` comes from ``_get_sensitive_argument_names``, looked up once per recorded value.
     """
-    if isinstance(obj, tuple) and hasattr(obj, "_asdict"):  # a namedtuple, whose field names JSON would lose
-        obj = obj._asdict()
-    if isinstance(obj, Mapping):
-        return {k: redact_sensitive_arguments(v) for k, v in obj.items() if not is_sensitive_argument_name(k)}
-    if isinstance(obj, (list, tuple)):
-        return [redact_sensitive_arguments(item) for item in obj]
-    return obj
+    normalized = normalize_header_name(name)
+    if normalized in sensitive or normalized.endswith("headers"):  # ``extra_headers``, ``defaultHeaders``
+        return True
+    return normalized not in _NON_SENSITIVE_ARGUMENT_NAMES and is_sensitive_header(name, sensitive)
 
 
 def get_llm_invocation_parameters(lm: Any, call_kwargs: Mapping[str, Any]) -> Dict[str, Any]:
@@ -270,18 +363,24 @@ def extract_llm_input_messages(arguments: Mapping[str, Any]) -> Iterator[Tuple[s
     if not should_send_prompts():
         return
     entries = []
-    if isinstance(prompt := arguments.get("prompt"), str):
-        entries.append({"role": "user", "content": prompt})
-    elif isinstance(messages := arguments.get("messages"), list):
-        for message in messages:
-            if not isinstance(message, dict):
-                continue
-            role = message.get("role", "user")
-            content = message.get("content")
-            if content is not None:
-                entries.append({"role": role, "content": content_text(content)})
-    if entries:
-        yield "input", build_messages(entries)
+    try:
+        if isinstance(prompt := arguments.get("prompt"), str):
+            entries.append({"role": "user", "content": prompt})
+        elif isinstance(messages := arguments.get("messages"), list):
+            for message in messages:
+                if not isinstance(message, dict):
+                    continue
+                role = message.get("role", "user")
+                content = message.get("content")
+                if content is not None:
+                    entries.append({"role": role, "content": content_text(content)})
+        input_messages = build_messages(entries) if entries else None
+    except Exception:
+        # Runs before the user's call, which must go ahead whatever its messages hold.
+        logger.debug("DSPy: could not read the input messages", exc_info=True)
+        return
+    if input_messages is not None:
+        yield "input", input_messages
 
 
 def extract_llm_output_messages(response: Any) -> Iterator[Tuple[str, Any]]:
@@ -405,6 +504,6 @@ def prediction_to_output_dict(prediction: Any, signature: Any) -> Dict[str, Any]
             # Fallback: try to convert prediction to dict
             output = convert_to_dict(prediction)
     except Exception:
-        output = {"result": str(prediction)}
+        output = {"result": prediction}
 
     return output

@@ -792,6 +792,149 @@ class TestAudioChunkSenderFailures:
 # ---------------------------------------------------------------------------
 
 
+class _VirtualTimeLoop(asyncio.SelectorEventLoop):
+    """An event loop whose clock jumps to the next timer, so seconds of latency take no real time."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._now = 0.0
+        self._real_select = self._selector.select
+        self._selector.select = self._jump  # type: ignore[method-assign]
+
+    def _jump(self, timeout: Optional[float] = None) -> Any:
+        self._now += timeout or 0.0
+        return self._real_select(0)
+
+    def time(self) -> float:
+        return self._now
+
+
+class TestTeardownWithSlowUploads:
+    """The recording is rendered only when the session-end request arrives, so slow uploads must not lose it."""
+
+    @staticmethod
+    def _run(
+        monkeypatch: pytest.MonkeyPatch,
+        latency: Callable[[int], float],
+        frames_before_the_end: int,
+        seconds_before_the_end: float = 1.0,
+        **overrides: Any,
+    ) -> tuple[AudioChunkSender, List[tuple[float, float, httpx.Request]]]:
+        """Run a call whose request number *n* takes ``latency(n)`` seconds.
+
+        Returns the sender and, per request, its start and planned answer time counted from the
+        moment the call ended.
+        """
+        requests: List[tuple[float, float, httpx.Request]] = []
+        loop = _VirtualTimeLoop()
+        monkeypatch.setattr(audio_sender_module.time, "monotonic", loop.time)
+
+        async def answer(request: httpx.Request) -> httpx.Response:
+            seconds = latency(len(requests))
+            requests.append((loop.time(), loop.time() + seconds, request))
+            await asyncio.sleep(seconds)
+            return httpx.Response(200)
+
+        async def drive() -> tuple[AudioChunkSender, float]:
+            sender = build_sender("http://ingest.invalid/telemetry/v1/audio/chunk", **overrides)
+            await sender.start()
+            await sender._client.aclose()
+            sender._client = httpx.AsyncClient(transport=httpx.MockTransport(answer))
+            enqueue_frames(sender, frames_before_the_end, role=SpeakerRole.USER, span_id=USER_SPAN_ID)
+            await asyncio.sleep(seconds_before_the_end)  # the call goes on while the first uploads run
+            ended_at = loop.time()
+            await sender.end_session()
+            return sender, ended_at
+
+        try:
+            sender, ended_at = loop.run_until_complete(drive())
+        finally:
+            loop.close()
+        return sender, [(start - ended_at, answered - ended_at, request) for start, answered, request in requests]
+
+    @staticmethod
+    def _is_session_end(request: httpx.Request) -> bool:
+        return request.headers.get(HEADER_SESSION_LAST) == "true"
+
+    @pytest.mark.parametrize("late_seconds", [4.0, 3600.0], ids=["late", "hangs"])
+    def test_one_late_chunk_does_not_stop_the_session_end_request(
+        self, monkeypatch: pytest.MonkeyPatch, late_seconds: float
+    ) -> None:
+        # Request 0 is accepted at once; request 1, the last chunk of the call, is still open at the end.
+        sender, requests = self._run(
+            monkeypatch, lambda n: late_seconds if n == 1 else 0.1, frames_before_the_end=2, max_batch_frames=1
+        )
+
+        assert [self._is_session_end(request) for _, _, request in requests] == [False, False, False, True]
+        assert sender.stats.session_last_sent is True
+        # It waited for the late chunk as long as the budget allowed.
+        assert requests[-1][0] >= 2.0
+
+    def test_a_slow_first_request_drops_no_audio(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        sender, requests = self._run(
+            monkeypatch, lambda n: 5.0 if n == 0 else 0.2, frames_before_the_end=6, max_batch_frames=1
+        )
+
+        chunks = [request for _, _, request in requests if request.content]
+        assert [request.headers[HEADER_SEQUENCE] for request in chunks] == ["0", "1", "2", "3", "4", "5"]
+        assert self._is_session_end(requests[-1][2])
+        assert sender.stats.frames_dropped == 0
+        assert sender.stats.session_last_sent is True
+
+    def test_a_steady_slow_endpoint_gets_everything_in_order(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        sender, requests = self._run(
+            monkeypatch, lambda n: 1.2, frames_before_the_end=2, seconds_before_the_end=0.01, max_batch_frames=1
+        )
+
+        assert sender.stats.drain_status == AUDIO_DRAIN_STATUS_COMPLETE
+        assert sender.stats.session_last_sent is True
+        session_end = requests[-1]
+        assert self._is_session_end(session_end[2])
+        assert all(answered <= session_end[0] for _, answered, _ in requests[:-1])
+
+    def test_uploads_holding_every_slot_do_not_stop_the_session_end_request(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sender, requests = self._run(
+            monkeypatch, lambda n: 0.1 if n == 0 or n > 4 else 3600.0, frames_before_the_end=8, max_batch_frames=1
+        )
+
+        assert self._is_session_end(requests[-1][2])
+        assert sender.stats.session_last_sent is True
+        # Three chunks and the span's terminator never got a slot, and that is reported.
+        assert sender.stats.frames_dropped == 3
+        assert sender.stats.drain_status == AUDIO_DRAIN_STATUS_ABORTED
+
+    def test_a_chunk_waiting_for_a_slot_is_not_sent_once_the_circuit_tripped(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sent: List[int] = []
+
+        async def drive() -> None:
+            sender = build_sender("http://ingest.invalid/telemetry/v1/audio/chunk", max_batch_frames=1)
+            await sender.start()
+            await sender._client.aclose()
+            is_rejecting = asyncio.Event()
+
+            async def answer(request: httpx.Request) -> httpx.Response:
+                sent.append(len(sent))
+                if len(sent) == 1:
+                    return httpx.Response(200)
+                await is_rejecting.wait()
+                return httpx.Response(401)
+
+            sender._client = httpx.AsyncClient(transport=httpx.MockTransport(answer))
+            enqueue_frames(sender, 8, role=SpeakerRole.USER, span_id=USER_SPAN_ID)
+            while len(sent) < 5:  # one accepted, then four that hold every slot
+                await asyncio.sleep(0)
+            is_rejecting.set()
+            await sender.end_session()
+
+        asyncio.run(drive())
+
+        assert len(sent) == 5
+
+
 class TestSessionAudioCoordinator:
     def test_a_frame_inside_a_speaking_span_carries_that_span_id(self) -> None:
         sender = MagicMock()
@@ -1582,6 +1725,12 @@ class TestAudioCaptureSwitches:
         message, *args = fake_logger.info.call_args.args
         assert "OFF" in message
         assert "NETRA_AUDIO_CAPTURE is false" in args
+
+    def test_trace_content_is_named_when_both_switches_are_off(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._authenticated_env(monkeypatch)
+        monkeypatch.setenv("NETRA_AUDIO_CAPTURE", "false")
+
+        assert Config(trace_content=False).audio_off_reason == "trace_content is off"
 
     def test_audio_capture_true_does_not_bring_audio_back(self, monkeypatch: pytest.MonkeyPatch) -> None:
         self._authenticated_env(monkeypatch)

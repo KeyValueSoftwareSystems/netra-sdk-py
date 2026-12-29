@@ -1,5 +1,6 @@
 import json
 import os
+import re
 from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Tuple
 
 from opentelemetry.util.re import parse_env_headers
@@ -37,6 +38,12 @@ _DEFAULT_AUDIO_MAX_REQUEST_BYTES = 262144
 _MIN_AUDIO_BATCH_BYTES = 1024
 _MIN_AUDIO_BATCH_INTERVAL_MS = 100
 _MAX_AUDIO_BATCH_INTERVAL_MS = 30000
+
+
+# What ``parse_env_headers`` accepts as ``name=value`` (the OTLP exporter specification).
+_ENV_HEADER_NAME = r"[!#-'*+\-.0-9A-Z^-z|~]+"
+_ENV_HEADER_ENTRY = re.compile(rf"{_ENV_HEADER_NAME}[ \t]*=[ \t]*[!#-+\--:<-\[\]-~]*")
+_ENV_HEADER_NAMED_ENTRY = re.compile(rf"(?P<name>{_ENV_HEADER_NAME})[ \t]*=")
 
 
 def _has_control_characters(value: str) -> bool:
@@ -334,7 +341,7 @@ class Config:
         headers = headers or os.getenv("NETRA_HEADERS")
         parsed: Mapping[str, str]
         if isinstance(headers, str):
-            parsed = parse_env_headers(self._drop_entries_with_control_characters(headers))
+            parsed = parse_env_headers(self._drop_malformed_entries(headers))
         elif isinstance(headers, dict):
             parsed = headers
         else:
@@ -342,31 +349,42 @@ class Config:
 
         cleaned: Dict[str, Any] = {}
         for name, value in parsed.items():
+            if not isinstance(name, str):
+                logger.notice("netra: a header whose name is %s, not text, was ignored.", type(name).__name__)
+                continue
             name = name.strip()
             if isinstance(value, str):
                 value = value.strip()
-            if _has_control_characters(name) or (isinstance(value, str) and _has_control_characters(value)):
+            # A tab is valid in a header value but not in a name.
+            is_invalid_name = "\t" in name or _has_control_characters(name)
+            if is_invalid_name or (isinstance(value, str) and _has_control_characters(value)):
                 logger.notice("netra: header %r contains control characters and was ignored.", name)
                 continue
             cleaned[name] = value
         return cleaned
 
     @staticmethod
-    def _drop_entries_with_control_characters(headers: str) -> str:
-        """Remove the ``name=value`` entries of a header string that contain a control character.
+    def _drop_malformed_entries(headers: str) -> str:
+        """Remove the entries of a ``name=value,...`` string that ``parse_env_headers`` can't parse.
 
-        Done before ``parse_env_headers``, which logs an entry it can't parse in full, value included.
+        It would skip them too, but logs each one in full, value included.
         """
         kept = []
-        for entry in headers.split(","):
+        for position, entry in enumerate(headers.split(","), start=1):
             entry = entry.strip()
-            if not _has_control_characters(entry):
+            if not entry or _ENV_HEADER_ENTRY.fullmatch(entry):
                 kept.append(entry)
                 continue
-            name, separator, _ = entry.partition("=")
-            # Without a clean name before "=", the text may be part of a value, so it isn't shown.
-            shown = repr(name.strip()) if separator and not _has_control_characters(name.strip()) else "entry"
-            logger.notice("netra: header %s contains control characters and was ignored.", shown)
+            # Without a valid name before "=", the text may be part of a value, so it isn't shown.
+            named = _ENV_HEADER_NAMED_ENTRY.match(entry)
+            shown = f"{position} ({named['name']!r})" if named else str(position)
+            logger.notice(
+                "netra: header %s in NETRA_HEADERS %s and was ignored. Fix: write each header as name=value and "
+                "URL-encode special characters in the value, for example a space as %%20.",
+                shown,
+                "contains control characters" if _has_control_characters(entry) else "is malformed",
+                level=NoticeLevel.ERROR,
+            )
         return ",".join(kept)
 
     def _validate_api_key(self) -> None:
@@ -378,6 +396,8 @@ class Config:
         if not self.otlp_endpoint or "getnetra" not in self.otlp_endpoint.lower() or self.api_key:
             return
         if any(name.lower() == _NETRA_API_KEY_HEADER for name in self.headers):
+            return
+        if os.getenv("NETRA_API_KEY", "").strip():  # set but unusable, which ``_get_api_key`` has reported
             return
         logger.notice(
             "netra: NETRA_API_KEY is not set, so Netra will reject the traces this app sends. "

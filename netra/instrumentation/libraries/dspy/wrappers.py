@@ -26,6 +26,7 @@ from netra.instrumentation.libraries.dspy.utils import (
     prediction_to_output_dict,
     safe_json_dumps,
     should_suppress_instrumentation,
+    text_or_type_name,
 )
 from netra.instrumentation.span_utils import should_send_prompts
 from netra.netra_logger import get_logger
@@ -288,9 +289,8 @@ class PredictForwardWrapper:
         try:
             from dspy import Predict
 
-            is_instance_of_predict_subclass = (
-                isinstance(instance, Predict) and (cls := instance.__class__) is not Predict
-            )
+            cls = instance.__class__
+            is_instance_of_predict_subclass = isinstance(instance, Predict) and cls is not Predict
             has_overridden_forward_method = getattr(cls, "forward", None) is not getattr(Predict, "forward", None)
             wrapped_method_is_base_class_forward_method = wrapped.__qualname__ == Predict.forward.__qualname__
             if (
@@ -539,7 +539,7 @@ class RetrieverForwardWrapper:
                 # Extract documents from prediction
                 if should_send_prompts() and isinstance(prediction, dict) and (passages := prediction.get("passages")):
                     for i, passage_text in enumerate(passages):
-                        span.set_attribute(f"retrieval.documents.{i}.content", str(passage_text))
+                        span.set_attribute(f"retrieval.documents.{i}.content", text_or_type_name(passage_text))
 
                 # Set output
                 if should_send_prompts():
@@ -595,7 +595,7 @@ class EmbedderCallWrapper:
                 if should_send_prompts():
                     if isinstance(input_texts, list):
                         for i, text in enumerate(input_texts):
-                            span.set_attribute(f"gen_ai.embeddings.{i}.text", str(text))
+                            span.set_attribute(f"gen_ai.embeddings.{i}.text", text_or_type_name(text))
 
                     span.set_attribute("gen_ai.request.input", safe_json_dumps(input_texts))
                     span.set_attribute("gen_ai.request.input.mime_type", "text/plain")

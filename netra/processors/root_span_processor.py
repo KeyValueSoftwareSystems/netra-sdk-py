@@ -26,7 +26,9 @@ class RootSpanProcessor(SpanProcessor):  # type: ignore[misc]
     """
 
     _root_spans: Dict[int, Span] = {}
-    _lock: threading.Lock = threading.Lock()
+    # Re-entrant: garbage collection can run while the lock is held and end the span of a
+    # discarded generator, which calls ``on_end`` on the same thread.
+    _lock = threading.RLock()
 
     @staticmethod
     def get_root_span_by_trace_id(trace_id: int) -> Optional[Span]:

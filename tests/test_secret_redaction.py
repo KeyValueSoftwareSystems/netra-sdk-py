@@ -8,6 +8,7 @@
   signatures and OAuth codes were exported in ``http.url``.
 """
 
+import asyncio
 import json
 import logging
 import os
@@ -139,6 +140,77 @@ class TestApiKeyWhitespace:
         assert len(_notices(caplog)) == 1
         assert "x-secret" in _notices(caplog)[0]
         assert "abc" not in caplog.text
+
+    @pytest.mark.parametrize(
+        "entry",
+        [
+            "x-custom: S3CRET",
+            "x-custom:S3CRET",
+            "x-custom=S3CRET;b",
+            'x-custom="S3CRET"',
+            '{"x-custom": "S3CRET=="}',
+            "authorization=Bearer S3CRET",
+            "x-custom: S3CRET\n=",
+        ],
+    )
+    def test_an_entry_opentelemetry_cannot_parse_is_dropped_without_logging_its_value(
+        self, monkeypatch, netra_endpoint, caplog, entry
+    ):
+        monkeypatch.setattr(logging.getLogger("opentelemetry"), "propagate", True)
+        monkeypatch.setenv("NETRA_API_KEY", "KEY")
+        monkeypatch.setenv("NETRA_HEADERS", f"x-tenant=acme,{entry}")
+
+        config = Config()
+
+        assert config.headers == {"x-tenant": "acme", "x-api-key": "KEY"}
+        assert len(_notices(caplog)) == 1
+        assert "NETRA_HEADERS" in _notices(caplog)[0]
+        assert "S3CRET" not in caplog.text
+
+    def test_entries_opentelemetry_accepts_are_unchanged(self, monkeypatch, netra_endpoint, caplog):
+        monkeypatch.setenv("NETRA_API_KEY", "KEY")
+        monkeypatch.setenv("NETRA_HEADERS", " authorization = Bearer%20T , x-b64=YWJj==,, x-empty=,X-Tab=a%09b")
+
+        assert Config().headers == {
+            "authorization": "Bearer T",
+            "x-b64": "YWJj==",
+            "x-empty": "",
+            "x-tab": "a\tb",
+            "x-api-key": "KEY",
+        }
+        assert _notices(caplog) == []
+
+    def test_a_tab_is_rejected_in_a_header_name_only(self, monkeypatch, netra_endpoint, caplog):
+        monkeypatch.setenv("NETRA_API_KEY", "KEY")
+
+        assert Config(headers={"x\ty": "S3CRET", "x-tenant": "a\tb"}).headers == {
+            "x-tenant": "a\tb",
+            "x-api-key": "KEY",
+        }
+        assert len(_notices(caplog)) == 1
+        assert "S3CRET" not in caplog.text
+
+    @pytest.mark.parametrize("name", [b"x-custom", 7, None], ids=["bytes", "int", "none"])
+    def test_a_header_name_that_is_not_text_is_skipped(self, monkeypatch, netra_endpoint, caplog, name):
+        monkeypatch.setenv("NETRA_API_KEY", "KEY")
+
+        assert Config(headers={name: "S3CRET", "x-tenant": "acme"}).headers == {"x-tenant": "acme", "x-api-key": "KEY"}
+        assert len(_notices(caplog)) == 1
+        assert "S3CRET" not in caplog.text
+
+    @pytest.mark.parametrize("control", ["\r\n", "\x7f"], ids=["line-break", "del"])
+    def test_a_rejected_api_key_is_not_also_reported_as_missing(self, monkeypatch, netra_endpoint, caplog, control):
+        monkeypatch.setenv("NETRA_API_KEY", f"FAKE{control}KEY")
+
+        assert Config().api_key is None
+        assert "NETRA_API_KEY contains control characters" in _notices(caplog)[0]
+        assert not [notice for notice in _notices(caplog) if "is not set" in notice]
+
+    def test_a_missing_api_key_is_still_reported(self, monkeypatch, netra_endpoint, caplog):
+        monkeypatch.setenv("NETRA_API_KEY", " \n")
+
+        assert Config().api_key is None
+        assert "NETRA_API_KEY is not set" in _notices(caplog)[0]
 
     def test_header_names_are_stripped(self, monkeypatch, netra_endpoint):
         monkeypatch.setenv("NETRA_API_KEY", "KEY")
@@ -303,6 +375,20 @@ SECRET_NAMES = [
     "key",
     "code",
     "sig",
+    "X-Serverless-Authorization",
+    "X-Forwarded-Authorization",
+    "X-Cookie",
+    "x-key-passphrase",
+    "pass",
+    "auth_code",
+    "authorization_code",
+    "code_verifier",
+    "assertion",
+    "SAMLResponse",
+    "bearer",
+    "otp",
+    "accessToken",
+    "clientSecret",
 ]
 KEPT_NAMES = [
     "cache-key",
@@ -320,6 +406,14 @@ KEPT_NAMES = [
     "turkey",
     "hotkey",
     "idempotency-key",
+    "pagetoken",
+    "nextpagetoken",
+    "cookie-consent-type",
+    "x-cookie-policy",
+    "authorization-id",
+    "passenger",
+    "bypass",
+    "barcode",
 ]
 
 
@@ -396,6 +490,78 @@ class TestSecretNamesOnEveryTransport:
         assert {k.lower(): v for k, v in request["headers"].items()}["cache-key"] == REDACTED
 
 
+CALLBACK_URL = "https://u:p4ss@app/cb?code=s3cret&state=1#/r?token=s3cret"
+REDACTED_CALLBACK_URL = "https://REDACTED:REDACTED@app/cb?code=REDACTED&state=1#/r?token=REDACTED"
+
+
+class TestHeadersHoldingAUrl:
+    """A URL in a header is redacted like the URL of the request itself."""
+
+    @pytest.mark.parametrize(
+        "name", ["Location", "Content-Location", "Referer", "X-Original-URL", "X-Forwarded-Uri", "HX-Redirect-Location"]
+    )
+    def test_secrets_in_the_url_are_redacted(self, name):
+        assert sanitize_header_mapping({name: CALLBACK_URL}) == {name: REDACTED_CALLBACK_URL}
+        assert sanitize_header_mapping({name: CALLBACK_URL.encode()}) == {name: REDACTED_CALLBACK_URL.encode()}
+        assert sanitize_asgi_headers([(name.encode(), CALLBACK_URL.encode())]) == {name.lower(): REDACTED_CALLBACK_URL}
+
+    @pytest.mark.parametrize("value", ["https://app/cb?state=1&next=%2Fhome#top", "/login", ""])
+    def test_a_url_without_secrets_is_unchanged(self, value):
+        assert sanitize_header_mapping({"Location": value}) == {"Location": value}
+
+    def test_other_headers_that_contain_a_question_mark_are_unchanged(self):
+        assert sanitize_header_mapping({"x-search": "what?code=x"}) == {"x-search": "what?code=x"}
+
+    @pytest.mark.parametrize("shape", [str, lambda value: (value,)], ids=["text", "sequence"])
+    def test_upstream_header_attributes_are_redacted(self, exporter, shape):
+        key = "http.response.header.location"
+        exporter.tracer.start_span("GET", attributes={key: shape(CALLBACK_URL)}).end()
+
+        assert exporter.get_finished_spans()[0].attributes[key] == shape(REDACTED_CALLBACK_URL)
+
+
+def test_aiohttp_redacts_the_recorded_url_and_sends_the_real_one():
+    aiohttp = pytest.importorskip("aiohttp")
+    from aiohttp import web
+
+    from netra.instrumentation.libraries.aiohttp import AioHttpClientInstrumentor
+
+    memory = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(memory))  # without the processor that also redacts on end
+    received = []
+
+    async def handle(request):
+        received.append(request.path_qs)
+        return web.Response()
+
+    async def call():
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = runner.addresses[0][1]
+        try:
+            async with aiohttp.ClientSession() as session:
+                await (await session.get(f"http://user:p4ss@127.0.0.1:{port}/p?api_key=s3cret&page=1")).read()
+        finally:
+            await runner.cleanup()
+        return port
+
+    app = web.Application()
+    app.router.add_get("/p", handle)
+    instrumentor = AioHttpClientInstrumentor()
+    instrumentor.instrument(tracer_provider=provider)
+    try:
+        port = asyncio.run(call())
+    finally:
+        instrumentor.uninstrument()
+
+    assert received == ["/p?api_key=s3cret&page=1"]
+    attributes = memory.get_finished_spans()[0].attributes
+    assert attributes["http.url"] == f"http://REDACTED:REDACTED@127.0.0.1:{port}/p?api_key=REDACTED&page=1"
+
+
 URL_ATTRIBUTES = {
     "http.url": ("https://u:p4ss@h/p?api_key=s3cret&page=1", "https://REDACTED:REDACTED@h/p?api_key=REDACTED&page=1"),
     "url.full": ("https://h/p?sig=s3cret", "https://h/p?sig=REDACTED"),
@@ -454,6 +620,14 @@ class TestUpstreamSpans:
             "gen_ai.request.url": "https://h/p?api_key=REDACTED",
             "netra.instrumentation.name": "openai",
         }
+
+    def test_a_url_given_as_bytes_is_redacted(self):
+        # OpenTelemetry stores valid UTF-8 bytes as text, so only other bytes stay bytes.
+        value = b"https://h/p?api_key=s3cret&q=\xff"
+
+        redacted = processor_module._redact_attribute("http.url", value, frozenset())
+
+        assert redacted == b"https://h/p?api_key=REDACTED&q=\xff"
 
     def test_an_attribute_that_fails_to_redact_does_not_stop_the_others(self, monkeypatch):
         def fail_on_target(url):
@@ -572,13 +746,33 @@ class TestUrlRedaction:
     def test_parameters_naming_no_credential_pass_through(self, name):
         assert redact_url_secrets(f"https://h/p?{name}=value") == f"https://h/p?{name}=value"
 
-    @pytest.mark.parametrize("name", ["KEY", "Api_Key", "ACCESS_TOKEN", "Sig", "x-amz-signature", "api%5Fkey"])
+    @pytest.mark.parametrize(
+        "name", ["KEY", "Api_Key", "ACCESS_TOKEN", "Sig", "x-amz-signature", "api%5Fkey", "s%69g", "%63ode"]
+    )
     def test_parameter_names_match_case_insensitively_and_decoded(self, name):
         assert redact_url_secrets(f"https://h/p?{name}=s3cret") == f"https://h/p?{name}={REDACTED_VALUE}"
 
     @pytest.mark.parametrize(
+        ("url", "expected"),
+        [
+            ("https://h/#/cb?code=x", "https://h/#/cb?code=REDACTED"),
+            ("https://h/#/cb?a=1&sig=x&b=2", "https://h/#/cb?a=1&sig=REDACTED&b=2"),
+            ("https://h/#!/x?jwt=x", "https://h/#!/x?jwt=REDACTED"),
+            ("https://h/#/cb#access_token=x&page=1", "https://h/#/cb#access_token=REDACTED&page=1"),
+            ("https://h/p?x=1?code=x&y=2", "https://h/p?x=1?code=REDACTED&y=2"),
+            ("https://h/p??code=x", "https://h/p??code=REDACTED"),
+            ("https://h/p?code=a?b=c&y=2", "https://h/p?code=REDACTED&y=2"),
+        ],
+    )
+    def test_secrets_after_a_second_question_mark_or_in_a_hash_route_are_redacted(self, url, expected):
+        assert redact_url_secrets(url) == expected
+
+    @pytest.mark.parametrize(
         "url",
         [
+            "https://h/#/items?page=2&sort=name",
+            "https://h/p?x=1?y=2&?z",
+            "https://h/#/a=b?c=d#e",
             "https://api.example.com/v1/items?page=2&q=a%20b+c&empty=&flag&x=1",
             "https://api.example.com/v1/items?sort=name;desc",
             "https://api.example.com/v1/items",

@@ -17,11 +17,11 @@ in one (``apikey``, ``x-authtoken``), unless it is a known exception such as
 ``cache-key``. Names are compared with ``_`` folded to ``-``, so ``api_key`` and
 ``api-key`` are the same name -- which is also how the upstream OTel
 instrumentations record headers. Whole segments, not substrings, so rate-limit
-headers such as ``x-ratelimit-remaining-tokens`` stay readable.
+headers such as ``x-ratelimit-remaining-tokens`` stay readable. The value of a header
+that holds a URL, such as ``location``, is redacted like any other URL.
 """
 
-import re
-from typing import Dict, FrozenSet, Iterable, Mapping, Optional, Tuple
+from typing import Any, Dict, FrozenSet, Iterable, Mapping, Optional, Tuple
 
 from netra.config import get_active_config
 
@@ -51,13 +51,25 @@ SENSITIVE_HEADERS: FrozenSet[str] = frozenset(
         "code",
         "sig",
         "client-assertion",
+        "assertion",
+        "auth-code",
+        "authorization-code",
+        "code-verifier",
+        "samlresponse",
+        "bearer",
+        "otp",
+        "pass",
     }
 )
 
 # Any name containing one of these as a whole ``-``/``_``-separated segment is redacted.
 SENSITIVE_NAME_SEGMENTS: FrozenSet[str] = frozenset(
-    {"signature", "credential", "credentials", "secrets", "passwd", "pwd", "jwt"}
+    {"signature", "credential", "credentials", "secrets", "passwd", "pwd", "passphrase", "jwt"}
 )
+
+# Redacted only as the last segment: ``x-cookie`` and ``x-serverless-authorization`` hold
+# credentials, ``cookie-consent-type`` and ``authorization-id`` don't.
+SENSITIVE_LAST_SEGMENTS: FrozenSet[str] = frozenset({"authorization", "cookie"})
 
 # A segment that is or ends in one of these is redacted too, which covers run-together
 # names (``apikey``, ``authtoken``, ``clientsecret``).
@@ -68,9 +80,8 @@ _NON_SENSITIVE_SEGMENTS: FrozenSet[str] = frozenset(
     {"monkey", "turkey", "donkey", "hotkey", "hockey", "jockey", "whiskey"}
 )
 
-_SEGMENT_SEPARATORS = re.compile(r"[-_]")
-
-# Names that match the segment rule but carry no credential. Compared without a leading ``x-``.
+# Names that match the segment rule but carry no credential. Compared without a leading ``x-``
+# or separators, so ``pageToken`` is ``page-token``.
 NON_SENSITIVE_NAMES: FrozenSet[str] = frozenset(
     {
         "idempotency-key",
@@ -89,6 +100,14 @@ NON_SENSITIVE_NAMES: FrozenSet[str] = frozenset(
     }
 )
 
+# Headers with one of these segments hold a URL (``location``, ``referer``, ``x-original-url``),
+# whose own secrets are redacted.
+_URL_SEGMENTS: FrozenSet[str] = frozenset(
+    {"callback", "link", "location", "referer", "referrer", "refresh", "uri", "url"}
+)
+
+_NON_SENSITIVE_JOINED_NAMES: FrozenSet[str] = frozenset(name.replace("-", "") for name in NON_SENSITIVE_NAMES)
+
 
 def normalize_header_name(name: str) -> str:
     """Return *name* lower-cased with ``_`` folded to ``-``, the form every lookup uses."""
@@ -102,19 +121,17 @@ def _is_sensitive_segment(segment: str) -> bool:
     return segment.endswith(SENSITIVE_SEGMENT_SUFFIXES) and segment not in _NON_SENSITIVE_SEGMENTS
 
 
-def get_sensitive_headers() -> FrozenSet[str]:
-    """Return the built-in sensitive headers plus any configured extras.
-
-    Returns:
-        :data:`SENSITIVE_HEADERS` merged with the active config's
-        ``redact_headers``, or :data:`SENSITIVE_HEADERS` alone when
-        ``Netra.init()`` has not run or configured no extras.
-    """
-
+def get_configured_sensitive_headers() -> FrozenSet[str]:
+    """Return the active config's ``redact_headers``, empty before ``Netra.init()``."""
     extras = getattr(get_active_config(), "redact_headers", None)
-    if not isinstance(extras, frozenset) or not extras:
-        return SENSITIVE_HEADERS
-    return SENSITIVE_HEADERS | frozenset(normalize_header_name(name) for name in extras)
+    if not isinstance(extras, frozenset):
+        return frozenset()
+    return frozenset(normalize_header_name(name) for name in extras)
+
+
+def get_sensitive_headers() -> FrozenSet[str]:
+    """Return :data:`SENSITIVE_HEADERS` plus the names from :func:`get_configured_sensitive_headers`."""
+    return SENSITIVE_HEADERS | get_configured_sensitive_headers()
 
 
 def is_sensitive_header(name: str, sensitive: Optional[FrozenSet[str]] = None) -> bool:
@@ -133,9 +150,33 @@ def is_sensitive_header(name: str, sensitive: Optional[FrozenSet[str]] = None) -
     normalized = normalize_header_name(name)
     if normalized in (get_sensitive_headers() if sensitive is None else sensitive):
         return True
-    if normalized.removeprefix("x-") in NON_SENSITIVE_NAMES:
+    if normalized.removeprefix("x-").replace("-", "") in _NON_SENSITIVE_JOINED_NAMES:
         return False
-    return any(_is_sensitive_segment(segment) for segment in _SEGMENT_SEPARATORS.split(normalized))
+    segments = normalized.split("-")
+    return segments[-1] in SENSITIVE_LAST_SEGMENTS or any(_is_sensitive_segment(segment) for segment in segments)
+
+
+def redact_header_value(name: str, value: Any, sensitive: Optional[FrozenSet[str]] = None) -> Any:
+    """Return what to record as the value of one header.
+
+    Args:
+        name: The header name, in any case.
+        value: The header's value. ``requests`` allows bytes as well as text.
+        sensitive: See :func:`is_sensitive_header`.
+
+    Returns:
+        :data:`REDACTED` for a credential, the value without its secret parameters when the
+        header holds a URL, and otherwise the value unchanged.
+    """
+    from netra.instrumentation.http.url import redact_url_secrets  # it imports this module
+
+    if is_sensitive_header(name, sensitive):
+        return REDACTED
+    if _URL_SEGMENTS.isdisjoint(normalize_header_name(name).split("-")):
+        return value
+    if isinstance(value, bytes):
+        return redact_url_secrets(value.decode("latin-1")).encode("latin-1")
+    return redact_url_secrets(value) if isinstance(value, str) else value
 
 
 def sanitize_header_mapping(headers: Mapping[str, str]) -> Dict[str, str]:
@@ -146,11 +187,11 @@ def sanitize_header_mapping(headers: Mapping[str, str]) -> Dict[str, str]:
             ``requests``' ``CaseInsensitiveDict`` both provide.
 
     Returns:
-        A new dict with sensitive values replaced by :data:`REDACTED`. Header
+        A new dict with the values from :func:`redact_header_value`. Header
         names are returned as the mapping yielded them.
     """
     sensitive = get_sensitive_headers()
-    return {name: REDACTED if is_sensitive_header(name, sensitive) else value for name, value in headers.items()}
+    return {name: redact_header_value(name, value, sensitive) for name, value in headers.items()}
 
 
 def sanitize_asgi_headers(raw_headers: Iterable[Tuple[bytes, bytes]]) -> Dict[str, str]:
@@ -161,13 +202,13 @@ def sanitize_asgi_headers(raw_headers: Iterable[Tuple[bytes, bytes]]) -> Dict[st
             response-start message.
 
     Returns:
-        A dict mapping lower-cased header names to their values, with sensitive
-        headers replaced by :data:`REDACTED`. Values are decoded as latin-1,
+        A dict mapping lower-cased header names to the values from
+        :func:`redact_header_value`. Values are decoded as latin-1,
         which is the encoding the ASGI spec defines for header bytes.
     """
     sensitive = get_sensitive_headers()
     sanitized: Dict[str, str] = {}
     for name_bytes, value_bytes in raw_headers:
         name = name_bytes.decode("latin-1").lower()
-        sanitized[name] = REDACTED if is_sensitive_header(name, sensitive) else value_bytes.decode("latin-1")
+        sanitized[name] = redact_header_value(name, value_bytes.decode("latin-1"), sensitive)
     return sanitized

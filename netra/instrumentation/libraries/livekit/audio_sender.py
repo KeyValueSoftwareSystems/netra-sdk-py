@@ -26,7 +26,7 @@ import asyncio
 import random
 import time
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional, Union
 
 import httpx
 from opentelemetry import context as otel_context
@@ -92,6 +92,11 @@ _MIN_DRAIN_TIMEOUT_SECONDS = 2.0
 _MAX_DRAIN_TIMEOUT_SECONDS = 30.0
 _DRAIN_SECONDS_PER_POST = 1.0
 _ESTIMATED_FRAME_BYTES = 960
+
+# Part of the drain budget kept for the request that ends the session. The endpoint
+# renders the recording only when that request arrives, so an upload that is late or
+# hangs must not use up its time.
+_SESSION_END_RESERVE_SECONDS = 1.0
 
 # How many chunk POSTs may be in flight at once. The consume loop keeps batching
 # while earlier POSTs wait on the network, bounded so a slow endpoint cannot
@@ -353,6 +358,11 @@ class AudioChunkSender:
 
     Uploads stay serial until the endpoint accepts one: a rejected credential
     then costs exactly one request, rather than one per inflight slot.
+
+    Teardown prefers to wait for every answer, but has a deadline. Halfway to the
+    session-end request it stops holding audio back for the first answer, and
+    ``_SESSION_END_RESERVE_SECONDS`` before the deadline it sends the session-end
+    request, still last, whatever is unanswered.
     """
 
     def __init__(
@@ -400,6 +410,9 @@ class AudioChunkSender:
         self._is_closed = False
         self._send_semaphore: Optional[asyncio.Semaphore] = None
         self._inflight_posts: set[asyncio.Task[None]] = set()
+        # Set during teardown, see the class docstring.
+        self._stop_waiting_for_first_answer = asyncio.Event()
+        self._stop_waiting_for_uploads = asyncio.Event()
 
         self._consecutive_failures = 0
         self._circuit_tripped = False
@@ -466,9 +479,19 @@ class AudioChunkSender:
             drain_timeout_seconds is not None,
         )
         deadline = time.monotonic() + timeout
-        await self._enqueue_session_end(deadline)
-        if self._send_task is not None:
-            await self._await_send_task(deadline)
+        time_for_uploads = timeout - min(_SESSION_END_RESERVE_SECONDS, timeout / 2)
+        loop = asyncio.get_running_loop()
+        timers = [
+            loop.call_later(time_for_uploads / 2, self._stop_waiting_for_first_answer.set),
+            loop.call_later(time_for_uploads, self._stop_waiting_for_uploads.set),
+        ]
+        try:
+            await self._enqueue_session_end(deadline)
+            if self._send_task is not None:
+                await self._await_send_task(deadline)
+        finally:
+            for timer in timers:
+                timer.cancel()
         await self._shutdown_inflight_posts()
         if self._client is not None:
             await self._client.aclose()
@@ -526,11 +549,11 @@ class AudioChunkSender:
         self.stats.queue_remaining = self._queue.qsize()
 
     def _estimate_drain_timeout(self) -> float:
-        """Compute a drain budget proportional to the work still queued.
+        """Compute a drain budget proportional to the work still outstanding.
 
-        Estimates the number of HTTP POSTs the send loop will make — one per
-        ``flush_at_bytes`` worth of queued audio, plus one terminator per open
-        span and one for the session — and budgets each at
+        Estimates the number of HTTP POSTs still to be answered — those already
+        in flight, one per ``flush_at_bytes`` worth of queued audio, plus one
+        terminator per open span and one for the session — and budgets each at
         ``_DRAIN_SECONDS_PER_POST``.  The result is clamped to
         ``[_MIN_DRAIN_TIMEOUT_SECONDS, _MAX_DRAIN_TIMEOUT_SECONDS]``.
         """
@@ -538,7 +561,7 @@ class AudioChunkSender:
         estimated_bytes = pending * _ESTIMATED_FRAME_BYTES
         estimated_flushes = max(1, estimated_bytes // self._flush_at_bytes)
         open_spans = sum(1 for s in self._span_states.values() if not s.is_finalized)
-        total_posts = estimated_flushes + open_spans + 1
+        total_posts = len(self._inflight_posts) + estimated_flushes + open_spans + 1
         budget = total_posts * _DRAIN_SECONDS_PER_POST
         return max(_MIN_DRAIN_TIMEOUT_SECONDS, min(budget, _MAX_DRAIN_TIMEOUT_SECONDS))
 
@@ -723,7 +746,8 @@ class AudioChunkSender:
             if isinstance(message, _SessionEndMarker):
                 await self._drain_batches(batches)
                 await self._await_inflight_posts()
-                self.stats.drain_status = AUDIO_DRAIN_STATUS_COMPLETE
+                if self.stats.drain_status != AUDIO_DRAIN_STATUS_ABORTED:
+                    self.stats.drain_status = AUDIO_DRAIN_STATUS_COMPLETE
                 self.stats.queue_remaining = 0
                 return
 
@@ -908,8 +932,9 @@ class AudioChunkSender:
         await self._finalize_deferred_agent_spans()
         await self._finalize_open_spans()
         # The endpoint renders the session as soon as the session terminator
-        # lands, so it must not overtake chunks still on the wire.
-        await self._await_inflight_posts()
+        # lands, so it must not overtake chunks still on the wire, unless waiting
+        # longer would leave no time to send it.
+        await self._finish_before(self._stop_waiting_for_uploads, self._await_inflight_posts)
         await self._post_session_terminator()
 
     async def _finalize_deferred_agent_spans(self) -> None:
@@ -1043,7 +1068,8 @@ class AudioChunkSender:
             HEADER_SESSION_LAST: HEADER_VALUE_TRUE,
         }
         self._apply_credentials(headers)
-        await self._schedule_post(
+        # Not through ``_schedule_post``: uploads that hang may hold every slot.
+        self._start_post(
             pcm=b"",
             headers=headers,
             frame_count=0,
@@ -1138,7 +1164,8 @@ class AudioChunkSender:
 
         The consume loop only waits here when all ``_MAX_INFLIGHT_POSTS`` slots are
         busy, so batching can continue while earlier requests are still on the
-        wire.
+        wire. A chunk that gets no slot before teardown has to end the session is
+        dropped.
 
         Args:
             pcm: The request body.
@@ -1153,17 +1180,55 @@ class AudioChunkSender:
             logger.debug("netra.audio: post scheduled before start(); dropping chunk")
             return
 
-        if not self._is_credential_proven:
+        if not self._is_credential_proven and self._inflight_posts:
             # Nothing has been accepted yet, so the credential may be bad: wait
             # for the one request already on the wire before sending another.
-            await self._await_inflight_posts()
+            await self._finish_before(self._stop_waiting_for_first_answer, self._await_inflight_posts)
 
-        await semaphore.acquire()
+        if not semaphore.locked():
+            await semaphore.acquire()
+        elif not await self._finish_before(self._stop_waiting_for_uploads, semaphore.acquire):
+            self.stats.frames_dropped += frame_count
+            self._mark_drain_aborted()
+            return
         if self._circuit_tripped:
             # A concurrent POST may have tripped the circuit while we waited for
             # a slot; do not put another request on the wire.
             semaphore.release()
             return
+        task = self._start_post(
+            pcm=pcm,
+            headers=headers,
+            frame_count=frame_count,
+            role=role,
+            span_id=span_id,
+            is_last=is_last,
+        )
+        task.add_done_callback(lambda _: semaphore.release())
+
+    async def _finish_before(self, cutoff: asyncio.Event, wait: Callable[[], Awaitable[Any]]) -> bool:
+        """Await *wait* unless *cutoff* is set first.
+
+        Args:
+            cutoff: The teardown event that ends the wait.
+            wait: Starts the wait. Cancelled when the cutoff comes first.
+
+        Returns:
+            True when the wait finished, False when it was given up.
+        """
+        waiting = asyncio.ensure_future(wait())
+        cut_off = asyncio.ensure_future(cutoff.wait())
+        try:
+            await asyncio.wait({waiting, cut_off}, return_when=asyncio.FIRST_COMPLETED)
+            return waiting.done()
+        finally:
+            waiting.cancel()
+            cut_off.cancel()
+
+    def _start_post(
+        self, *, pcm: bytes, headers: Dict[str, str], frame_count: int, role: str, span_id: str, is_last: bool
+    ) -> "asyncio.Task[None]":
+        """Put one request on the wire in a tracked task. See :meth:`_schedule_post` for the arguments."""
         task = asyncio.create_task(
             self._run_inflight_post(
                 pcm=pcm,
@@ -1177,6 +1242,7 @@ class AudioChunkSender:
         )
         self._inflight_posts.add(task)
         task.add_done_callback(self._inflight_posts.discard)
+        return task
 
     async def _run_inflight_post(
         self,
@@ -1188,7 +1254,7 @@ class AudioChunkSender:
         span_id: str,
         is_last: bool,
     ) -> None:
-        """Execute one scheduled POST and release its inflight slot.
+        """Execute one scheduled POST and count it when it is accepted.
 
         Args:
             pcm: The request body.
@@ -1198,34 +1264,28 @@ class AudioChunkSender:
             span_id: Hex span id, for the debug log.
             is_last: Whether this closes a span, for the debug log.
         """
-        semaphore = self._send_semaphore
-        try:
-            accepted = await self._post(pcm, headers)
-            logger.debug(
-                "netra.audio: chunk span_id=%s role=%s frames=%d bytes=%d last=%s accepted=%s",
-                span_id or "(between turns)",
-                role or "(session)",
-                frame_count,
-                len(pcm),
-                is_last,
-                accepted,
-            )
-            if not accepted:
-                return
-            self.stats.chunks_sent += 1
-            self.stats.frames_sent += frame_count
-            self.stats.bytes_sent += len(pcm)
-            if headers.get(HEADER_SESSION_LAST) == HEADER_VALUE_TRUE:
-                self.stats.session_last_sent = True
-        finally:
-            if semaphore is not None:
-                semaphore.release()
+        accepted = await self._post(pcm, headers)
+        logger.debug(
+            "netra.audio: chunk span_id=%s role=%s frames=%d bytes=%d last=%s accepted=%s",
+            span_id or "(between turns)",
+            role or "(session)",
+            frame_count,
+            len(pcm),
+            is_last,
+            accepted,
+        )
+        if not accepted:
+            return
+        self.stats.chunks_sent += 1
+        self.stats.frames_sent += frame_count
+        self.stats.bytes_sent += len(pcm)
+        if headers.get(HEADER_SESSION_LAST) == HEADER_VALUE_TRUE:
+            self.stats.session_last_sent = True
 
     async def _await_inflight_posts(self) -> None:
-        """Wait for every scheduled POST to finish."""
-        if not self._inflight_posts:
-            return
-        await asyncio.gather(*list(self._inflight_posts), return_exceptions=True)
+        """Wait for every scheduled POST to finish. Cancelling the wait does not cancel them."""
+        if self._inflight_posts:
+            await asyncio.wait(list(self._inflight_posts))
 
     async def _shutdown_inflight_posts(self) -> None:
         """Cancel any POSTs still running after the send loop has stopped.
