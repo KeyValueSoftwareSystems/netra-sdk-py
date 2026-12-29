@@ -29,8 +29,10 @@ from netra.evaluation.utils import (
     run_async_safely,
     run_single_evaluator,
     validate_run_inputs,
+    with_scenario_name,
 )
 from netra.netra_logger import NoticeLevel, get_logger
+from netra.prompts.context import collect_prompts, tag_span
 from netra.span_wrapper import SpanWrapper
 
 logger = get_logger(__name__)
@@ -57,15 +59,16 @@ class Evaluation:
         tags: Optional[List[str]] = None,
     ) -> Any:
         """
-        Create an empty dataset and return its id on success, else None.
+        Create an empty dataset.
 
         Args:
             name: The name of the dataset.
-            tags: Optional list of tags to associate with the dataset.
+            dataset_type: The type of the dataset, either "text" or "image". Defaults to "text".
             turn_type: The turn type of the dataset, either "single" or "multi". Defaults to "single".
+            tags: Optional list of tags to associate with the dataset.
 
         Returns:
-            A backend JSON response containing dataset info (id, name, tags, etc.) on success,
+            A CreateDatasetResponse describing the new dataset (its id is in `.id`), or None on failure.
         """
         if not name:
             logger.notice(
@@ -105,13 +108,15 @@ class Evaluation:
             item: The dataset item to add.
 
         Returns:
-            A backend JSON response containing dataset item info (id, input, expected_output, etc.) on success
+            An AddDatasetItemResponse describing the new item (its id is in `.id`), or None on failure.
         """
 
         if not item.input:
             logger.notice("netra.evaluation: Skipping dataset item without required 'input'", level=NoticeLevel.ERROR)
             return None
         response = self._client.add_dataset_item(dataset_id=dataset_id, item=item)
+        if not response:
+            return None
 
         return AddDatasetItemResponse(
             dataset_id=response.get("datasetId", ""),
@@ -177,7 +182,8 @@ class Evaluation:
             dataset_id: The id of the dataset to retrieve.
 
         Returns:
-            A backend JSON response containing dataset info (id, input, expected_output etc.) on success,
+            A GetDatasetItemsResponse containing the dataset's items, or None on failure or if
+            the dataset has no items.
         """
         if not dataset_id:
             logger.notice("netra.evaluation: Failed to get dataset: dataset id is required", level=NoticeLevel.ERROR)
@@ -187,10 +193,17 @@ class Evaluation:
             return None
         dataset_items: List[DatasetItem] = []
         for item in response:
+            if not isinstance(item, dict):
+                logger.notice("netra.evaluation: Skipping dataset item (no id): not an object")
+                continue
             item_id = item.get("id")
             item_input = item.get("input")
             item_dataset_id = item.get("datasetId")
             item_expected_output = item.get("expectedOutput", "")
+            item_name = item.get("name")
+            raw_tags = item.get("tags")
+            # Older backends omit name and tags; tolerate missing or malformed values.
+            item_tags = [tag for tag in raw_tags if isinstance(tag, str)] if isinstance(raw_tags, list) else []
             # Notices name the item, never its payload: input often holds prompts or user data.
             item_label = item_id if item_id is not None else "(no id)"
             missing_fields = [
@@ -212,6 +225,8 @@ class Evaluation:
                         input=item_input,
                         dataset_id=item_dataset_id,
                         expected_output=item_expected_output,
+                        name=item_name if isinstance(item_name, str) else None,
+                        tags=item_tags,
                     )
                 )
             except Exception as exc:
@@ -472,7 +487,7 @@ class Evaluation:
             index=idx,
             item_input=item.input,
             expected_output=getattr(item, "expected_output", None),
-            metadata=getattr(item, "metadata", None),
+            metadata=with_scenario_name(getattr(item, "metadata", None), getattr(item, "name", None)),
         )
 
     async def _execute_item_pipeline(
@@ -508,7 +523,13 @@ class Evaluation:
                 ctx.span_id = format_span_id(span_context.span_id)
             ctx.session_id = get_session_id_from_baggage()
 
-            ctx.task_output, ctx.status = await execute_task(task, ctx.item_input)
+            with collect_prompts() as prompts:
+                try:
+                    ctx.task_output, ctx.status = await execute_task(task, ctx.item_input)
+                finally:
+                    # Tag even when the task is cancelled or raises so the span keeps its prompt link.
+                    if prompts and otel_span:
+                        tag_span(otel_span, prompts)
             ctx.test_run_item_id = self._post_completed_status(run_id, ctx)
 
             return {

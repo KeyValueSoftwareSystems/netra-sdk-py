@@ -21,6 +21,7 @@ from io import StringIO
 from typing import TYPE_CHECKING, AbstractSet, Any, Callable, Iterator, NamedTuple, Optional, TextIO
 
 from netra.instrumentation.instruments import InstrumentSet
+from netra.instrumentation.traceloop_fixups import apply_traceloop_fixups
 from netra.instrumentation.wiring.registry import CUSTOM_INSTRUMENTORS, SUBPROCESS_INSTRUMENTOR, InstrumentorSpec
 from netra.instrumentation.wiring.selection import InstrumentationSelection
 from netra.netra_logger import get_logger
@@ -159,6 +160,8 @@ def apply_traceloop_instrumentation(name: str, should_enrich_metrics: bool) -> N
             instruments=instruments,
             block_instruments=set(),
         )
+
+    apply_traceloop_fixups(name)
 
 
 @contextmanager

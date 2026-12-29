@@ -1,3 +1,4 @@
+import json
 import re
 from typing import Any, Dict, Optional, Union
 
@@ -8,6 +9,10 @@ from opentelemetry.sdk.trace import SpanProcessor
 from netra.netra_logger import get_logger
 
 logger = get_logger(__name__)
+
+
+class _JsonTooDeepError(Exception):
+    """Raised when JSON is nested deeper than the scrubber walks."""
 
 
 class ScrubbingSpanProcessor(SpanProcessor):  # type: ignore[misc]
@@ -53,6 +58,43 @@ class ScrubbingSpanProcessor(SpanProcessor):  # type: ignore[misc]
         "set-cookie",
     }
 
+    # Attributes holding JSON message lists; their strings are scrubbed one by one so the JSON stays valid.
+    JSON_ATTRIBUTES = {"input", "output"}
+
+    # JSON nested deeper than this, counting JSON inside JSON strings, is scrubbed as plain text.
+    MAX_JSON_DEPTH = 100
+    JSON_CONTAINER_START = re.compile(r"\s*[\[{]")
+
+    # Words that make a key inside JSON (tool arguments, message fields) sensitive.
+    SENSITIVE_JSON_KEY_WORDS = {
+        "password",
+        "passwd",
+        "pwd",
+        "secret",
+        "secrets",
+        "credential",
+        "credentials",
+        "cookie",
+        "authorization",
+        "bearer",
+    }
+    # Keys sensitive only as a whole, so that e.g. ``author`` or ``max_tokens`` are kept.
+    SENSITIVE_JSON_KEYS = {"auth", "apikey", "token"}
+    # ``<qualifier>_key`` / ``<qualifier>_token``, e.g. ``api_key``, ``accessToken``, but not ``keyword`` or ``sort_key``.
+    SENSITIVE_KEY_QUALIFIERS = {
+        "api",
+        "private",
+        "secret",
+        "access",
+        "refresh",
+        "session",
+        "id",
+        "auth",
+        "client",
+        "encryption",
+        "signing",
+    }
+
     def __init__(self):  # type: ignore[no-untyped-def]
         """Initialize the scrubbing span processor."""
         self.scrub_replacement = "[SCRUBBED]"
@@ -79,7 +121,12 @@ class ScrubbingSpanProcessor(SpanProcessor):  # type: ignore[misc]
             if hasattr(span, "_attributes") and span._attributes:
                 scrubbed_attributes = {}
                 for key, value in span._attributes.items():
-                    scrubbed_key, scrubbed_value = self._scrub_key_value(key, value)
+                    try:
+                        scrubbed_key, scrubbed_value = self._scrub_key_value(key, value)
+                    except Exception:
+                        # Fail closed: a value that can't be scrubbed is never exported as it was.
+                        logger.exception(f"Error scrubbing span attribute {key!r}")
+                        scrubbed_key, scrubbed_value = key, self.scrub_replacement
                     scrubbed_attributes[scrubbed_key] = scrubbed_value
 
                 # Replace the attributes with scrubbed versions
@@ -104,6 +151,8 @@ class ScrubbingSpanProcessor(SpanProcessor):  # type: ignore[misc]
             return key, self.scrub_replacement
 
         # Scrub value based on its type
+        if isinstance(value, str) and key in self.JSON_ATTRIBUTES:
+            return key, self._scrub_json_string(value)
         if isinstance(value, str):
             scrubbed_value = self._scrub_string_value(value)
             return key, scrubbed_value
@@ -147,6 +196,107 @@ class ScrubbingSpanProcessor(SpanProcessor):  # type: ignore[misc]
         # No extra fallback required now that we pre-scrub 13-19 digit sequences
 
         return scrubbed_value
+
+    def _scrub_json_string(self, value: str, depth: int = 0) -> str:
+        """Scrub the values inside a JSON value so it stays valid JSON; non-JSON text is scrubbed as a string.
+
+        Values and keys are scrubbed for patterns, as any other string is, and the value of a key naming a
+        credential (see :meth:`_is_sensitive_json_key`) is replaced. A string inside the JSON that holds a JSON
+        object or array, such as tool-call arguments, is scrubbed the same way. JSON nested too deep to walk is
+        scrubbed as a string.
+
+        Args:
+            value: The attribute value
+            depth: How deep in enclosing JSON the value sits
+
+        Returns:
+            The scrubbed value, unchanged when nothing was scrubbed
+        """
+        try:
+            parsed = json.loads(value)
+        except (ValueError, RecursionError):
+            return self._scrub_string_value(value)
+        try:
+            scrubbed = self._scrub_json_values(parsed, depth + 1)
+        except (_JsonTooDeepError, RecursionError):
+            return self._scrub_string_value(value)
+        return value if scrubbed == parsed else json.dumps(scrubbed, ensure_ascii=False)
+
+    def _scrub_json_values(self, value: Any, depth: int) -> Any:
+        """Recursively scrub sensitive patterns from the keys, strings and numbers of parsed JSON.
+
+        Args:
+            value: The parsed JSON value
+            depth: How deep in the JSON the value sits
+
+        Returns:
+            The value with every matching key, string or number replaced
+
+        Raises:
+            _JsonTooDeepError: When the JSON is nested deeper than ``MAX_JSON_DEPTH``.
+        """
+        if depth > self.MAX_JSON_DEPTH:
+            raise _JsonTooDeepError()
+        if isinstance(value, str):
+            if self.JSON_CONTAINER_START.match(value):
+                return self._scrub_json_string(value, depth)
+            return self._scrub_string_value(value)
+        if isinstance(value, dict):
+            return self._scrub_json_object(value, depth)
+        if isinstance(value, list):
+            return [self._scrub_json_values(item, depth + 1) for item in value]
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            # A number can still be a card or phone number.
+            return value if self._scrub_string_value(str(value)) == str(value) else self.scrub_replacement
+        return value
+
+    def _scrub_json_object(self, value: Dict[str, Any], depth: int) -> Dict[str, Any]:
+        """Scrub a parsed JSON object's keys and values.
+
+        A credential key's value is replaced, and keys are scrubbed for patterns. A scrubbed key that clashes
+        with another key gets a numeric suffix, so no value is lost.
+
+        Args:
+            value: The parsed JSON object
+            depth: How deep in the JSON the object sits
+
+        Returns:
+            A new object with every matching key and value replaced
+        """
+        scrubbed: Dict[str, Any] = {}
+        for key, item in value.items():
+            new_key = self._scrub_string_value(key)
+            if new_key != key:
+                base, suffix = new_key, 1
+                while new_key in scrubbed or new_key in value:
+                    new_key, suffix = f"{base}_{suffix}", suffix + 1
+            if self._is_sensitive_json_key(key) and item is not None and not isinstance(item, (dict, list)):
+                scrubbed[new_key] = self.scrub_replacement
+            else:
+                scrubbed[new_key] = self._scrub_json_values(item, depth + 1)
+        return scrubbed
+
+    def _is_sensitive_json_key(self, key: str) -> bool:
+        """Check whether a key inside JSON names a credential.
+
+        Matched by whole words of the key (``dbPassword``, ``x-api-key``, ``access_token``) rather than by
+        substring as attribute keys are, so ordinary argument names such as ``author``, ``keyword`` or
+        ``timespan`` keep their values.
+
+        Args:
+            key: The key to check
+
+        Returns:
+            True if the key names a credential, False otherwise
+        """
+        normalized = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", key).lower()
+        normalized = re.sub(r"[^a-z0-9]+", "_", normalized).strip("_")
+        if normalized in self.SENSITIVE_JSON_KEYS:
+            return True
+        words = normalized.split("_")
+        if any(word in self.SENSITIVE_JSON_KEY_WORDS for word in words):
+            return True
+        return len(words) > 1 and words[-1] in ("key", "token") and words[-2] in self.SENSITIVE_KEY_QUALIFIERS
 
     def _scrub_dict_value(self, value: Dict[str, Any]) -> Dict[str, Any]:
         """Recursively scrub sensitive data from a dictionary value.

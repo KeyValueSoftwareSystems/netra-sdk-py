@@ -26,7 +26,7 @@ from opentelemetry.semconv_ai import SUPPRESS_LANGUAGE_MODEL_INSTRUMENTATION_KEY
 from opentelemetry.trace import Span
 
 from netra.config import Config, get_attribute_max_len
-from netra.content_capture import is_content_capture_enabled
+from netra.instrumentation.span_utils import should_send_prompts
 from netra.netra_logger import get_logger
 from netra.span_wrapper import SpanType
 
@@ -57,11 +57,6 @@ def should_suppress_instrumentation() -> bool:
         context_api.get_value(_SUPPRESS_INSTRUMENTATION_KEY)
         or context_api.get_value(SUPPRESS_LANGUAGE_MODEL_INSTRUMENTATION_KEY)
     )
-
-
-def should_send_prompts() -> bool:
-    """Whether call content may be recorded (``trace_content``, or a per-context override)."""
-    return is_content_capture_enabled()
 
 
 # --------------------------------------------------------------------------------------
