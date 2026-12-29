@@ -539,8 +539,9 @@ class TestEmailPatternIsLinearTime:
             "a." * (LENGTH // 2),
             "a." * (LENGTH // 2) + "@",
             "a@" + "a." * (LENGTH // 2),
+            "a@a." * (LENGTH // 4),
         ],
-        ids=["dotted-run", "dotted-run-then-at", "at-then-dotted-run"],
+        ids=["dotted-run", "dotted-run-then-at", "at-then-dotted-run", "repeated-addresses"],
     )
     def test_adversarial_input_is_scrubbed_quickly(self, adversarial):
         processor = ScrubbingSpanProcessor()
@@ -549,11 +550,18 @@ class TestEmailPatternIsLinearTime:
         processor._scrub_string_value(adversarial)
         elapsed = time.perf_counter() - start
 
-        assert elapsed < 0.5, f"scrubbing took {elapsed:.2f}s"
+        assert elapsed < 0.1, f"scrubbing took {elapsed:.2f}s"
 
     @pytest.mark.parametrize(
         "email",
-        ["john.doe@example.com", "a+tag@sub.domain.co.uk", "UPPER@EXAMPLE.ORG", "x_y%z@host-name.io"],
+        [
+            "john.doe@example.com",
+            "a+tag@sub.domain.co.uk",
+            "UPPER@EXAMPLE.ORG",
+            "x_y%z@host-name.io",
+            "n" * 70 + "@example.com",
+            "a@" + "d" * 70 + ".com",
+        ],
     )
     def test_still_scrubs_ordinary_emails(self, email):
         processor = ScrubbingSpanProcessor()

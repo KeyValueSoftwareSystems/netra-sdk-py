@@ -479,7 +479,7 @@ Netra SDK can be configured using the following environment variables:
 | `NETRA_DISABLE_BATCH` | Disable batch span processor (`true`/`false`) | `false` |
 | `NETRA_TRACE_CONTENT` | Whether to record content such as prompts, replies, function inputs and outputs, HTTP bodies, SQL and call audio (`true`/`false`). See [Turning Content Capture Off](#turning-content-capture-off) | `true` |
 | `NETRA_AUDIO_CAPTURE` | Send LiveKit call audio to Netra (`true`/`false`). `false` turns off only the audio and keeps transcripts. `true` does not bring audio back when `NETRA_TRACE_CONTENT` is `false` | `true` |
-| `NETRA_REDACT_HEADERS` | Comma-separated extra HTTP header names to redact, on top of the built-in rules. See [Secrets Are Always Redacted](#secrets-are-always-redacted) | `None` |
+| `NETRA_REDACT_HEADERS` | Comma-separated extra names to redact in HTTP headers and URL query parameters, on top of the built-in rules. See [Secrets Are Always Redacted](#secrets-are-always-redacted) | `None` |
 | `NETRA_ENV` | Deployment environment (e.g., `prod`, `staging`, `dev`) | `local` |
 | `NETRA_RESOURCE_ATTRS` | JSON string of custom resource attributes | `{}` |
 | `NETRA_PROPAGATE_BAGGAGE_HOSTS` | Comma-separated hosts (subdomains included) that may receive session, user and tenant ids and custom attributes in the `baggage` header of outgoing requests. Other hosts get no `baggage` header at all | Empty (sent to no host) |
@@ -529,9 +529,11 @@ The setting covers traces and call audio, not metrics. If you turn metrics on, t
 
 Whatever `trace_content` is set to, Netra removes credentials before spans leave your process:
 
-- **HTTP headers**: `Authorization`, `Cookie`, `Set-Cookie`, `X-API-Key` and any header whose name contains a credential word such as `key`, `token`, `secret`, `password`, `signature` or `credential` (`X-Goog-Api-Key`, `X-Session-Token`) are recorded as `[REDACTED]`. Headers such as `Idempotency-Key` and `X-RateLimit-Remaining-Tokens` are kept. To redact more headers, list them in `NETRA_REDACT_HEADERS`.
-- **URLs**: `user:password@` is removed, and the values of query parameters such as `api_key`, `key`, `token`, `access_token`, `code`, `sig` and `signature` are recorded as `REDACTED`.
+- **HTTP headers**: `Authorization`, `Cookie`, `Set-Cookie`, `X-API-Key` and any header whose name contains a credential word such as `key`, `token`, `secret`, `password`, `signature` or `credential` (`X-Goog-Api-Key`, `X-Session-Token`) are recorded as `[REDACTED]`.
+- **URLs**: `user:password@` is replaced with `REDACTED:REDACTED@`, and the values of query parameters whose names look like credentials (`api_key`, `access_token`, `code`, `sig`) are recorded as `REDACTED`.
 - **DSPy**: language model objects are recorded as their model name only, and arguments such as `api_key` are dropped.
+
+Names that only look like credentials, such as `Idempotency-Key`, `X-RateLimit-Remaining-Tokens`, `Cache-Key` and `page_token`, are kept. To redact more headers and query parameters, or one of these, list the names in `NETRA_REDACT_HEADERS`.
 
 The rules go by name, so a secret under another name, in a request body or in a URL path is still recorded.
 

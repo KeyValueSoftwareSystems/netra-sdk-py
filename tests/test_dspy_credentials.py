@@ -7,7 +7,8 @@ LM wrappers used to dump the merged ``lm.kwargs`` + call kwargs into
 
 import asyncio
 import json
-from typing import Any, Dict, Optional
+from types import MappingProxyType
+from typing import Any, Dict, NamedTuple, Optional
 
 import pytest
 from opentelemetry.sdk.trace import TracerProvider
@@ -15,12 +16,17 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.semconv_ai import SpanAttributes
 
-from netra.instrumentation.libraries.dspy.utils import get_llm_invocation_parameters, redact_sensitive_arguments
+from netra.instrumentation.libraries.dspy.utils import (
+    get_llm_invocation_parameters,
+    redact_sensitive_arguments,
+    safe_json_dumps,
+)
 from netra.instrumentation.libraries.dspy.wrappers import (
     LMAsyncCallWrapper,
     LMCallWrapper,
     ModuleForwardSyncWrapper,
     PredictForwardWrapper,
+    ToolCallWrapper,
 )
 
 SECRET = "sk-FAKE-SECRET-123"
@@ -159,3 +165,72 @@ def test_module_forward_lm_argument_does_not_export_credentials(tracer: Any, exp
     exported = json.dumps([dict(span.attributes or {}) for span in exporter.get_finished_spans()])
     for secret in (SECRET, INTERNAL_HOST):
         assert secret not in exported
+
+
+class _Options(NamedTuple):
+    api_key: str
+    region: str
+
+
+class _DictObject:
+    """Converted to JSON through its ``dict()`` method."""
+
+    def dict(self) -> Dict[str, Any]:
+        return {"nested": ({"api_key": SECRET},), "region": "eu"}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"api_key": SECRET},
+        {"config": {"api_key": SECRET, "temperature": 0.3}},
+        {"options": ({"api_key": SECRET},)},
+        {"options": _Options(api_key=SECRET, region="eu")},
+        {"options": _DictObject()},
+        {"options": MappingProxyType({"api_key": SECRET})},
+        {"default_headers": {"X-Api-Key": SECRET}},
+    ],
+    ids=["argument", "config", "tuple", "namedtuple", "dict-method", "mapping-proxy", "headers"],
+)
+@pytest.mark.parametrize("wrapper", [PredictForwardWrapper, ModuleForwardSyncWrapper, ToolCallWrapper])
+def test_credentials_in_inputs_and_outputs_are_not_exported(
+    tracer: Any, exporter: InMemorySpanExporter, wrapper: Any, arguments: Dict[str, Any]
+) -> None:
+    instance = type("Anything", (), {"signature": None, "name": "tool", "desc": ""})()
+
+    result = wrapper(tracer)(lambda **kwargs: kwargs, instance, (), {"question": "q", **arguments})
+
+    assert result == {"question": "q", **arguments}
+    exported = _exported_text(exporter)
+    assert SECRET not in exported
+    attributes = dict(exporter.get_finished_spans()[0].attributes or {})
+    assert "question" in attributes["gen_ai.request.input"]
+    assert "question" in attributes["gen_ai.response.output"]
+
+
+@pytest.mark.unit
+def test_an_argument_that_cannot_be_serialized_hides_neither_the_rest_nor_a_credential() -> None:
+    client = _OpaqueClient()
+    circular: Dict[str, Any] = {"client": client}
+    circular["self"] = circular
+
+    dumped = json.loads(safe_json_dumps({"question": "q", "api_key": SECRET, "state": circular}))
+
+    assert dumped == {"question": "q", "state": "<dict>"}
+
+
+@pytest.mark.unit
+def test_a_class_argument_is_recorded_by_name() -> None:
+    assert "_OpaqueClient" in json.loads(safe_json_dumps({"response_format": _OpaqueClient}))["response_format"]
+
+
+@pytest.mark.unit
+def test_calling_a_tool_prints_nothing(tracer: Any, capsys: pytest.CaptureFixture[str]) -> None:
+    instance = type("Tool", (), {"name": "search", "desc": ""})()
+
+    ToolCallWrapper(tracer)(lambda **kwargs: "ok", instance, (), {"api_key": SECRET})
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == ""

@@ -56,18 +56,20 @@ class DSPyJSONEncoder(json.JSONEncoder):
 
                 if hasattr(o, "_asdict"):
                     # convert namedtuples to dictionaries
-                    return o._asdict()
+                    return redact_sensitive_arguments(o._asdict())
                 if isinstance(o, Example):
                     # handles Prediction objects and other sub-classes of Example
-                    return getattr(o, "_store", {})
+                    return redact_sensitive_arguments(getattr(o, "_store", {}))
             except ImportError:
                 pass
 
             if is_dspy_language_model(o):
                 return describe_language_model(o)
 
-            # Fallback for other objects. Their attributes can hold credentials
-            # (an LM-like object's ``kwargs["api_key"]``), so drop those keys.
+            if isinstance(o, type):  # e.g. a Pydantic model passed as ``response_format``
+                return repr(o)
+
+            # Fallback for other objects
             if hasattr(o, "dict") and callable(o.dict):
                 return redact_sensitive_arguments(o.dict())
             if hasattr(o, "__dict__"):
@@ -78,13 +80,30 @@ class DSPyJSONEncoder(json.JSONEncoder):
 def safe_json_dumps(obj: Any, **kwargs: Any) -> str:
     """
     Safely serialize an object to JSON, handling non-serializable objects.
+
+    Every DSPy input and output is recorded through here, so this is where
+    credential-like keys are dropped. When *obj* can't be serialized (a circular
+    reference), its parts that fail are recorded by type name; their ``repr``
+    could contain a credential.
     """
     if "cls" not in kwargs:
         kwargs["cls"] = DSPyJSONEncoder
     try:
         return json.dumps(redact_sensitive_arguments(obj), **kwargs)
-    except (TypeError, ValueError):
-        return repr(obj)
+    except (TypeError, ValueError, RecursionError):
+        if isinstance(obj, dict):
+            return json.dumps(
+                {str(k): _to_json_value(v, **kwargs) for k, v in obj.items() if not is_sensitive_argument_name(k)}
+            )
+        return json.dumps(f"<{type(obj).__name__}>")
+
+
+def _to_json_value(obj: Any, **kwargs: Any) -> Any:
+    """Return *obj* as plain JSON data without credentials, or its type name if it can't be serialized."""
+    try:
+        return json.loads(json.dumps(redact_sensitive_arguments(obj), **kwargs))
+    except (TypeError, ValueError, RecursionError):
+        return f"<{type(obj).__name__}>"
 
 
 def flatten_attributes(mapping: Mapping[str, Any]) -> Iterator[Tuple[str, AttributeValue]]:
@@ -144,9 +163,11 @@ def convert_to_dict(obj: Any) -> Any:
     elif hasattr(obj, "dict") and callable(obj.dict):
         return obj.dict()
     elif hasattr(obj, "__dict__"):
-        return redact_sensitive_arguments(obj.__dict__)
+        return obj.__dict__
     elif isinstance(obj, dict):
         return {key: convert_to_dict(value) for key, value in obj.items()}
+    elif isinstance(obj, tuple) and hasattr(obj, "_asdict"):  # keep field names, so credentials are found by name
+        return convert_to_dict(obj._asdict())
     elif isinstance(obj, (list, tuple)):
         return [convert_to_dict(item) for item in obj]
     return obj
@@ -186,6 +207,7 @@ _SENSITIVE_ARGUMENT_NAMES = frozenset(
     {
         "api_key",
         "apikey",
+        "api_keys",
         "api_base",
         "base_url",
         "token",
@@ -195,25 +217,34 @@ _SENSITIVE_ARGUMENT_NAMES = frozenset(
         "client_secret",
         "authorization",
         "headers",
-        "extra_headers",
+        "credentials",
+        "passwd",
+        "jwt",
+        "_secret_value",  # pydantic SecretStr
     }
 )
-_SENSITIVE_ARGUMENT_SUFFIXES = ("_key", "_secret", "_token", "_password")
+_SENSITIVE_ARGUMENT_SUFFIXES = ("_key", "_secret", "_token", "_password", "_headers", "_credentials")
 
 
 def is_sensitive_argument_name(name: Any) -> bool:
     """Return True for argument names that may hold credentials or endpoints."""
     if not isinstance(name, str):
         return False
-    lowered = name.lower()
+    lowered = name.lower().replace("-", "_")
     return lowered in _SENSITIVE_ARGUMENT_NAMES or lowered.endswith(_SENSITIVE_ARGUMENT_SUFFIXES)
 
 
 def redact_sensitive_arguments(obj: Any) -> Any:
-    """Recursively drop credential-like keys from dicts before they are exported."""
-    if isinstance(obj, dict):
+    """Recursively drop credential-like keys from dicts before they are exported.
+
+    Other objects are returned as they are; ``DSPyJSONEncoder`` calls this again on
+    what it turns them into.
+    """
+    if isinstance(obj, tuple) and hasattr(obj, "_asdict"):  # a namedtuple, whose field names JSON would lose
+        obj = obj._asdict()
+    if isinstance(obj, Mapping):
         return {k: redact_sensitive_arguments(v) for k, v in obj.items() if not is_sensitive_argument_name(k)}
-    if isinstance(obj, list):
+    if isinstance(obj, (list, tuple)):
         return [redact_sensitive_arguments(item) for item in obj]
     return obj
 

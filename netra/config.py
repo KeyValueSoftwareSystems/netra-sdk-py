@@ -1,7 +1,6 @@
 import json
 import os
-import warnings
-from typing import Any, Dict, FrozenSet, List, Optional, Tuple
+from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Tuple
 
 from opentelemetry.util.re import parse_env_headers
 
@@ -311,15 +310,16 @@ class Config:
         Secrets mounted from Kubernetes or ``.env`` files often end in a newline,
         which HTTP clients reject as a header value; the upstream exporter then
         logs the full key on every failed batch. A key that still contains a
-        control character after stripping is dropped with a warning.
+        control character after stripping is dropped with a notice.
         """
         api_key = (os.getenv("NETRA_API_KEY") or "").strip()
         if not api_key:
             return None
         if _has_control_characters(api_key):
-            warnings.warn(
-                "NETRA_API_KEY contains control characters and was ignored; telemetry will not be authenticated.",
-                stacklevel=3,
+            logger.notice(
+                "netra: NETRA_API_KEY contains control characters and was ignored, so it is not sent with traces. "
+                "Fix: remove line breaks and other control characters from it.",
+                level=NoticeLevel.ERROR,
             )
             return None
         return api_key
@@ -327,13 +327,14 @@ class Config:
     def _parse_headers(self, headers: Optional[str] | Dict[str, str]) -> Dict[str, str] | Any:
         """Parse headers from parameter or environment variable.
 
-        String values are stripped, and a header whose value still contains a
-        control character is dropped with a warning that names the header but
+        Names and string values are stripped, and a header that still contains a
+        control character is dropped with a notice that names the header but
         never its value.
         """
         headers = headers or os.getenv("NETRA_HEADERS")
+        parsed: Mapping[str, str]
         if isinstance(headers, str):
-            parsed = parse_env_headers(headers)
+            parsed = parse_env_headers(self._drop_entries_with_control_characters(headers))
         elif isinstance(headers, dict):
             parsed = headers
         else:
@@ -341,16 +342,32 @@ class Config:
 
         cleaned: Dict[str, Any] = {}
         for name, value in parsed.items():
+            name = name.strip()
             if isinstance(value, str):
                 value = value.strip()
-                if _has_control_characters(value):
-                    warnings.warn(
-                        f"Netra header {name!r} contains control characters and was ignored.",
-                        stacklevel=4,
-                    )
-                    continue
+            if _has_control_characters(name) or (isinstance(value, str) and _has_control_characters(value)):
+                logger.notice("netra: header %r contains control characters and was ignored.", name)
+                continue
             cleaned[name] = value
         return cleaned
+
+    @staticmethod
+    def _drop_entries_with_control_characters(headers: str) -> str:
+        """Remove the ``name=value`` entries of a header string that contain a control character.
+
+        Done before ``parse_env_headers``, which logs an entry it can't parse in full, value included.
+        """
+        kept = []
+        for entry in headers.split(","):
+            entry = entry.strip()
+            if not _has_control_characters(entry):
+                kept.append(entry)
+                continue
+            name, separator, _ = entry.partition("=")
+            # Without a clean name before "=", the text may be part of a value, so it isn't shown.
+            shown = repr(name.strip()) if separator and not _has_control_characters(name.strip()) else "entry"
+            logger.notice("netra: header %s contains control characters and was ignored.", shown)
+        return ",".join(kept)
 
     def _validate_api_key(self) -> None:
         """Validate that an API key exists for Netra endpoints.

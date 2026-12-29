@@ -15,10 +15,13 @@ import time
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Awaitable, Callable, Dict, List, Optional
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from netra.config import Config
 from netra.instrumentation.libraries.livekit import audio_sender as audio_sender_module
@@ -57,6 +60,8 @@ from netra.instrumentation.libraries.livekit.audio_types import (
     SpeakerRole,
     pcm_byte_offset_at,
 )
+from netra.instrumentation.libraries.livekit.trace_processor import SpanMappingProcessor
+from netra.instrumentation.libraries.livekit.utils import LIVEKIT_SCOPE_NAME
 
 # 24kHz mono 16-bit — what livekit-agents delivers by default.
 SAMPLE_RATE_HZ = 24000
@@ -168,10 +173,11 @@ class _IngestHandler(BaseHTTPRequestHandler):
         )
         if self.recorder.delay_seconds:
             time.sleep(self.recorder.delay_seconds)
+        # Before the response goes out: the client may react to it before this thread runs again.
+        self.recorder.mark_answered()
         self.send_response(self.recorder.status_code)
         self.send_header("Content-Length", "0")
         self.end_headers()
-        self.recorder.mark_answered()
 
     def log_message(self, format: str, *args: Any) -> None:
         """Silence the default stderr access log."""
@@ -570,6 +576,20 @@ class TestAudioChunkSenderFailures:
         assert len(recorder.snapshot()) == 1
         assert "circuit_tripped" in sender.stats.incomplete_reasons()
         assert "session_last_missing" in sender.stats.incomplete_reasons()
+
+    def test_uploads_run_in_parallel_once_one_is_accepted(self, ingest_server) -> None:
+        url, recorder = ingest_server
+        recorder.delay_seconds = 0.1
+
+        async def scenario(sender: AudioChunkSender) -> None:
+            enqueue_frames(sender, 6, role=SpeakerRole.USER, span_id=USER_SPAN_ID)
+
+        run_call(url, scenario, max_batch_frames=1)
+
+        requests = recorder.snapshot()
+        assert requests[1].answered_before == 1
+        # Requests still unanswered when a later chunk arrived.
+        assert max(index - request.answered_before for index, request in enumerate(requests)) >= 1
 
     def test_a_retry_does_not_go_out_once_another_post_tripped_the_circuit(self, monkeypatch) -> None:
         attempts: List[httpx.Request] = []
@@ -1562,3 +1582,47 @@ class TestAudioCaptureSwitches:
         message, *args = fake_logger.info.call_args.args
         assert "OFF" in message
         assert "NETRA_AUDIO_CAPTURE is false" in args
+
+    def test_audio_capture_true_does_not_bring_audio_back(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._authenticated_env(monkeypatch)
+        monkeypatch.setenv("NETRA_AUDIO_CAPTURE", "true")
+
+        config = Config(trace_content=False)
+
+        assert config.audio_endpoint() is None
+        assert config.audio_off_reason == "trace_content is off"
+
+    @pytest.mark.parametrize("audio_capture, starts", [("false", 0), (None, 1)])
+    def test_session_start_captures_audio_only_when_it_is_on(
+        self, monkeypatch: pytest.MonkeyPatch, audio_capture: Optional[str], starts: int
+    ) -> None:
+        from netra import config as config_module
+        from netra.instrumentation.libraries.livekit import wrappers
+
+        self._authenticated_env(monkeypatch)
+        if audio_capture is not None:
+            monkeypatch.setenv("NETRA_AUDIO_CAPTURE", audio_capture)
+        monkeypatch.setattr(config_module, "_active_config", Config())
+        started = AsyncMock()
+        monkeypatch.setattr(wrappers, "start_audio_capture", started)
+        monkeypatch.setattr(wrappers, "_trace_id_of", lambda span: 1)
+
+        asyncio.run(wrappers._after_start(MagicMock(), "session"))
+
+        assert started.await_count == starts
+
+    def test_transcripts_are_kept_with_only_audio_off(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._authenticated_env(monkeypatch)
+        monkeypatch.setenv("NETRA_AUDIO_CAPTURE", "false")
+        Config()
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        provider.add_span_processor(SpanMappingProcessor())
+
+        with provider.get_tracer(LIVEKIT_SCOPE_NAME).start_as_current_span("user_turn") as span:
+            span.set_attribute("lk.user_transcript", "book a table")
+
+        attributes = exporter.get_finished_spans()[0].attributes
+        assert attributes["lk.user_transcript"] == "book a table"
+        assert "book a table" in attributes["output"]

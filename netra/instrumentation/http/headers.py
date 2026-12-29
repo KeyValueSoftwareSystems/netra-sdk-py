@@ -10,13 +10,14 @@ transport and exports it on the other three.
 The set lives here so there is exactly one place to add to. The two sanitizers
 differ only in the shape they read from, not in policy.
 
-A header is sensitive when its name is in the explicit set, or when one of its
+One rule decides which names are secret, for headers and for URL query
+parameters (``url.py``): the name is in the explicit set, or one of its
 segments is a credential word (``x-goog-api-key``, ``x-session-token``) or ends
-in one (``apikey``, ``x-authtoken``). Names are compared with ``_`` folded to
-``-``, so ``api_key`` and ``api-key`` are the same header -- which is also how
-the upstream OTel instrumentations record them. Whole segments, not
-substrings, so rate-limit headers such as ``x-ratelimit-remaining-tokens``
-stay readable.
+in one (``apikey``, ``x-authtoken``), unless it is a known exception such as
+``cache-key``. Names are compared with ``_`` folded to ``-``, so ``api_key`` and
+``api-key`` are the same name -- which is also how the upstream OTel
+instrumentations record headers. Whole segments, not substrings, so rate-limit
+headers such as ``x-ratelimit-remaining-tokens`` stay readable.
 """
 
 import re
@@ -35,6 +36,10 @@ SENSITIVE_HEADERS: FrozenSet[str] = frozenset(
         "api-key",
         "apikey",
         "x-apikey",
+        "api-keys",
+        "x-api-keys",
+        "auth",
+        "x-auth",
         "x-auth-token",
         "proxy-authorization",
         "x-goog-api-key",
@@ -42,20 +47,47 @@ SENSITIVE_HEADERS: FrozenSet[str] = frozenset(
         "ocp-apim-subscription-key",
         "x-csrf-token",
         "x-xsrf-token",
+        # Mostly query parameters: OAuth codes and assertions, and Azure's signature.
+        "code",
+        "sig",
+        "client-assertion",
     }
 )
 
-# Any header containing one of these as a whole ``-``/``_``-separated segment is redacted.
-SENSITIVE_HEADER_SEGMENTS: FrozenSet[str] = frozenset({"key", "token", "secret", "password", "signature", "credential"})
+# Any name containing one of these as a whole ``-``/``_``-separated segment is redacted.
+SENSITIVE_NAME_SEGMENTS: FrozenSet[str] = frozenset(
+    {"signature", "credential", "credentials", "secrets", "passwd", "pwd", "jwt"}
+)
 
-# A segment ending in one of these is a run-together credential name (``apikey``,
-# ``authtoken``, ``clientsecret``) and is redacted too.
+# A segment that is or ends in one of these is redacted too, which covers run-together
+# names (``apikey``, ``authtoken``, ``clientsecret``).
 SENSITIVE_SEGMENT_SUFFIXES: Tuple[str, ...] = ("key", "token", "secret", "password")
+
+# Ordinary words that happen to end in one of the suffixes.
+_NON_SENSITIVE_SEGMENTS: FrozenSet[str] = frozenset(
+    {"monkey", "turkey", "donkey", "hotkey", "hockey", "jockey", "whiskey"}
+)
 
 _SEGMENT_SEPARATORS = re.compile(r"[-_]")
 
-# Segment matches that carry no credential and are useful for debugging.
-NON_SENSITIVE_HEADERS: FrozenSet[str] = frozenset({"idempotency-key", "sec-websocket-key"})
+# Names that match the segment rule but carry no credential. Compared without a leading ``x-``.
+NON_SENSITIVE_NAMES: FrozenSet[str] = frozenset(
+    {
+        "idempotency-key",
+        "sec-websocket-key",
+        "access-control-allow-credentials",
+        "cache-key",
+        "surrogate-key",
+        "partition-key",
+        "sort-key",
+        "page-token",
+        "next-page-token",
+        "token-count",
+        # OAuth's ``token_type=bearer`` / ``token_type_hint=refresh_token``
+        "token-type",
+        "token-type-hint",
+    }
+)
 
 
 def normalize_header_name(name: str) -> str:
@@ -63,14 +95,11 @@ def normalize_header_name(name: str) -> str:
     return name.lower().replace("_", "-")
 
 
-def is_sensitive_name_segment(segment: str) -> bool:
-    """Return whether one ``-``/``_``-separated piece of a name marks it as a credential."""
-    return segment in SENSITIVE_HEADER_SEGMENTS or segment.endswith(SENSITIVE_SEGMENT_SUFFIXES)
-
-
-def has_sensitive_segment(name: str) -> bool:
-    """Return whether any ``-``/``_``-separated segment of a lower-cased *name* is a credential word."""
-    return any(is_sensitive_name_segment(segment) for segment in _SEGMENT_SEPARATORS.split(name))
+def _is_sensitive_segment(segment: str) -> bool:
+    """Return whether one ``-``/``_``-separated piece of a lower-cased name marks it as a credential."""
+    if segment in SENSITIVE_NAME_SEGMENTS:
+        return True
+    return segment.endswith(SENSITIVE_SEGMENT_SUFFIXES) and segment not in _NON_SENSITIVE_SEGMENTS
 
 
 def get_sensitive_headers() -> FrozenSet[str]:
@@ -89,24 +118,24 @@ def get_sensitive_headers() -> FrozenSet[str]:
 
 
 def is_sensitive_header(name: str, sensitive: Optional[FrozenSet[str]] = None) -> bool:
-    """Return whether a header's value must be redacted.
+    """Return whether the value of a header or query parameter must be redacted.
 
     Args:
-        name: The header name, in any case.
+        name: The header or parameter name, in any case.
         sensitive: The explicit name set to check, from :func:`get_sensitive_headers`.
             Looked up when omitted.
 
     Returns:
-        True when the name (with ``_`` read as ``-``) is in the explicit set, or
-        when a ``-``/``_``-separated segment is or ends in a credential word and
-        the name is not in :data:`NON_SENSITIVE_HEADERS`.
+        True when the name (with ``_`` read as ``-``) is in the explicit set, which
+        includes ``NETRA_REDACT_HEADERS`` and so wins over the exceptions, or when a
+        segment is a credential word and the name is not in :data:`NON_SENSITIVE_NAMES`.
     """
     normalized = normalize_header_name(name)
     if normalized in (get_sensitive_headers() if sensitive is None else sensitive):
         return True
-    if normalized in NON_SENSITIVE_HEADERS:
+    if normalized.removeprefix("x-") in NON_SENSITIVE_NAMES:
         return False
-    return has_sensitive_segment(normalized)
+    return any(_is_sensitive_segment(segment) for segment in _SEGMENT_SEPARATORS.split(normalized))
 
 
 def sanitize_header_mapping(headers: Mapping[str, str]) -> Dict[str, str]:
