@@ -1,14 +1,13 @@
 import json
-import os
 from typing import Any, Optional
 
-from opentelemetry import context as context_api
 from opentelemetry.semconv_ai import SpanAttributes
 from opentelemetry.trace import Span
 from opentelemetry.trace.status import Status, StatusCode
 
 from netra.config import Config
-from netra.instrumentation.span_utils import _safe_set_attribute
+from netra.instrumentation.message_builder import build_messages
+from netra.instrumentation.span_utils import _safe_set_attribute, should_send_prompts
 from netra.netra_logger import get_logger
 from netra.span_wrapper import SpanType
 
@@ -52,19 +51,6 @@ NETRA_SPAN_TYPE_ATTR = f"{Config.LIBRARY_NAME}.span.type"
 MAX_CONTENT_LENGTH = 10_000
 
 
-def should_send_prompts() -> bool:
-    """Whether prompt/completion content may be recorded on spans.
-
-    Mirrors the convention used by the other Netra instrumentations:
-    content capture is on unless TRACELOOP_TRACE_CONTENT is "false"
-    (Config sets that env var from its ``trace_content`` setting), and can
-    be force-enabled per-context via ``override_enable_content_tracing``.
-    """
-    return (os.getenv("TRACELOOP_TRACE_CONTENT") or "true").lower() == "true" or bool(
-        context_api.get_value("override_enable_content_tracing")
-    )
-
-
 def _serialize(value: Any) -> str:
     """
     Serialize a value to a span-safe string.
@@ -87,17 +73,8 @@ def _serialize(value: Any) -> str:
 
 
 def _build_message_array(role: str, content: str) -> str:
-    """
-    Build a JSON-serialized message array for span input/output attributes.
-
-    Args:
-        role (str): The conversation role (e.g. "user", "assistant", "tool").
-        content (str): The message content to include.
-
-    Returns:
-        str: A JSON string of the form ``[{"role": role, "content": content}]``.
-    """
-    return json.dumps([{"role": role, "content": content}])
+    """Build a JSON-serialized message array for span input/output attributes."""
+    return build_messages([{"role": role, "content": content}])
 
 
 def set_turn_request_attributes(

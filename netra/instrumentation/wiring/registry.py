@@ -207,13 +207,6 @@ CUSTOM_INSTRUMENTORS: dict[InstrumentSet, tuple[InstrumentorSpec, ...]] = {
     InstrumentSet.DJANGO: (
         InstrumentorSpec(("django",), "opentelemetry.instrumentation.django", "DjangoInstrumentor"),
     ),
-    InstrumentSet.ELASTICSEARCH: (
-        InstrumentorSpec(
-            ("elasticsearch",),
-            "opentelemetry.instrumentation.elasticsearch",
-            "ElasticsearchInstrumentor",
-        ),
-    ),
     InstrumentSet.FALCON: (
         InstrumentorSpec(("falcon",), "opentelemetry.instrumentation.falcon", "FalconInstrumentor"),
     ),
