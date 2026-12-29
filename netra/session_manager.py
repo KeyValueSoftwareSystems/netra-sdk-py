@@ -581,9 +581,10 @@ class SessionManager:
         anything :meth:`set_session_context` attached inside the block.
 
         Args:
-            session_id: Session identifier to put in baggage, if any.
-            user_id: User identifier to put in baggage, if any.
-            tenant_id: Tenant identifier to put in baggage, if any.
+            session_id: Session identifier to put in baggage. ``None`` inherits the
+                enclosing value; ``""`` removes it for the block.
+            user_id: User identifier, with the same ``None``/``""`` meaning.
+            tenant_id: Tenant identifier, with the same ``None``/``""`` meaning.
 
         Yields:
             None. The session baggage is active for the duration of the block.
@@ -592,14 +593,18 @@ class SessionManager:
         # keeps its concrete OTel type here; both paths share _build_session_context,
         # which is what keeps the baggage keys from drifting.
         current = otel_context.get_current()
-        ctx = _build_session_context(
+        built = _build_session_context(
             current,
             session_id=session_id,
             user_id=user_id,
             tenant_id=tenant_id,
         )
+        ctx = built if built is not None else current
+        for key, value in (("session_id", session_id), ("user_id", user_id), ("tenant_id", tenant_id)):
+            if value == "":
+                ctx = baggage.remove_baggage(key, ctx)
         # Always attach so the detach discards sticky attaches made inside.
-        token = otel_context.attach(ctx if ctx is not None else current)
+        token = otel_context.attach(ctx)
         try:
             yield
         finally:
@@ -609,18 +614,24 @@ class SessionManager:
     def clear_session_context() -> None:
         """Remove session_id, user_id and tenant_id from the current context.
 
-        Sticky like :meth:`set_session_context`; already-started spans keep their ids.
+        Sticky like :meth:`set_session_context`, so an enclosing span, decorated
+        function or scope brings the old ids back when it exits. Already-started
+        spans keep their ids.
         """
         try:
             current = otel_context.get_current()
             ctx = current
-            for key in _SESSION_BAGGAGE_KEYS:
+            for key in _SESSION_ATTR_KEYS:
                 if baggage.get_baggage(key, ctx) is not None:
                     ctx = baggage.remove_baggage(key, ctx)
             if ctx is not current:
                 otel_context.attach(ctx)
-        except Exception as e:
-            logger.exception(f"Failed to clear session context: {e}")
+        except Exception:
+            logger.notice(
+                "netra: clear_session_context: failed to clear the session, user and tenant ids",
+                exc_info=True,
+                level=NoticeLevel.ERROR,
+            )
 
     @staticmethod
     def set_custom_event(name: str, attributes: Dict[str, Any]) -> None:

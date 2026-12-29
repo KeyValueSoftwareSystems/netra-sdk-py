@@ -1,6 +1,7 @@
 """Tests for ``Netra.session_scope`` and ``Netra.clear_session_context``."""
 
 import asyncio
+import contextvars
 import logging
 import queue
 import threading
@@ -188,13 +189,33 @@ class TestSessionScope:
         assert ids["job-a"][1] == "alice"
         assert ids["job-b"] == NO_IDS
 
-    def test_non_string_id_is_reported_and_ignored(
+    @pytest.mark.parametrize("field", ["session_id", "user_id", "tenant_id"])  # type: ignore[misc]
+    @pytest.mark.parametrize("value", ["", 0, 123, b"bob", False])  # type: ignore[misc]
+    def test_empty_or_non_string_id_removes_only_that_field_for_the_block(
+        self, tracer: trace.Tracer, span_exporter: InMemorySpanExporter, field: str, value: object
+    ) -> None:
+        outer = {"session_id": "s-1", "user_id": "alice", "tenant_id": "acme"}
+        Netra.set_session_id(outer["session_id"])
+        Netra.set_user_id(outer["user_id"])
+        Netra.set_tenant_id(outer["tenant_id"])
+
+        with Netra.session_scope(**{field: value}):  # type: ignore[arg-type]
+            with tracer.start_as_current_span("inside"):
+                pass
+        with tracer.start_as_current_span("after"):
+            pass
+
+        ids = _ids_by_span(span_exporter)
+        assert ids["inside"] == tuple(None if key == field else outer[key] for key in outer)
+        assert ids["after"] == ("s-1", "alice", "acme")
+
+    def test_non_string_id_is_reported_and_not_recorded(
         self, tracer: trace.Tracer, span_exporter: InMemorySpanExporter, caplog: pytest.LogCaptureFixture
     ) -> None:
         configure_package_logging(debug_mode=False)
 
         with caplog.at_level(logging.DEBUG):
-            with Netra.session_scope(user_id=123, tenant_id="acme"):  # type: ignore[arg-type]
+            with Netra.session_scope(user_id=987654, tenant_id="acme"):  # type: ignore[arg-type]
                 with tracer.start_as_current_span("inside"):
                     pass
 
@@ -203,6 +224,7 @@ class TestSessionScope:
         assert [(r.levelno, "session_scope: user_id must be a string" in r.getMessage()) for r in notices] == [
             (logging.ERROR, True)
         ]
+        assert "987654" not in caplog.text
 
     def test_worker_thread_consumer_loop(self, tracer: trace.Tracer, span_exporter: InMemorySpanExporter) -> None:
         jobs: "queue.Queue[Optional[Tuple[str, Optional[str], Optional[str]]]]" = queue.Queue()
@@ -244,6 +266,89 @@ class TestSessionScope:
         ids = _ids_by_span(span_exporter)
         assert ids["job-a"] == (None, "alice", "acme")
         assert ids["job-b"] == NO_IDS
+
+    def test_job_after_a_cancelled_one_has_no_ids(
+        self, tracer: trace.Tracer, span_exporter: InMemorySpanExporter
+    ) -> None:
+        async def main() -> None:
+            job_a_running = asyncio.Event()
+
+            async def consumer() -> None:
+                try:
+                    with Netra.session_scope(user_id="alice"):
+                        Netra.set_tenant_id("acme")
+                        job_a_running.set()
+                        await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    pass  # the worker outlives the cancelled job
+                with Netra.session_scope():
+                    _run_job(tracer, "job-b")
+
+            worker = asyncio.create_task(consumer())
+            await asyncio.wait_for(job_a_running.wait(), timeout=5)
+            worker.cancel()
+            await worker
+
+        asyncio.run(main())
+
+        assert _ids_by_span(span_exporter)["job-b"] == NO_IDS
+
+
+class TestWorkerStartedFromContextWithIds:
+    """The README worker loop, in a worker that inherits the ids of the request that started it."""
+
+    @pytest.fixture(autouse=True)  # type: ignore[misc]
+    def request_ids(self, clean_context: None) -> None:
+        """Set ids as a request handler would before starting the worker."""
+        Netra.set_session_id("request-session")
+        Netra.set_user_id("request-user")
+        Netra.set_tenant_id("request-tenant")
+
+    def test_worker_thread(self, tracer: trace.Tracer, span_exporter: InMemorySpanExporter) -> None:
+        jobs: "queue.Queue[Optional[Tuple[str, Optional[str], Optional[str]]]]" = queue.Queue()
+        for job in [*JOBS, None]:
+            jobs.put(job)
+
+        def consumer() -> None:
+            Netra.clear_session_context()
+            while (item := jobs.get()) is not None:
+                name, user, tenant = item
+                with Netra.session_scope(user_id=user, tenant_id=tenant):
+                    _run_job(tracer, name)
+
+        # copy_context() stands in for the threading instrumentation, which is on by default.
+        worker = threading.Thread(target=contextvars.copy_context().run, args=(consumer,))
+        worker.start()
+        worker.join()
+
+        ids = _ids_by_span(span_exporter)
+        assert ids["job-a"] == (None, "alice", "acme")
+        assert ids["job-b"] == NO_IDS
+
+    def test_asyncio_task(self, tracer: trace.Tracer, span_exporter: InMemorySpanExporter) -> None:
+        async def main() -> None:
+            jobs: "asyncio.Queue[Optional[Tuple[str, Optional[str], Optional[str]]]]" = asyncio.Queue()
+            for job in [*JOBS, None]:
+                await jobs.put(job)
+
+            async def consumer() -> None:
+                Netra.clear_session_context()
+                while (item := await jobs.get()) is not None:
+                    name, user, tenant = item
+                    with Netra.session_scope(user_id=user, tenant_id=tenant):
+                        await asyncio.sleep(0)
+                        _run_job(tracer, name)
+
+            await asyncio.create_task(consumer())
+            with tracer.start_as_current_span("request-after"):
+                pass
+
+        asyncio.run(main())
+
+        ids = _ids_by_span(span_exporter)
+        assert ids["job-a"] == (None, "alice", "acme")
+        assert ids["job-b"] == NO_IDS
+        assert ids["request-after"] == ("request-session", "request-user", "request-tenant")
 
 
 class TestClearSessionContext:
@@ -299,6 +404,38 @@ class TestClearSessionContext:
             pass
 
         assert _ids_by_span(span_exporter)["after"][1] == "bob"
+
+    def test_clear_inside_a_scope_lasts_until_the_scope_exits(
+        self, tracer: trace.Tracer, span_exporter: InMemorySpanExporter
+    ) -> None:
+        Netra.set_user_id("outer-user")
+        with Netra.session_scope(session_id="s-1", user_id="alice", tenant_id="acme"):
+            Netra.clear_session_context()
+            with tracer.start_as_current_span("inside"):
+                pass
+        with tracer.start_as_current_span("after"):
+            pass
+
+        ids = _ids_by_span(span_exporter)
+        assert ids["inside"] == NO_IDS
+        assert ids["after"] == (None, "outer-user", None)
+
+    def test_failed_clear_is_reported_outside_debug_mode(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        def fail(*_: object) -> None:
+            raise RuntimeError("detached")
+
+        configure_package_logging(debug_mode=False)
+        Netra.set_user_id("alice")
+        monkeypatch.setattr(baggage, "remove_baggage", fail)
+
+        Netra.clear_session_context()
+
+        notices = [r for r in caplog.records if r.name == NOTICE_LOGGER_NAME]
+        assert [(r.levelno, "clear_session_context: failed" in r.getMessage()) for r in notices] == [
+            (logging.ERROR, True)
+        ]
 
     def test_no_attach_when_nothing_is_set(self, monkeypatch: pytest.MonkeyPatch) -> None:
         attached: List[object] = []

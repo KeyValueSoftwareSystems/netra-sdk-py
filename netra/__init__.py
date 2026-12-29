@@ -444,7 +444,12 @@ class Netra:
         Scope session_id, user_id and tenant_id to a block of code.
 
         On exit the context is restored, discarding any ids set inside the block.
-        Fields left as ``None`` are inherited from the enclosing context.
+        For each field, ``None`` inherits the enclosing value and ``""`` removes it
+        for the block. A value that is not a string is reported and also removes it.
+
+        Use it in a ``with`` statement. As a decorator on an async or generator
+        function it has no effect, and a ``yield`` inside the block can leak the ids
+        to the code consuming the generator.
 
         Args:
             session_id: Session identifier for spans started in the block.
@@ -454,7 +459,7 @@ class Netra:
         Yields:
             None.
         """
-        fields: Dict[str, Optional[str]] = {}
+        fields: Dict[str, str] = {}
         for name, value in (("session_id", session_id), ("user_id", user_id), ("tenant_id", tenant_id)):
             if value is None:
                 continue
@@ -462,7 +467,8 @@ class Netra:
                 logger.notice(
                     f"netra: session_scope: {name} must be a string, got {type(value)}", level=NoticeLevel.ERROR
                 )
-                continue
+                # The caller meant to replace the enclosing id, so don't fall back to it.
+                value = ""
             fields[name] = value
         with SessionManager.session_scope(**fields):
             yield
@@ -471,6 +477,10 @@ class Netra:
     def clear_session_context(cls) -> None:
         """
         Remove session_id, user_id and tenant_id from the current context.
+
+        The old ids come back when an enclosing span, decorated function or
+        :meth:`session_scope` exits, so in a worker call this before the job's span
+        opens. Spans already started keep their ids.
         """
         SessionManager.clear_session_context()
 
