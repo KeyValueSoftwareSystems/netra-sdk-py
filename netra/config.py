@@ -76,7 +76,7 @@ class Config:
             app_name: Logical name for this service
             headers: Additional headers (W3C Correlation-Context format)
             disable_batch: Whether to disable batch span processor
-            trace_content: Whether to capture prompt/completion content
+            trace_content: Whether to capture content (prompts, replies, function I/O, HTTP bodies, SQL, audio)
             debug_mode: Whether to enable SDK logging (default: False)
             resource_attributes: Custom resource attributes dict (e.g., {'env': 'prod', 'version': '1.0.0'})
             enable_scrubbing: Whether to enable pydantic logfire scrubbing (default: False)
@@ -219,7 +219,8 @@ class Config:
         This is the ONLY gate on audio capture: there is no ``capture_audio``
         flag.  A non-None return means audio WILL be captured and streamed once a
         LiveKit session starts.  Returns None unless a concrete endpoint resolves
-        AND an auth header is present.
+        AND an auth header is present, and always None when ``trace_content`` is off:
+        call audio carries everything the transcript does.
 
         Callers treat None as "disable capture entirely", not "retry later" — the
         result is resolved from init-time state and does not change during the
@@ -238,6 +239,9 @@ class Config:
         Returns:
             The absolute audio ingest URL, or ``None`` when audio must not be sent.
         """
+        if not self.trace_content:
+            return None
+
         if self.audio_endpoint_override:
             url = self.audio_endpoint_override
         elif self.otlp_endpoint:
@@ -264,7 +268,7 @@ class Config:
         none of it, never one speaker.
 
         Returns:
-            True when an audio endpoint resolves; False otherwise, meaning no
+            True when an audio endpoint resolves (never with ``trace_content`` off); False otherwise, meaning no
             audio is captured or streamed.
         """
         return self.audio_endpoint() is not None

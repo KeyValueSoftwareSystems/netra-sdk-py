@@ -1,11 +1,10 @@
-import os
 import time
 from datetime import datetime, timezone
 from typing import Any, Optional
 
-from opentelemetry import context as context_api
 from opentelemetry.trace import Span
 
+from netra.content_capture import is_content_capture_enabled
 from netra.netra_logger import get_logger
 from netra.processors.root_span_processor import RootSpanProcessor
 
@@ -19,9 +18,7 @@ def should_send_prompts() -> bool:
     env var from its ``trace_content`` setting), and can be force-enabled per-context
     via ``override_enable_content_tracing``.
     """
-    return (os.getenv("TRACELOOP_TRACE_CONTENT") or "true").lower() == "true" or bool(
-        context_api.get_value("override_enable_content_tracing")
-    )
+    return is_content_capture_enabled()
 
 
 def _safe_set_attribute(span: Span, key: str, value: Any, max_length: Optional[int] = None) -> bool:

@@ -191,7 +191,7 @@ def _extract_event_attributes(event: Any) -> Dict[str, Any]:
     if actions := getattr(event, "actions", None):
         if v := getattr(actions, "transfer_to_agent", None):
             attributes["gen_ai.actions.transfer_to_agent"] = v
-        if v := getattr(actions, "state_delta", None):
+        if (v := getattr(actions, "state_delta", None)) and should_send_prompts():
             attributes["gen_ai.actions.state_delta"] = json.dumps(v)
         if (v := getattr(actions, "escalate", None)) is not None:
             attributes["gen_ai.actions.escalate"] = v
