@@ -6,6 +6,15 @@ The format is based on Keep a Changelog and this project adheres to Semantic Ver
 
 ## [Unreleased]
 
+### Added
+
+- **Keep each job's session, user and tenant ids separate in background workers** - Ids set with `set_session_id`, `set_user_id` and `set_tenant_id` stay on the thread or asyncio task, so a worker could record a job under the previous job's user or tenant. `Netra.session_scope(session_id=..., user_id=..., tenant_id=...)` applies ids to a `with` block and restores the previous ones on exit; `None` keeps the outer id and `""` removes it for the block. `Netra.clear_session_context()` removes all three. The `set_*` methods are unchanged.
+
+  ```python
+  with Netra.session_scope(user_id=job.user_id, tenant_id=job.tenant_id):
+      handle(job)
+  ```
+
 ### Removed
 
 - **Breaking: indexed `gen_ai.prompt.N.*` / `gen_ai.completion.N.*` attributes** - Each span carries its conversation only as JSON arrays of `{role, content}` messages in `input` and `output`. The indexed attributes are no longer exported, including ones written by third-party instrumentations (they are folded into `input` / `output`). Evaluator mappings and dashboards that read them must read the span's `input` / `output` instead, for example `metadata."gen_ai.completion.0.content"` becomes `output[0].content` and `metadata."gen_ai.prompt.1.content"` becomes `input[1].content`. Requires a Netra platform release that reads span `input`/`output`.
