@@ -33,6 +33,16 @@ The format is based on Keep a Changelog and this project adheres to Semantic Ver
 - **Scrubbing keeps `input`/`output` valid JSON** - Sensitive values and keys inside JSON `input`/`output` are scrubbed one by one, so the JSON stays parseable; keys inside it don't trigger key-based scrubbing. JSON nested too deep to walk is scrubbed as text, and an attribute that fails to scrub is replaced with `[SCRUBBED]` instead of leaving the whole span unscrubbed.
 - **Dataset methods return `None` on failure instead of raising** - `Netra.evaluation.create_dataset`, `add_dataset_item` and `get_dataset` return `None` and log the failure when the request fails, the SDK has no endpoint configured, or the response has no usable data; before, some of these cases raised an exception, returned an item with empty fields, or were not logged. `get_dataset` also skips items that are not objects, with a notice, instead of raising. Successful calls are unchanged.
 
+### Security
+
+- **Breaking: session identity and `netra.*` baggage sent by callers is ignored by default** - Any client could send a `baggage` header to choose the session, user, tenant or custom attributes its request was recorded under, or to hide its spans. `session_id`, `user_id`, `tenant_id`, `custom_keys` and `custom.*` from incoming headers no longer reach spans or `baggage.get_baggage()`. Trace context and other baggage are still accepted, and child processes still inherit their parent's identity.
+
+  **Services that receive identity from another service must now set `NETRA_TRUST_INBOUND_BAGGAGE=true`**, in addition to the sender listing them in `NETRA_PROPAGATE_BAGGAGE_HOSTS`. Set it only on services that untrusted clients can't reach, because it trusts every caller. It can only be set in the environment. Identity the app has already set is kept; a caller's value fills only what is missing. Custom attributes are kept or accepted as a set: if the app has already set `custom_keys` baggage, a caller's extra custom attributes aren't recorded. "Already set" includes values set at startup or left over from an earlier job, so long-running workers should set the identity for every job.
+
+  `netra.*` control keys are never sent to or accepted from another host, whatever the settings, so `block_spans_local` no longer affects downstream services.
+
+  Configure custom OpenTelemetry propagators before `Netra.init()`. If the global propagator is replaced afterwards, FastAPI requests are still filtered, but other server instrumentations may accept a caller's values.
+
 ## [1.5.1] - 2026-12-11
 
 ### Fixed

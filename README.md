@@ -440,6 +440,10 @@ Netra SDK can be configured using the following environment variables:
 | `NETRA_TRACE_CONTENT` | Whether to capture prompt/completion content (`true`/`false`) | `true` |
 | `NETRA_ENV` | Deployment environment (e.g., `prod`, `staging`, `dev`) | `local` |
 | `NETRA_RESOURCE_ATTRS` | JSON string of custom resource attributes | `{}` |
+| `NETRA_PROPAGATE_BAGGAGE_HOSTS` | Comma-separated hosts (subdomains included) that may receive session, user and tenant ids and custom attributes in the `baggage` header of outgoing requests. Other hosts get no `baggage` header at all | Empty (sent to no host) |
+| `NETRA_TRUST_INBOUND_BAGGAGE` | Accept session, user and tenant ids and custom attributes from the `baggage` header of incoming requests (`true`/`false`). Turn it on only for services that untrusted clients can't reach, because any caller can then choose these values. Values your app has already set are kept | `false` |
+
+If you use custom OpenTelemetry propagators, configure them before calling `Netra.init()`. The baggage rules above may not apply to a propagator set afterwards.
 
 #### Standard OpenTelemetry Variables
 
