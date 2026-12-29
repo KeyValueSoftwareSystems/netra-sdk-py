@@ -14,7 +14,6 @@ from opentelemetry.propagators import textmap
 from opentelemetry.trace import SpanKind, Status, StatusCode, Tracer
 from starlette.types import ASGIApp
 
-from netra.content_capture import is_content_capture_enabled
 from netra.instrumentation.libraries.fastapi.utils import (
     build_request_url,
     get_default_span_details,
@@ -23,6 +22,7 @@ from netra.instrumentation.libraries.fastapi.utils import (
     set_span_output,
     should_suppress_instrumentation,
 )
+from netra.instrumentation.span_utils import should_send_prompts
 from netra.netra_logger import get_logger
 
 logger = get_logger(__name__)
@@ -226,7 +226,7 @@ class NetraFastAPIMiddleware:
         response_body_parts: List[bytes] = []
         # Bodies are only ever used as span content; don't hold them in memory
         # for the life of the request when trace_content is off.
-        capture_bodies = is_content_capture_enabled()
+        capture_bodies = should_send_prompts()
 
         async def capture_receive() -> Any:
             """Intercept ASGI receive to accumulate request body chunks."""

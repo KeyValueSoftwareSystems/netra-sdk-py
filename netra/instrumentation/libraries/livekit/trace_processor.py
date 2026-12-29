@@ -1002,7 +1002,11 @@ class SpanMappingProcessor(SpanProcessor):  # type: ignore[misc]
             except Exception:
                 logger.debug("netra.livekit: event -> attribute mapping failed for %s", name, exc_info=True)
             if attributes and not should_send_prompts():
-                attributes = strip_event_attributes(name, attributes)
+                try:
+                    attributes = strip_event_attributes(name, attributes)
+                except Exception:
+                    logger.debug("netra.livekit: dropping attributes of event %s", name, exc_info=True)
+                    attributes = None
             # ALWAYS forward: the user's event must be recorded whatever happens
             # on our side.
             original(name, attributes, timestamp)

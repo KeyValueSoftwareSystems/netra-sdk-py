@@ -273,7 +273,7 @@ def test_input_tool_result_keeps_its_tool_call_id():
 
 @pytest.mark.parametrize("trace_content, recorded", [("true", "private note"), ("false", None)])
 def test_agentos_request_context_follows_trace_content(exporter, monkeypatch, trace_content, recorded):
-    """The context an AgentOS caller sends is content; the session id is not."""
+    """The bodies and the context an AgentOS caller sends are content; the session id is not."""
     monkeypatch.setenv("TRACELOOP_TRACE_CONTENT", trace_content)
     body = json.dumps({"session_id": "s-1", "context": "private note"}).encode()
 
@@ -293,4 +293,5 @@ def test_agentos_request_context_follows_trace_content(exporter, monkeypatch, tr
 
     (span,) = exporter.get_finished_spans()
     assert span.attributes.get("gen_ai.agno.agentos.context") == recorded
+    assert ("input" in span.attributes, "output" in span.attributes) == (recorded is not None, recorded is not None)
     assert span.attributes[agno_utils.ATTR_AGENT_CONVERSATION_ID] == "s-1"

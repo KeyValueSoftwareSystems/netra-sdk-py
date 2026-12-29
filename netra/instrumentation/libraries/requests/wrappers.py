@@ -8,6 +8,7 @@ from opentelemetry.trace.status import Status, StatusCode
 from opentelemetry.util.http import remove_url_credentials
 from wrapt import ObjectProxy
 
+from netra.content_capture import is_content_capture_enabled
 from netra.instrumentation.http.body import new_body_buffer
 from netra.instrumentation.http.propagation import inject_context
 from netra.instrumentation.libraries.requests.utils import (
@@ -34,6 +35,8 @@ class StreamingWrapper(ObjectProxy):  # type: ignore[misc]
         """
         super().__init__(response)
         self._span = span
+        # Decided once: the stream may be read and closed in another context.
+        self._capture_content = is_content_capture_enabled()
         self._body_buffer = new_body_buffer()
         self._finalized = False
 
@@ -48,7 +51,8 @@ class StreamingWrapper(ObjectProxy):  # type: ignore[misc]
         """
         try:
             for chunk in inner:
-                self._body_buffer.append(chunk)
+                if self._capture_content:
+                    self._body_buffer.append(chunk)
                 yield chunk
         except GeneratorExit:
             return
@@ -101,7 +105,8 @@ class StreamingWrapper(ObjectProxy):  # type: ignore[misc]
             return
         self._finalized = True
         try:
-            set_streaming_span_output(self._span, self.__wrapped__, self._body_buffer)
+            if self._capture_content:
+                set_streaming_span_output(self._span, self.__wrapped__, self._body_buffer)
         except Exception as e:
             logger.debug("netra.instrumentation.libraries.requests: failed to finalize streaming span: %s", e)
         finally:

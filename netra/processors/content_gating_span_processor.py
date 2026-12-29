@@ -18,7 +18,7 @@ Traceloop instrumentors treat that override.
 """
 
 import threading
-from typing import Any, Callable, Dict, Mapping, Optional, Set, Tuple
+from typing import Any, Callable, Dict, FrozenSet, Mapping, Optional, Set, Tuple
 
 from opentelemetry import context as otel_context
 from opentelemetry.sdk.trace import Event, ReadableSpan, Span, SpanProcessor
@@ -58,9 +58,17 @@ CONTENT_ATTRIBUTE_KEYS = frozenset(
         "gen_ai.system_instructions",
         "gen_ai.tool.call.arguments",
         "gen_ai.tool.call.result",
+        "gen_ai.retrieval.query.text",
+        "gen_ai.retrieval.documents",
+        "gen_ai.memory.query.text",
+        "gen_ai.memory.records",
+        "gen_ai.evaluation.explanation",
+        "gen_ai.guardrail.input",
+        "gen_ai.guardrail.output",
         # Instrumentor-specific
         "gen_ai.request.input",  # dspy
         "gen_ai.response.output",  # dspy
+        "gen_ai.request.extra",  # deepgram, elevenlabs: free-form request data
         "gen_ai.request.previous_text",  # elevenlabs
         "gen_ai.request.next_text",  # elevenlabs
         "gen_ai.response.text",  # cartesia
@@ -77,13 +85,19 @@ CONTENT_ATTRIBUTE_KEYS = frozenset(
         "gen_ai.agent.instruction",  # google_adk
         "gen_ai.actions.state_delta",  # google_adk session state, can hold replies
         "hermes.title",  # hermes_agent, generated from the conversation
+        "gen_ai.hermes_agent.approval.description",  # hermes_agent, can quote the command
         "gen_ai.codex.command",  # codex
         "gen_ai.codex.file_changes",  # codex
-        "gen_ai.memory.query.text",  # agno
         "gen_ai.agno.memory.input",  # agno
         "gen_ai.agno.agentos.context",  # agno
-        "gen_ai.retrieval.query.text",  # agno
         "gen_ai.claude_code.structured_output",  # claude_agent_sdk
+        "gen_ai.claude_code.permission_denials",  # claude_agent_sdk, holds tool inputs
+        "gen_ai.task.input",  # langchain
+        "gen_ai.task.output",  # langchain
+        "gen_ai.bedrock.guardrail.input_filter",  # bedrock, the words that matched
+        "gen_ai.bedrock.guardrail.output_filter",  # bedrock
+        "mcp.response.value",  # mcp
+        "process.command_args",  # click, asyncclick
         "pydantic_ai.user_prompt",
         "pydantic_ai.instructions",
         "pydantic_ai.final_output",
@@ -112,13 +126,13 @@ CONTENT_ATTRIBUTE_KEYS = frozenset(
         "lk.input_text",
         "lk.user_transcript",
         "lk.response.text",
+        "lk.response.function_calls",
         "lk.function_tool.arguments",
         "lk.function_tool.output",
     }
 )
 
-# Key prefixes whose every attribute is content (indexed prompt/completion keys,
-# and LiveKit's attributes it marks as PII itself).
+# Key prefixes whose attributes are content, except _METADATA_SUFFIXES and _METADATA_KEYS.
 CONTENT_ATTRIBUTE_PREFIXES: Tuple[str, ...] = (
     "gen_ai.prompt.",
     "gen_ai.prompts.",
@@ -126,17 +140,76 @@ CONTENT_ATTRIBUTE_PREFIXES: Tuple[str, ...] = (
     "gen_ai.completions.",
     "llm.prompts.",
     "llm.completions.",
-    "lk.pii.",
     "retrieval.documents.",  # dspy retrieved passages
     "gen_ai.embeddings.",  # dspy embedded texts
     "pydantic_ai.system_prompts.",
     "pydantic_ai.tool_results.",
 )
 
+# Prefixes followed by a key the library's user chose, or that LiveKit marks as PII
+# itself. No suffix is safe here: a customer's field may be called "role".
+_FREE_FORM_PREFIXES: Tuple[str, ...] = (
+    "lk.pii.",
+    "gen_ai.prompt.variable.",  # livekit, values put into a prompt template
+    "redis.search.",  # document fields, as redis.search.xdoc_<id>.<field>
+)
+
+# Metadata that shares a prefix with content.
+_METADATA_KEYS = frozenset(
+    {
+        "gen_ai.prompt.name",
+        "gen_ai.embeddings.dimension.count",
+        "redis.search.index",
+        "redis.search.total",
+    }
+)
+
+# Namespaces of libraries that record their own objects or call arguments. Any key is
+# content unless its last part is listed, so a field added upstream is not exported.
+_ALLOW_LISTED_PREFIXES: Tuple[str, ...] = ("crewai.", "weaviate.", "db.weaviate.")
+_ALLOW_LISTED_FIELDS = frozenset(
+    {
+        # CrewAI crews, agents and tasks
+        "agent",
+        "allow_delegation",
+        "async_execution",
+        "cache",
+        "human_input",
+        "id",
+        "llm",
+        "max_iter",
+        "max_rpm",
+        "memory",
+        "name",
+        "planning",
+        "process",
+        "role",
+        "share_crew",
+        "token_usage",
+        "tools",
+        "usage_metrics",
+        "verbose",
+        # Weaviate object names, ids and paging
+        "additional_properties",
+        "after",
+        "class_name",
+        "consistency_level",
+        "include_vector",
+        "limit",
+        "node_name",
+        "offset",
+        "return_metadata",
+        "return_properties",
+        "return_references",
+        "tenant",
+        "uuid",
+        "with_vector",
+    }
+)
+
 # Under the indexed prefixes, these trailing fields describe a message without
 # carrying its text, so they are kept.
 _METADATA_SUFFIXES: Tuple[str, ...] = (".role", ".finish_reason")
-
 
 # Keys that are content only when both the prefix and the suffix match; the same
 # prefixes also carry counts, types and names.
@@ -145,8 +218,16 @@ _PARTIAL_CONTENT_PREFIXES: Tuple[str, ...] = (
     "pydantic_ai.response.parts.",
     "db.chroma.",
     "db.milvus.",
+    "gen_ai.agent.sub_agents.",  # google_adk
 )
-_PARTIAL_CONTENT_SUFFIXES: Tuple[str, ...] = (".content", ".args", ".where", ".where_document", ".filter")
+_PARTIAL_CONTENT_SUFFIXES: Tuple[str, ...] = (
+    ".content",
+    ".args",
+    ".where",
+    ".where_document",
+    ".filter",
+    ".instruction",
+)
 
 # Attributes holding a URL: the query string is content, the rest is kept.
 _URL_ATTRIBUTE_KEYS = frozenset(
@@ -155,22 +236,26 @@ _URL_ATTRIBUTE_KEYS = frozenset(
         "url.full",
         "http.target",
         "gen_ai.request.url",  # deepgram
+        "gen_ai.request.callback",  # deepgram, elevenlabs
         "gen_ai.request.file_type",  # elevenlabs puts the cloud storage URL here
     }
 )
 
-# Conversation events (LiveKit) and the generic keys that carry their text. The keys
-# are content only on these events, so an application's own event may use them.
-_MESSAGE_EVENT_NAMES = frozenset(
-    {
-        "gen_ai.system.message",
-        "gen_ai.user.message",
-        "gen_ai.assistant.message",
-        "gen_ai.tool.message",
-        "gen_ai.choice",
-    }
-)
-_MESSAGE_EVENT_CONTENT_KEYS = frozenset({"content", "tool_calls"})
+# Conversation events and the generic keys that carry their text. The keys are content
+# only on these events, so an application's own event may use them.
+_MESSAGE_KEYS = frozenset({"content", "tool_calls"})
+_EVENT_CONTENT_KEYS: Dict[str, FrozenSet[str]] = {
+    # LiveKit
+    "gen_ai.system.message": _MESSAGE_KEYS,
+    "gen_ai.user.message": _MESSAGE_KEYS,
+    "gen_ai.assistant.message": _MESSAGE_KEYS,
+    "gen_ai.tool.message": _MESSAGE_KEYS,
+    "gen_ai.choice": _MESSAGE_KEYS,
+    # Codex
+    "codex.steer": frozenset({"content"}),
+    "codex.plan": frozenset({"text"}),
+    "codex.reasoning": frozenset({"summary"}),
+}
 
 # Vector database events, and the only keys kept on them. Marqo and Milvus use the
 # customer's own field names as keys, so the keys to remove can't be listed.
@@ -189,19 +274,26 @@ _VECTOR_EVENT_METADATA_KEYS = frozenset(
     }
 )
 
+# CrewAI names a task's span after the task description, which is prompt text.
+_CREWAI_SCOPE_NAME = "opentelemetry.instrumentation.crewai.instrumentation"
+_CREWAI_TASK_NAME_SUFFIX = ".task"
+_CREWAI_TASK_SPAN_NAME = "crewai.task"
+
+# Overrides are forgotten in ``on_end``; this bounds the ones of spans that never end.
+_MAX_OVERRIDE_SPANS = 10_000
+
 
 def is_content_attribute(key: str) -> bool:
     """Return True if the attribute *key* holds content that ``trace_content=False`` must not export."""
     if key in CONTENT_ATTRIBUTE_KEYS:
         return True
+    if key.startswith(_FREE_FORM_PREFIXES):
+        return key not in _METADATA_KEYS
     if key.startswith(CONTENT_ATTRIBUTE_PREFIXES):
-        return key.startswith("lk.pii.") or not key.endswith(_METADATA_SUFFIXES)
+        return key not in _METADATA_KEYS and not key.endswith(_METADATA_SUFFIXES)
+    if key.startswith(_ALLOW_LISTED_PREFIXES):
+        return key.rsplit(".", 1)[-1] not in _ALLOW_LISTED_FIELDS
     return key.startswith(_PARTIAL_CONTENT_PREFIXES) and key.endswith(_PARTIAL_CONTENT_SUFFIXES)
-
-
-def _is_message_event_content(key: str) -> bool:
-    """Return True if *key* holds content on a conversation event."""
-    return key in _MESSAGE_EVENT_CONTENT_KEYS or is_content_attribute(key)
 
 
 def _is_vector_event_content(key: str) -> bool:
@@ -231,8 +323,9 @@ def _without_content(attributes: Mapping[str, Any], is_content: Callable[[str], 
 
 def strip_event_attributes(name: str, attributes: Mapping[str, Any]) -> Mapping[str, Any]:
     """Return the attributes of the event *name* without content; the same object if it has none."""
-    if name in _MESSAGE_EVENT_NAMES:
-        return _without_content(attributes, _is_message_event_content)
+    event_content_keys = _EVENT_CONTENT_KEYS.get(name)
+    if event_content_keys is not None:
+        return _without_content(attributes, lambda key: key in event_content_keys or is_content_attribute(key))
     if name in _VECTOR_EVENT_NAMES:
         return _without_content(attributes, _is_vector_event_content)
     return _without_content(attributes, is_content_attribute)
@@ -276,11 +369,19 @@ def _strip_span_events(span: ReadableSpan) -> None:
         span._events = tuple(stripped)
 
 
+def _strip_span_name(span: ReadableSpan) -> None:
+    """Replace the name of a CrewAI task span with a fixed one."""
+    scope = span.instrumentation_scope
+    if scope and scope.name == _CREWAI_SCOPE_NAME and span.name.endswith(_CREWAI_TASK_NAME_SUFFIX):
+        span._name = _CREWAI_TASK_SPAN_NAME
+
+
 class ContentGatingSpanProcessor(SpanProcessor):  # type: ignore[misc]
     """Remove content attributes from spans before export while ``trace_content`` is off."""
 
     def __init__(self) -> None:
-        self._override_span_ids: Set[Tuple[int, int]] = set()
+        # Used as an ordered set, so the oldest entry can be dropped at the limit.
+        self._override_span_ids: Dict[Tuple[int, int], None] = {}
         self._lock = threading.Lock()
 
     def on_start(self, span: Span, parent_context: Optional[otel_context.Context] = None) -> None:
@@ -293,20 +394,23 @@ class ContentGatingSpanProcessor(SpanProcessor):  # type: ignore[misc]
             if is_content_override_active(parent_context) or is_content_override_active():
                 span_context = span.get_span_context()
                 with self._lock:
-                    self._override_span_ids.add((span_context.trace_id, span_context.span_id))
+                    if len(self._override_span_ids) >= _MAX_OVERRIDE_SPANS:
+                        del self._override_span_ids[next(iter(self._override_span_ids))]
+                    self._override_span_ids[(span_context.trace_id, span_context.span_id)] = None
         except Exception:
             logger.debug("ContentGatingSpanProcessor: failed to inspect content override", exc_info=True)
 
     def on_end(self, span: ReadableSpan) -> None:
-        """Strip content attributes from the span and its events before the exporter sees it."""
+        """Strip content from the span's name, attributes and events before the exporter sees it."""
         try:
             span_context = span.get_span_context()
             key = (span_context.trace_id, span_context.span_id)
             with self._lock:
                 if key in self._override_span_ids:
-                    self._override_span_ids.discard(key)
+                    del self._override_span_ids[key]
                     return
 
+            _strip_span_name(span)
             _strip_span_attributes(span)
             _strip_span_events(span)
         except Exception:

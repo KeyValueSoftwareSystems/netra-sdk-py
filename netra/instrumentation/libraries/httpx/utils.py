@@ -116,13 +116,16 @@ def set_span_output(span: Span, response: httpx.Response) -> None:
 def set_streaming_span_output(span: Span, response: httpx.Response, body_buffer: BoundedStreamBuffer) -> None:
     """Serialize accumulated streaming body bytes and set them as the span ``output`` attribute.
 
+    The caller checks whether content may be recorded, because the stream can end in
+    another context than the one it was opened in.
+
     Args:
         span: The active OpenTelemetry span.
         response: The httpx Response whose headers/status are used.
         body_buffer: Body bytes accumulated during iteration, capped at the
             configured attribute length.
     """
-    if not span.is_recording() or not is_content_capture_enabled():
+    if not span.is_recording():
         return
     try:
         output_data: Dict[str, Any] = {

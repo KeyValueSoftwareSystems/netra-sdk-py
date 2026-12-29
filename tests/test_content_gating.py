@@ -8,6 +8,8 @@ Two layers are covered:
   google-genai instrumentors skip building content at all when it is off.
 """
 
+import asyncio
+import importlib
 import json
 import sqlite3
 from types import SimpleNamespace
@@ -69,8 +71,10 @@ def recording_span() -> Iterator[Any]:
 def _exported_text(exporter: InMemorySpanExporter) -> str:
     parts = []
     for span in exporter.get_finished_spans():
+        parts.append(span.name)
         parts.append(json.dumps(dict(span.attributes or {}), default=str))
         for event in span.events:
+            parts.append(event.name)
             parts.append(json.dumps(dict(event.attributes or {}), default=str))
     return "\n".join(parts)
 
@@ -250,6 +254,52 @@ class TestContentGatingSpanProcessor:
         assert not processor._override_span_ids
         provider.shutdown()
 
+    def test_override_span_ids_are_capped_for_spans_that_never_end(self) -> None:
+        exporter = InMemorySpanExporter()
+        processor = ContentGatingSpanProcessor()
+        provider = TracerProvider()
+        provider.add_span_processor(processor)
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        tracer = provider.get_tracer("test")
+        override = context_api.set_value(CONTENT_OVERRIDE_CONTEXT_KEY, True)
+        with patch("netra.processors.content_gating_span_processor._MAX_OVERRIDE_SPANS", 2):
+            spans = [tracer.start_span(name, context=override) for name in ("oldest", "middle", "newest")]
+            assert len(processor._override_span_ids) == 2
+        for span in spans:
+            span.set_attribute("output", SECRET)
+            span.end()
+        provider.shutdown()
+
+        recorded = {span.name: "output" in span.attributes for span in exporter.get_finished_spans()}
+        # A span whose override was forgotten loses its content instead of exporting it by mistake.
+        assert recorded == {"oldest": False, "middle": True, "newest": True}
+
+    def test_only_crewai_task_spans_are_renamed(self) -> None:
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(ContentGatingSpanProcessor())
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        crewai = provider.get_tracer("opentelemetry.instrumentation.crewai.instrumentation")
+        for tracer, name in (
+            (crewai, f"{SECRET}.task"),
+            (crewai, "Analyst.agent"),
+            (provider.get_tracer("my_app"), "nightly.task"),
+        ):
+            tracer.start_span(name).end()
+        override = context_api.set_value(CONTENT_OVERRIDE_CONTEXT_KEY, True)
+        crewai.start_span("Summarise.task", context=override).end()
+        with patch("netra.processors.content_gating_span_processor._strip_span_attributes", side_effect=RuntimeError):
+            crewai.start_span(f"{SECRET}.task").end()
+        provider.shutdown()
+
+        assert [span.name for span in exporter.get_finished_spans()] == [
+            "crewai.task",
+            "Analyst.agent",
+            "nightly.task",
+            "Summarise.task",
+            "crewai.task",
+        ]
+
     def test_user_set_io_and_conversation_stripped(self, gated_pipeline: Tuple[Any, InMemorySpanExporter]) -> None:
         """Values from Netra.set_input/set_output/add_conversation and SpanWrapper.set_prompt never export."""
         tracer, exporter = gated_pipeline
@@ -373,6 +423,19 @@ class TestContentGatingSpanProcessor:
 
         (exported,) = exporter.get_finished_spans()
         assert [(event.name, dict(event.attributes)) for event in exported.events] == [(name, metadata)]
+
+    @pytest.mark.parametrize(
+        "name, key", [("codex.steer", "content"), ("codex.plan", "text"), ("codex.reasoning", "summary")]
+    )
+    def test_codex_events_keep_metadata_only(
+        self, name: str, key: str, gated_pipeline: Tuple[Any, InMemorySpanExporter]
+    ) -> None:
+        tracer, exporter = gated_pipeline
+        with tracer.start_as_current_span("codex") as span:
+            span.add_event(name, {key: SECRET, "item_id": "item-1"})
+
+        (exported,) = exporter.get_finished_spans()
+        assert [(event.name, dict(event.attributes)) for event in exported.events] == [(name, {"item_id": "item-1"})]
 
     def test_custom_data_and_errors_are_kept(self, gated_pipeline: Tuple[Any, InMemorySpanExporter]) -> None:
         tracer, exporter = gated_pipeline
@@ -594,8 +657,6 @@ class TestHttpBodies:
         assert "output" not in recording_span.attributes
 
     def test_fastapi_middleware_does_not_buffer_bodies(self, content_off: None) -> None:
-        import asyncio
-
         from netra.instrumentation.libraries.fastapi import middleware as mw
 
         async def app(scope: Any, receive: Any, send: Any) -> None:
@@ -623,6 +684,120 @@ class TestHttpBodies:
         assert set_output.call_args.args[3] == b""
 
 
+class _StreamingResponse:
+    """The parts of a streaming ``requests``/``httpx`` response the wrappers use."""
+
+    status_code = 200
+    headers = {"content-type": "text/plain"}
+    content = SECRET.encode()
+
+    def iter_content(self) -> Iterator[bytes]:
+        yield SECRET.encode()
+
+    def iter_bytes(self) -> Iterator[bytes]:
+        yield SECRET.encode()
+
+    async def aiter_bytes(self) -> Any:
+        yield SECRET.encode()
+
+    def close(self) -> None:
+        return None
+
+    async def aclose(self) -> None:
+        return None
+
+
+def _read_requests_stream(wrapper: Any) -> bytes:
+    body = b"".join(wrapper.iter_content())
+    wrapper.close()
+    return body
+
+
+def _read_httpx_stream(wrapper: Any) -> bytes:
+    body = b"".join(wrapper.iter_bytes())
+    wrapper.close()
+    return body
+
+
+def _read_async_httpx_stream(wrapper: Any) -> bytes:
+    async def read() -> bytes:
+        body = b"".join([chunk async for chunk in wrapper.aiter_bytes()])
+        await wrapper.aclose()
+        return body
+
+    return asyncio.run(read())
+
+
+class TestHttpStreams:
+    """Each streaming wrapper decides once, when the stream opens, whether to record the body."""
+
+    @pytest.fixture(
+        params=[
+            pytest.param(("requests", "StreamingWrapper", _read_requests_stream), id="requests"),
+            pytest.param(("httpx", "StreamingWrapper", _read_httpx_stream), id="httpx"),
+            pytest.param(("httpx", "AsyncStreamingWrapper", _read_async_httpx_stream), id="httpx-async"),
+        ]
+    )
+    def stream(self, request: pytest.FixtureRequest) -> Tuple[Any, Any]:
+        library, wrapper_name, read = request.param
+        module = importlib.import_module(f"netra.instrumentation.libraries.{library}.wrappers")
+        return getattr(module, wrapper_name), read
+
+    def test_body_neither_buffered_nor_recorded_when_off(
+        self, stream: Tuple[Any, Any], content_off: None, recording_span: Any
+    ) -> None:
+        wrapper_class, read = stream
+        wrapper = wrapper_class(_StreamingResponse(), recording_span)
+
+        assert read(wrapper) == SECRET.encode()
+        assert wrapper._body_buffer.total_bytes == 0
+        assert "output" not in recording_span.attributes
+
+    def test_body_recorded_when_on(self, stream: Tuple[Any, Any], content_on: None, recording_span: Any) -> None:
+        wrapper_class, read = stream
+        read(wrapper_class(_StreamingResponse(), recording_span))
+        assert SECRET in recording_span.attributes["output"]
+
+    def test_stream_opened_under_override_is_recorded_after_it_ends(
+        self, stream: Tuple[Any, Any], content_off: None, recording_span: Any
+    ) -> None:
+        wrapper_class, read = stream
+        token = context_api.attach(context_api.set_value(CONTENT_OVERRIDE_CONTEXT_KEY, True))
+        try:
+            wrapper = wrapper_class(_StreamingResponse(), recording_span)
+        finally:
+            context_api.detach(token)
+
+        read(wrapper)
+        assert SECRET in recording_span.attributes["output"]
+
+    def test_stream_opened_before_override_stays_off(
+        self, stream: Tuple[Any, Any], content_off: None, recording_span: Any
+    ) -> None:
+        wrapper_class, read = stream
+        wrapper = wrapper_class(_StreamingResponse(), recording_span)
+        token = context_api.attach(context_api.set_value(CONTENT_OVERRIDE_CONTEXT_KEY, True))
+        try:
+            read(wrapper)
+        finally:
+            context_api.detach(token)
+        assert "output" not in recording_span.attributes
+
+
+class TestLiveKitEvents:
+    def test_event_is_forwarded_without_attributes_when_stripping_fails(
+        self, content_off: None, recording_span: Any
+    ) -> None:
+        from netra.instrumentation.libraries.livekit import trace_processor
+
+        trace_processor.SpanMappingProcessor._wrap_add_event(recording_span, Mock())
+        with patch.object(trace_processor, "strip_event_attributes", side_effect=RuntimeError("boom")):
+            recording_span.add_event("gen_ai.user.message", {"content": SECRET})
+
+        (event,) = recording_span.events
+        assert (event.name, dict(event.attributes)) == ("gen_ai.user.message", {})
+
+
 def _chat_response() -> Dict[str, Any]:
     return {
         "model": "m-1",
@@ -641,8 +816,6 @@ class TestLlmInstrumentors:
         ],
     )
     def test_chat_prompt_and_completion_skipped(self, module: str, content_off: None, recording_span: Any) -> None:
-        import importlib
-
         utils = importlib.import_module(module)
         kwargs = {"model": "m-1", "messages": [{"role": "user", "content": SECRET}]}
         utils.set_request_attributes(recording_span, kwargs, "chat")
@@ -662,8 +835,6 @@ class TestLlmInstrumentors:
         ],
     )
     def test_chat_prompt_recorded_when_on(self, module: str, content_on: None, recording_span: Any) -> None:
-        import importlib
-
         utils = importlib.import_module(module)
         utils.set_request_attributes(
             recording_span, {"model": "m-1", "messages": [{"role": "user", "content": SECRET}]}, "chat"

@@ -456,18 +456,22 @@ Set `NETRA_TRACE_CONTENT=false` or call `Netra.init(trace_content=False)` to kee
 
 | Not recorded | Still recorded |
 |---|---|
-| Prompts, replies, instructions and transcripts | Model, token counts, cost, timings, finish reasons, ids |
+| Prompts, replies, instructions and transcripts, including the words matched by Bedrock guardrails | Model, token counts, cost, timings, finish reasons, ids |
 | Inputs and outputs of decorated functions | Function, agent and tool names |
 | Tool-call arguments and results | Tool definitions and stop sequences |
 | HTTP bodies and headers inside `input` / `output` | HTTP method, status code, host and path |
 | URL query strings | The rest of the URL. Private values in the path are still sent |
 | SQL text and SQL parameters | Database system, name and operation |
-| Documents, metadata, vectors and filters in vector database calls | Result ids, distances, scores and counts |
+| Documents, metadata, vectors and filters in vector database calls and Redis searches | Result ids, distances, scores and counts |
+| CrewAI goals, backstories, task descriptions and results. Task spans are named `crewai.task` instead of after the description | CrewAI agent roles, crew names, settings and usage |
+| Command-line arguments (Click) | Command name and exit code |
 | LiveKit call audio | LiveKit timing and usage |
-| Values passed to `set_input`, `set_output`, `add_conversation`, `set_prompt` | Custom attributes and custom events, unless they use a key the SDK reserves for content, such as `input` |
+| Values passed to `set_input`, `set_output`, `add_conversation`, `set_prompt` | Custom attributes and custom events, unless they use a key the SDK reserves for content, such as `input` or a key starting with `crewai.`, `weaviate.` or `redis.search.` |
 | | Error messages and stack traces. **An error that quotes user data, SQL or a full URL still sends it** |
 
 If your application registers its own span exporter on a `TracerProvider` before calling `Netra.init()`, that exporter receives spans before the content is removed.
+
+The setting covers traces and call audio, not metrics. If you turn metrics on, the Bedrock guardrail metric still includes the words a guardrail matched.
 
 ### Configuration Precedence
 
