@@ -1,10 +1,7 @@
 """Normalises the shape of livekit-agents' trace into Netra's conventions.
 
-The trace half of this package's two span processors: it rewrites what LiveKit
-puts *on* a span — the ``lk.*`` attributes, the conversation events, the
-classification markers a span's name implies. The audio half,
-``audio_processor.py``, uses spans only as timing boundaries for captured PCM
-and shares none of this module's machinery.
+Rewrites what LiveKit puts *on* a span — the ``lk.*`` attributes, the
+conversation events, the classification markers a span's name implies.
 
 INVARIANT for anything added here: ``on_end`` must never mutate the span that is
 ending. By the time it runs, ``BatchSpanProcessor`` — registered earlier in the
@@ -66,6 +63,8 @@ from netra.instrumentation.libraries.livekit.utils import (
     content_of_event,
     conversation_from_attributes,
     is_absent,
+    is_content_attribute,
+    is_content_event,
     is_usage_attribute,
     is_zero_usage,
     messages_for_parent,
@@ -247,7 +246,7 @@ _user_turn_spans: "weakref.WeakValueDictionary[int, Span]" = weakref.WeakValueDi
 _user_turn_lock = threading.Lock()
 
 # Streaming transcript for the open ``user_turn`` in each call, built from LiveKit's
-# ``user_input_transcribed`` events. LiveKit only writes ``lk.user_transcript`` onto
+# ``user_input_transcribed`` events. LiveKit only writes ``lk.pii.user_transcript`` onto
 # the span when end-of-utterance *commits* the turn — so a mid-speech hangup leaves
 # the span with no transcript even though the LiveKit UI already showed one. This
 # buffer is what lets ``end_orphaned_user_turn_span`` stamp what was heard.
@@ -306,7 +305,7 @@ def record_user_transcript(call_id: int, transcript: str, *, is_final: bool) -> 
     """Accumulate one LiveKit ``user_input_transcribed`` sample for the open turn.
 
     The LiveKit UI shows these as they stream; the OTel ``user_turn`` span only
-    receives ``lk.user_transcript`` when the turn is committed by EOU. Keeping the
+    receives ``lk.pii.user_transcript`` when the turn is committed by EOU. Keeping the
     running text here is what fills that gap when the session closes mid-speech.
 
     Args:
@@ -356,7 +355,7 @@ def end_orphaned_user_turn_span(call_id: int) -> None:
     leaving ``user_speaking`` orphaned in the backend: it carries a ``parent_id``
     that resolves to nothing.
 
-    LiveKit also never writes ``lk.user_transcript`` in that path — that attribute
+    LiveKit also never writes ``lk.pii.user_transcript`` in that path — that attribute
     is set only when EOU commits the turn — even though streaming transcripts were
     already emitted on ``user_input_transcribed``. Any text buffered by
     :func:`record_user_transcript` is stamped here before the span ends.
@@ -385,7 +384,7 @@ def end_orphaned_user_turn_span(call_id: int) -> None:
         try:
             # Goes through the set_attribute wrapper so CONVERSATION_MAP records it
             # in ``output`` the same way a normal committed turn does.
-            span.set_attribute("lk.user_transcript", transcript)
+            span.set_attribute("lk.pii.user_transcript", transcript)
         except Exception:
             logger.debug("netra.livekit: could not stamp orphaned user_turn transcript", exc_info=True)
     try:
@@ -525,7 +524,7 @@ class _ConversationRecorder:
             # can only drop what arrives last, so feeding it the whole context
             # oldest-first would preserve the opening of the call and discard the
             # turns this span is actually about. The full context stays on the span
-            # verbatim as ``lk.chat_ctx``.
+            # verbatim as ``lk.pii.chat_ctx``.
             if len(messages) > MAX_CONVERSATION_MESSAGES_PER_SIDE:
                 self._mark_truncated()
                 messages = messages[-MAX_CONVERSATION_MESSAGES_PER_SIDE:]
@@ -603,7 +602,8 @@ class SpanMappingProcessor(SpanProcessor):  # type: ignore[misc]
     Additive throughout: an ``lk.*`` attribute is never deleted or rewritten, and a
     conversation event is always still recorded on the span. The one exception is
     a zero token count, which is dropped rather than mirrored — see
-    ``is_zero_usage``.
+    ``is_zero_usage``. With content tracing off, LiveKit's content attributes and
+    events are dropped instead — see ``is_content_attribute``.
 
     Conversation content — LiveKit's own ``lk.*`` attributes, its serialised chat
     contexts, and its conversation events — are accumulated by
@@ -645,6 +645,7 @@ class SpanMappingProcessor(SpanProcessor):  # type: ignore[misc]
         try:
             if not _is_livekit_span(span):
                 return
+            self._drop_initial_content(span)
             self._stamp_markers(span)
 
             if span.name in SPEAKING_SPAN_NAMES:
@@ -875,6 +876,16 @@ class SpanMappingProcessor(SpanProcessor):  # type: ignore[misc]
             self._io_parents.pop(context.span_id, None)
 
     @staticmethod
+    def _drop_initial_content(span: Span) -> None:
+        """With content tracing off, remove content passed when the span was created, before any wrapper."""
+        if should_send_prompts():
+            return
+        # The SDK has no public way to remove an attribute.
+        attributes = span._attributes
+        for key in [key for key in attributes if is_content_attribute(key)]:
+            del attributes[key]
+
+    @staticmethod
     def _wrap_set_attribute(span: Span, recorder: _ConversationRecorder) -> None:
         """Wrap ``span.set_attribute`` so mapped ``lk.*`` writes also write Netra keys.
 
@@ -884,7 +895,7 @@ class SpanMappingProcessor(SpanProcessor):  # type: ignore[misc]
         too because the OTel SDK writes it straight to ``_attributes`` without
         going through ``set_attribute`` — LiveKit uses it, e.g. for the
         ``gen_ai.*`` request attributes on ``llm_request`` and for
-        ``lk.user_transcript`` on ``user_turn``.
+        ``lk.pii.user_transcript`` on ``user_turn``.
 
         Args:
             span: The LiveKit span to wrap.
@@ -943,6 +954,8 @@ class SpanMappingProcessor(SpanProcessor):  # type: ignore[misc]
                 key: The attribute name LiveKit is writing.
                 value: The attribute value LiveKit is writing.
             """
+            if is_content_attribute(key) and not should_send_prompts():
+                return
             try:
                 map_attribute(key, value)
             except Exception:
@@ -994,11 +1007,15 @@ class SpanMappingProcessor(SpanProcessor):  # type: ignore[misc]
                 attributes: The event attributes, if any.
                 timestamp: The event timestamp, if any. Forwarded untouched.
             """
+            if not should_send_prompts():
+                if is_content_event(name):
+                    return
+                attributes = {key: value for key, value in (attributes or {}).items() if not is_content_attribute(key)}
             try:
                 recorder.append_event(name, attributes)
             except Exception:
                 logger.debug("netra.livekit: event -> attribute mapping failed for %s", name, exc_info=True)
-            # ALWAYS forward: the user's event must be recorded whatever happens
+            # ALWAYS forward otherwise: the user's event must be recorded whatever happens
             # on our side.
             original(name, attributes, timestamp)
 

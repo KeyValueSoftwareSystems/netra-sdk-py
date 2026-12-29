@@ -59,6 +59,8 @@ from netra.instrumentation.libraries.livekit.utils import (
     content_of_choice_event,
     content_of_event,
     conversation_from_attributes,
+    is_content_attribute,
+    is_content_event,
     is_zero_usage,
     messages_for_parent,
     messages_from_chat_ctx,
@@ -161,15 +163,12 @@ class TestSpanTypeMapping:
     def test_non_entity_spans_carry_no_entity_marker(self, harness: _Harness) -> None:
         assert "netra.entity.type" not in _record(harness, "agent_turn", {})
 
-    @pytest.mark.parametrize(
-        "span_name,expected",
-        [("agent_session", "session"), ("agent_turn", "span"), ("user_turn", "span")],
-    )
-    def test_audio_type_is_stamped_on_interaction_spans(self, harness: _Harness, span_name: str, expected: str) -> None:
-        assert _record(harness, span_name, {})["netra.audio.type"] == expected
+    def test_audio_type_is_stamped_on_the_session_span(self, harness: _Harness) -> None:
+        assert _record(harness, "agent_session", {})["netra.audio.type"] == "session"
 
-    def test_audio_type_is_absent_from_other_spans(self, harness: _Harness) -> None:
-        assert "netra.audio.type" not in _record(harness, "llm_node", {})
+    @pytest.mark.parametrize("span_name", ["agent_turn", "user_turn", "llm_node"])
+    def test_audio_type_is_absent_from_other_spans(self, harness: _Harness, span_name: str) -> None:
+        assert "netra.audio.type" not in _record(harness, span_name, {})
 
     def test_spans_from_other_scopes_are_left_untouched(self, harness: _Harness) -> None:
         span = harness.tracer("openai").start_span("agent_turn")
@@ -187,8 +186,8 @@ class TestAttributeMirroring:
         "lk_key,netra_key",
         [
             ("lk.function_tool.name", "netra.tool.name"),
-            ("lk.function_tool.arguments", "input"),
-            ("lk.function_tool.output", "output"),
+            ("lk.pii.function_tool.arguments", "input"),
+            ("lk.pii.function_tool.output", "output"),
             ("lk.pii.function_tool.arguments", "input"),
             ("lk.pii.function_tool.output", "output"),
             ("lk.response.ttft", "netra.latency.ttft"),
@@ -222,7 +221,7 @@ class TestAttributeMirroring:
 
     def test_set_attributes_plural_goes_through_the_mapping(self, harness: _Harness) -> None:
         span = harness.livekit_tracer.start_span("user_turn")
-        span.set_attributes({"lk.user_transcript": "book me a table", "lk.e2e_latency": 1.5})
+        span.set_attributes({"lk.pii.user_transcript": "book me a table", "lk.e2e_latency": 1.5})
         span.end()
 
         attributes = harness.attributes("user_turn")
@@ -238,7 +237,7 @@ class TestAttributeMirroring:
 
 
 class TestContentTracingOff:
-    """With content tracing off, Netra writes no conversation content; LiveKit's own ``lk.*`` keys stay as written."""
+    """With content tracing off, no conversation content is exported, LiveKit's own copy included."""
 
     @pytest.fixture(autouse=True)
     def _content_off(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -249,16 +248,16 @@ class TestContentTracingOff:
             harness,
             "agent_turn",
             {
-                "lk.instructions": "You are a helpful agent.",
-                "lk.user_input": "what is the weather?",
-                "lk.response.text": "It is sunny.",
+                "lk.pii.instructions": "You are a helpful agent.",
+                "lk.pii.user_input": "what is the weather?",
+                "lk.pii.response.text": "It is sunny.",
                 "lk.e2e_latency": 1.5,
             },
         )
 
         assert "input" not in attributes
         assert "output" not in attributes
-        assert attributes["lk.user_input"] == "what is the weather?", "the original lk.* attribute is preserved"
+        assert not [key for key in attributes if key.startswith("lk.pii.")]
         assert attributes["netra.latency.e2e"] == 1.5
 
     def test_function_tool_arguments_and_output_are_not_mirrored(self, harness: _Harness) -> None:
@@ -267,28 +266,70 @@ class TestContentTracingOff:
             "function_tool",
             {
                 "lk.function_tool.name": "lookup",
-                "lk.function_tool.arguments": '{"city": "Paris"}',
-                "lk.function_tool.output": "sunny",
+                "lk.pii.function_tool.arguments": '{"city": "Paris"}',
+                "lk.pii.function_tool.output": "sunny",
             },
         )
 
         assert "input" not in attributes
         assert "output" not in attributes
+        assert "lk.pii.function_tool.arguments" not in attributes
+        assert "lk.pii.function_tool.output" not in attributes
         assert attributes["netra.tool.name"] == "lookup"
+
+    def test_a_bulk_write_drops_only_the_content(self, harness: _Harness) -> None:
+        span = harness.livekit_tracer.start_span("llm_request")
+        span.set_attributes(
+            {
+                "gen_ai.input.messages": '[{"role": "user", "content": "hi"}]',
+                "gen_ai.output.messages": '[{"role": "assistant", "content": "hello"}]',
+                "gen_ai.request.model": "gpt-4o",
+                "gen_ai.usage.input_tokens": 12,
+            }
+        )
+        span.end()
+
+        attributes = harness.attributes("llm_request")
+        assert "gen_ai.input.messages" not in attributes
+        assert "gen_ai.output.messages" not in attributes
+        assert attributes["gen_ai.request.model"] == "gpt-4o"
+        assert attributes["gen_ai.usage.input_tokens"] == 12
+
+    def test_content_passed_at_span_creation_is_dropped(self, harness: _Harness) -> None:
+        initial = {"lk.pii.rpc.payload": "secret", "lk.pii.room_name": "room-1", "lk.rpc.method": "lookup"}
+        harness.livekit_tracer.start_span("rpc_call", attributes=initial).end()
+
+        attributes = harness.attributes("rpc_call")
+        assert "lk.pii.rpc.payload" not in attributes
+        assert attributes["lk.pii.room_name"] == "room-1", "the backend recognises simulation calls by it"
+        assert attributes["lk.rpc.method"] == "lookup"
+
+    def test_nothing_livekit_marks_as_sensitive_is_missed(self) -> None:
+        pii = pytest.importorskip("livekit.agents.telemetry.pii")
+        from livekit.agents.telemetry import trace_types
+
+        names = {
+            value for name, value in vars(trace_types).items() if name.startswith("ATTR_") and isinstance(value, str)
+        }
+        kept = {name for name in names if pii.is_pii_attribute(name) and not is_content_attribute(name)}
+
+        assert kept - {trace_types.ATTR_GEN_AI_PROMPT_VARIABLE} == {"lk.pii.room_name", "lk.pii.participant_identity"}
+        assert is_content_attribute(f"{trace_types.ATTR_GEN_AI_PROMPT_VARIABLE}.name")
+        assert all(is_content_event(name) for name in pii.PII_EVENT_NAMES)
 
     def test_conversation_events_write_no_input_or_output(self, harness: _Harness) -> None:
         span = harness.livekit_tracer.start_span("llm_request")
         span.add_event("gen_ai.user.message", {"content": "hi"})
         span.add_event("gen_ai.choice", {"role": "assistant", "content": "the reply"})
+        span.add_event("rpc", {"lk.pii.rpc.payload": "secret", "attempt": 1})
         span.end()
 
         attributes = harness.attributes("llm_request")
         assert "input" not in attributes
         assert "output" not in attributes
-        assert [event.name for event in harness.finished("llm_request").events] == [
-            "gen_ai.user.message",
-            "gen_ai.choice",
-        ]
+        (event,) = harness.finished("llm_request").events
+        assert event.name == "rpc"
+        assert dict(event.attributes or {}) == {"attempt": 1}
 
     def test_orphaned_user_turn_is_not_stamped_with_the_buffered_transcript(self, harness: _Harness) -> None:
         call_id = 0xC0FFEE
@@ -301,7 +342,7 @@ class TestContentTracingOff:
 
         attributes = harness.attributes(USER_TURN_SPAN_NAME)
         assert attributes["netra.turn.interrupted_by_session_close"] is True
-        assert "lk.user_transcript" not in attributes
+        assert "lk.pii.user_transcript" not in attributes
         assert "output" not in attributes
 
 
@@ -332,9 +373,9 @@ class TestConversationMapping:
             harness,
             "agent_turn",
             {
-                "lk.instructions": "You are a helpful agent.",
-                "lk.user_input": "what is the weather?",
-                "lk.response.text": "It is sunny.",
+                "lk.pii.instructions": "You are a helpful agent.",
+                "lk.pii.user_input": "what is the weather?",
+                "lk.pii.response.text": "It is sunny.",
             },
         )
 
@@ -344,30 +385,29 @@ class TestConversationMapping:
         ]
         assert _messages(attributes, "completion") == [("assistant", "It is sunny.")]
 
-    @pytest.mark.parametrize("instructions_key", ["lk.instructions", "lk.pii.instructions"])
-    def test_agent_turn_without_user_words_has_no_input(self, harness: _Harness, instructions_key: str) -> None:
+    def test_agent_turn_without_user_words_has_no_input(self, harness: _Harness) -> None:
         # The agent's greeting: a system-only input would read as the trace input.
         attributes = _record(
-            harness, "agent_turn", {instructions_key: "Greet the caller.", "lk.response.text": "Hello!"}
+            harness, "agent_turn", {"lk.pii.instructions": "Greet the caller.", "lk.pii.response.text": "Hello!"}
         )
 
         assert "input" not in attributes
-        assert attributes[instructions_key] == "Greet the caller.", "the original attribute must be preserved"
+        assert attributes["lk.pii.instructions"] == "Greet the caller.", "the original attribute must be preserved"
         assert _messages(attributes, "completion") == [("assistant", "Hello!")]
 
     def test_llm_node_keeps_a_system_only_context(self, harness: _Harness) -> None:
         chat_ctx = json.dumps({"items": [{"type": "message", "role": "system", "content": ["Greet the caller."]}]})
-        attributes = _record(harness, "llm_node", {"lk.chat_ctx": chat_ctx})
+        attributes = _record(harness, "llm_node", {"lk.pii.chat_ctx": chat_ctx})
 
         assert _messages(attributes, "prompt") == [("system", "Greet the caller.")]
 
     def test_tts_input_text_is_attributed_to_the_assistant(self, harness: _Harness) -> None:
-        attributes = _record(harness, "tts_request", {"lk.input_text": "It is sunny."})
+        attributes = _record(harness, "tts_request", {"lk.pii.input_text": "It is sunny."})
 
         assert _messages(attributes, "prompt") == [("assistant", "It is sunny.")]
 
     def test_user_transcript_is_the_callers_words(self, harness: _Harness) -> None:
-        attributes = _record(harness, "user_turn", {"lk.user_transcript": "hello there"})
+        attributes = _record(harness, "user_turn", {"lk.pii.user_transcript": "hello there"})
 
         assert _messages(attributes, "completion") == [("user", "hello there")]
 
@@ -381,40 +421,38 @@ class TestConversationMapping:
                 ]
             }
         )
-        attributes = _record(harness, "llm_node", {"lk.chat_ctx": chat_ctx})
+        attributes = _record(harness, "llm_node", {"lk.pii.chat_ctx": chat_ctx})
 
         assert _messages(attributes, "prompt") == [("system", "Be brief."), ("user", "hi")]
-        assert attributes["lk.chat_ctx"] == chat_ctx, "the original blob must be preserved"
+        assert attributes["lk.pii.chat_ctx"] == chat_ctx, "the original blob must be preserved"
 
     def test_sources_on_one_span_share_the_index_counters(self, harness: _Harness) -> None:
         chat_ctx = json.dumps({"items": [{"type": "message", "role": "system", "content": ["Be brief."]}]})
         attributes = _record(
             harness,
             "agent_turn",
-            {"lk.chat_ctx": chat_ctx, "lk.user_input": "hi", "lk.response.text": "hello"},
+            {"lk.pii.chat_ctx": chat_ctx, "lk.pii.user_input": "hi", "lk.pii.response.text": "hello"},
         )
 
         assert _messages(attributes, "prompt") == [("system", "Be brief."), ("user", "hi")]
         assert _messages(attributes, "completion") == [("assistant", "hello")]
 
     @pytest.mark.parametrize(
-        "span_name,lk_key,side,expected",
+        "span_name,old_key",
         [
-            ("agent_turn", "lk.pii.user_input", "prompt", ("user", "hi")),
-            ("agent_turn", "lk.pii.response.text", "completion", ("assistant", "hello")),
-            ("llm_node", "lk.pii.response.text", "completion", ("assistant", "hello")),
-            ("tts_request", "lk.pii.input_text", "prompt", ("assistant", "hello")),
-            ("user_turn", "lk.pii.user_transcript", "completion", ("user", "hi")),
+            ("agent_turn", "lk.instructions"),
+            ("agent_turn", "lk.user_input"),
+            ("agent_turn", "lk.response.text"),
+            ("tts_request", "lk.input_text"),
+            ("user_turn", "lk.user_transcript"),
         ],
     )
-    def test_pii_renamed_content_keys_map_like_the_originals(
-        self, harness: _Harness, span_name: str, lk_key: str, side: str, expected: Tuple[str, str]
-    ) -> None:
-        # livekit-agents >= 1.7.0 emits conversation content under lk.pii.*.
-        attributes = _record(harness, span_name, {lk_key: expected[1]})
+    def test_pre_1_8_content_keys_are_not_mapped(self, harness: _Harness, span_name: str, old_key: str) -> None:
+        # livekit-agents 1.8, the minimum, emits content only under lk.pii.*.
+        attributes = _record(harness, span_name, {old_key: "hi"})
 
-        assert _messages(attributes, side) == [expected]
-        assert attributes[lk_key] == expected[1], "the original lk.pii.* attribute must be preserved"
+        assert _messages(attributes, "prompt") == []
+        assert _messages(attributes, "completion") == []
 
     def test_pii_chat_ctx_is_expanded_into_structured_input(self, harness: _Harness) -> None:
         chat_ctx = json.dumps({"items": [{"type": "message", "role": "user", "content": ["hi"]}]})
@@ -424,7 +462,7 @@ class TestConversationMapping:
         assert attributes["lk.pii.chat_ctx"] == chat_ctx
 
     def test_conversation_content_writes_structured_input(self, harness: _Harness) -> None:
-        attributes = _record(harness, "agent_turn", {"lk.user_input": "hi"})
+        attributes = _record(harness, "agent_turn", {"lk.pii.user_input": "hi"})
 
         assert "input" in attributes, "recorder writes structured input directly"
         assert _messages(attributes, "prompt") == [("user", "hi")]
@@ -463,14 +501,14 @@ class TestConversationIsBounded:
         # The regression: the unbounded expansion pushed the span past the
         # 128-attribute default, and the markers — written first, in on_start —
         # were the first things evicted.
-        attributes = _record(harness, "llm_node", {"lk.chat_ctx": _chat_ctx(_OVERFLOWING_MESSAGE_COUNT)})
+        attributes = _record(harness, "llm_node", {"lk.pii.chat_ctx": _chat_ctx(_OVERFLOWING_MESSAGE_COUNT)})
 
         assert attributes[NETRA_SPAN_TYPE] == SpanType.GENERATION.value
-        assert attributes["lk.chat_ctx"], "the original blob must still be preserved"
+        assert attributes["lk.pii.chat_ctx"], "the original blob must still be preserved"
         assert len(attributes) < _DEFAULT_SPAN_ATTRIBUTE_LIMIT
 
     def test_long_chat_ctx_keeps_the_newest_turns(self, harness: _Harness) -> None:
-        attributes = _record(harness, "llm_node", {"lk.chat_ctx": _chat_ctx(_OVERFLOWING_MESSAGE_COUNT)})
+        attributes = _record(harness, "llm_node", {"lk.pii.chat_ctx": _chat_ctx(_OVERFLOWING_MESSAGE_COUNT)})
         prompts = _messages(attributes, "prompt")
 
         assert len(prompts) == MAX_CONVERSATION_MESSAGES_PER_SIDE
@@ -480,18 +518,18 @@ class TestConversationIsBounded:
         assert prompts[-1][1] == f"turn {_OVERFLOWING_MESSAGE_COUNT - 1}"
 
     def test_truncation_is_marked_on_the_span(self, harness: _Harness) -> None:
-        attributes = _record(harness, "llm_node", {"lk.chat_ctx": _chat_ctx(_OVERFLOWING_MESSAGE_COUNT)})
+        attributes = _record(harness, "llm_node", {"lk.pii.chat_ctx": _chat_ctx(_OVERFLOWING_MESSAGE_COUNT)})
 
         assert attributes[NETRA_CONVERSATION_TRUNCATED] is True
 
     def test_a_short_conversation_is_not_marked_truncated(self, harness: _Harness) -> None:
-        attributes = _record(harness, "llm_node", {"lk.chat_ctx": _chat_ctx(4)})
+        attributes = _record(harness, "llm_node", {"lk.pii.chat_ctx": _chat_ctx(4)})
 
         assert len(_messages(attributes, "prompt")) == 4
         assert NETRA_CONVERSATION_TRUNCATED not in attributes
 
     def test_a_conversation_exactly_at_the_cap_is_not_marked(self, harness: _Harness) -> None:
-        attributes = _record(harness, "llm_node", {"lk.chat_ctx": _chat_ctx(MAX_CONVERSATION_MESSAGES_PER_SIDE)})
+        attributes = _record(harness, "llm_node", {"lk.pii.chat_ctx": _chat_ctx(MAX_CONVERSATION_MESSAGES_PER_SIDE)})
 
         assert len(_messages(attributes, "prompt")) == MAX_CONVERSATION_MESSAGES_PER_SIDE
         assert NETRA_CONVERSATION_TRUNCATED not in attributes
@@ -516,7 +554,7 @@ class TestConversationIsBounded:
         attributes = _record(
             harness,
             "llm_node",
-            {"lk.chat_ctx": _chat_ctx(_OVERFLOWING_MESSAGE_COUNT), "lk.response.text": "THE REPLY"},
+            {"lk.pii.chat_ctx": _chat_ctx(_OVERFLOWING_MESSAGE_COUNT), "lk.pii.response.text": "THE REPLY"},
         )
 
         assert _messages(attributes, "completion") == [("assistant", "THE REPLY")]
@@ -545,7 +583,7 @@ class TestConversationIsBounded:
     ) -> None:
         monkeypatch.setattr(message_builder, "get_conversation_max_len", lambda: 10)
         span = harness.livekit_tracer.start_span("llm_node")
-        span.set_attribute("lk.response.text", "x" * 1000)
+        span.set_attribute("lk.pii.response.text", "x" * 1000)
         recorder = getattr(span, _RECORDER_FIELD)
         span.end()
 
@@ -936,7 +974,7 @@ class TestChildToParentPropagation:
         parent = harness.livekit_tracer.start_span("tts_node")
         with trace.use_span(parent, end_on_exit=False):
             child = harness.livekit_tracer.start_span("tts_request")
-            child.set_attribute("lk.input_text", "It is sunny.")
+            child.set_attribute("lk.pii.input_text", "It is sunny.")
             child.end()
         parent.end()
 
