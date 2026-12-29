@@ -110,7 +110,10 @@ def _trust_inbound_session() -> bool:
 
 
 def _filter_inbound_baggage(extracted: Context, base: Context) -> Context:
-    """Revert reserved baggage keys that *extract* added or changed back to their values in *base*."""
+    """Revert reserved baggage keys that *extract* added or changed back to their values in *base*.
+
+    A trusted caller may only add session keys *base* lacks, so identity the app already set wins.
+    """
     before = baggage.get_all(base)
     after = baggage.get_all(extracted)
     trust_session = _trust_inbound_session()
@@ -120,10 +123,13 @@ def _filter_inbound_baggage(extracted: Context, base: Context) -> Context:
         if before.get(key) == after.get(key):
             continue
         is_session = not _is_control_key(key) and _is_session_key(key)
-        if not (_is_control_key(key) or (is_session and not trust_session)):
+        if not (_is_control_key(key) or is_session):
             continue
         if is_session:
-            dropped_session.append(key)
+            if not trust_session:
+                dropped_session.append(key)
+            elif key not in before:
+                continue
         ctx = baggage.set_baggage(key, before[key], ctx) if key in before else baggage.remove_baggage(key, ctx)
     if dropped_session:
         _log_inbound_session_dropped(dropped_session)
@@ -136,11 +142,14 @@ def _log_inbound_session_dropped(keys: List[str]) -> None:
     if _inbound_session_notice_logged:
         return
     _inbound_session_notice_logged = True
+    # Callers choose the text after "custom.", so it must not reach the log.
+    names = {key if key in _SESSION_BAGGAGE_KEYS else f"{_SESSION_BAGGAGE_PREFIX}*" for key in keys}
     logger.notice(
         "Ignored session baggage sent by a caller (%s). Session, user and tenant ids are only taken "
         "from Netra.set_session_id()/set_user_id()/set_tenant_id() in this service. If the callers are "
-        "your own services, set NETRA_TRUST_INBOUND_BAGGAGE=true to accept them.",
-        ", ".join(sorted(keys)),
+        "your own services, set NETRA_TRUST_INBOUND_BAGGAGE=true to accept them. This is safe only if "
+        "untrusted clients cannot reach this service.",
+        ", ".join(sorted(names)),
     )
 
 

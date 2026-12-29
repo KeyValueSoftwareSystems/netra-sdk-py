@@ -13,7 +13,7 @@ import urllib.request
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
-from typing import Any, Dict, Iterator, List, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 from unittest.mock import patch
 from urllib.parse import quote, unquote
 
@@ -29,6 +29,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
+from netra.config import Config
 from netra.exporters.filtering_span_exporter import FilteringSpanExporter
 from netra.instrumentation.http import propagation
 from netra.instrumentation.http.hooks import (
@@ -268,6 +269,52 @@ class TestInboundBaggage:
         assert baggage.get_baggage("netra.local_blocked_spans", ctx) == json.dumps(["internal*"])
         assert baggage.get_baggage("tenant_id", ctx) is None
 
+    def test_trusted_header_only_fills_session_keys_the_app_has_not_set(self) -> None:
+        base = baggage.set_baggage("user_id", "real-user")
+        base = baggage.set_baggage("netra.local_blocked_spans", json.dumps(["internal*"]), base)
+        with allowlist(trust_inbound=True):
+            ctx = get_global_textmap().extract(_forged_headers(), context=base)
+        assert baggage.get_baggage("user_id", ctx) == "real-user"
+        assert baggage.get_baggage("tenant_id", ctx) == "other-customer"
+        assert baggage.get_baggage("session_id", ctx) == "forged-session"
+        assert baggage.get_baggage("netra.local_blocked_spans", ctx) == json.dumps(["internal*"])
+
+    def test_trusted_header_cannot_change_custom_attributes_the_app_has_set(self) -> None:
+        base = baggage.set_baggage("custom_keys", "region")
+        base = baggage.set_baggage("custom.region", "eu", base)
+        headers = {"baggage": "custom_keys=region%2Cplan,custom.region=us,custom.plan=enterprise"}
+        with allowlist(trust_inbound=True):
+            ctx = get_global_textmap().extract(headers, context=base)
+        assert baggage.get_baggage("custom_keys", ctx) == "region"
+        assert baggage.get_baggage("custom.region", ctx) == "eu"
+
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(SessionSpanProcessor())
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        provider.get_tracer(__name__).start_span("handler", context=ctx).end()
+        (span,) = exporter.get_finished_spans()
+        attrs = dict(span.attributes or {})
+        assert attrs["netra.custom.region"] == "eu"
+        # The app's custom_keys list wins as a whole, so the caller's extra key is not recorded.
+        assert "netra.custom.plan" not in attrs
+
+    def test_no_notice_when_trusted_header_loses_to_the_app(self, caplog: pytest.LogCaptureFixture) -> None:
+        base = baggage.set_baggage("user_id", "real-user")
+        with allowlist(trust_inbound=True), caplog.at_level(logging.WARNING, logger="netra.notice"):
+            get_global_textmap().extract(_forged_headers(), context=base)
+        assert not [r for r in caplog.records if "NETRA_TRUST_INBOUND_BAGGAGE" in r.getMessage()]
+
+    def test_notice_never_contains_caller_chosen_text(self, caplog: pytest.LogCaptureFixture) -> None:
+        # OpenTelemetry percent-decodes key names, so %0A reaches the filter as a real newline.
+        headers = {"baggage": "user_id=victim,custom.a%0AERROR%20forged%20line=x,custom.b=y"}
+        with allowlist(), caplog.at_level(logging.WARNING, logger="netra.notice"):
+            get_global_textmap().extract(headers)
+        (message,) = [r.getMessage() for r in caplog.records if "NETRA_TRUST_INBOUND_BAGGAGE" in r.getMessage()]
+        assert "(custom.*, user_id)" in message
+        assert "forged" not in message
+        assert "\n" not in message
+
     def test_notice_logged_once(self, caplog: pytest.LogCaptureFixture) -> None:
         with allowlist(), caplog.at_level(logging.WARNING, logger="netra.notice"):
             get_global_textmap().extract(_forged_headers())
@@ -313,6 +360,25 @@ class TestInboundBaggage:
             context_api.detach(token)
 
 
+class TestTrustInboundSetting:
+    """The real Config reads ``NETRA_TRUST_INBOUND_BAGGAGE`` and trusts nobody by default."""
+
+    @pytest.mark.parametrize(
+        ("env_value", "expected_user"),
+        [(None, None), ("false", None), ("true", "victim"), ("1", "victim")],
+    )
+    def test_env_var_controls_trust(
+        self, monkeypatch: pytest.MonkeyPatch, env_value: Optional[str], expected_user: Optional[str]
+    ) -> None:
+        if env_value is None:
+            monkeypatch.delenv("NETRA_TRUST_INBOUND_BAGGAGE", raising=False)
+        else:
+            monkeypatch.setenv("NETRA_TRUST_INBOUND_BAGGAGE", env_value)
+        with patch.object(propagation, "get_active_config", return_value=Config()):
+            ctx = get_global_textmap().extract(_forged_headers())
+        assert baggage.get_baggage("user_id", ctx) == expected_user
+
+
 class TestFastAPIInboundBaggage:
     """End to end: a forged ``baggage`` header neither re-labels nor hides a FastAPI request."""
 
@@ -340,8 +406,13 @@ class TestFastAPIInboundBaggage:
         NetraFastAPIInstrumentor.instrument_app(app, tracer_provider=provider)
         yield TestClient(app), exporter
 
-    def test_forged_identity_and_block_ignored(self, app_spans: Tuple[Any, InMemorySpanExporter]) -> None:
+    @pytest.mark.parametrize("propagator_replaced", [False, True])
+    def test_forged_identity_and_block_ignored(
+        self, app_spans: Tuple[Any, InMemorySpanExporter], propagator_replaced: bool
+    ) -> None:
         client, exporter = app_spans
+        if propagator_replaced:  # by the app or another SDK, after Netra.init()
+            set_global_textmap(CompositePropagator([TraceContextTextMapPropagator(), W3CBaggagePropagator()]))
         with allowlist():
             client.get("/chat", headers=_forged_headers())
         spans = exporter.get_finished_spans()
