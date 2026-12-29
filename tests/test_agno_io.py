@@ -1,5 +1,6 @@
 """Tests for the structured ``input``/``output`` built by the Agno instrumentation."""
 
+import asyncio
 import json
 from types import SimpleNamespace
 
@@ -268,3 +269,28 @@ def test_input_tool_result_keeps_its_tool_call_id():
         TOOL_CALL_ENTRIES[0],
         {"role": "tool", "content": "20C", "tool_call_id": "c1"},
     ]
+
+
+@pytest.mark.parametrize("trace_content, recorded", [("true", "private note"), ("false", None)])
+def test_agentos_request_context_follows_trace_content(exporter, monkeypatch, trace_content, recorded):
+    """The context an AgentOS caller sends is content; the session id is not."""
+    monkeypatch.setenv("TRACELOOP_TRACE_CONTENT", trace_content)
+    body = json.dumps({"session_id": "s-1", "context": "private note"}).encode()
+
+    async def app(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"{}"})
+
+    async def receive():
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    async def send(message):
+        return None
+
+    scope = {"type": "http", "method": "POST", "path": "/agents/a1/runs", "headers": [], "query_string": b""}
+    middleware = agno_wrappers.AgentOSTracingMiddleware(app, SimpleNamespace(agents=[]), exporter.tracer)
+    asyncio.run(middleware(scope, receive, send))
+
+    (span,) = exporter.get_finished_spans()
+    assert span.attributes.get("gen_ai.agno.agentos.context") == recorded
+    assert span.attributes[agno_utils.ATTR_AGENT_CONVERSATION_ID] == "s-1"

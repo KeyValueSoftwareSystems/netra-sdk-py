@@ -18,6 +18,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from netra.instrumentation.libraries.hermes_agent import NetraHermesAgentInstrumentor
+from netra.instrumentation.libraries.hermes_agent.utils import set_title_generation_response_attributes
 from netra.processors.session_span_processor import SessionSpanProcessor
 from netra.session_manager import SessionManager
 
@@ -724,3 +725,14 @@ class TestInstrumentorLifecycle:
             assert exporter.get_finished_spans() == ()
         finally:
             instrumentor.uninstrument()
+
+
+@pytest.mark.parametrize("trace_content, recorded", [("true", "Refund for Ana"), ("false", None)])
+def test_generated_title_follows_trace_content(monkeypatch, trace_content, recorded):
+    """The title is generated from the conversation, so it is content."""
+    monkeypatch.setenv("TRACELOOP_TRACE_CONTENT", trace_content)
+    span = TracerProvider().get_tracer("test").start_span("title")
+
+    set_title_generation_response_attributes(span, "Refund for Ana")
+
+    assert span.attributes.get("hermes.title") == recorded

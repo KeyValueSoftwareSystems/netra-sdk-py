@@ -1480,7 +1480,7 @@ class AgentOSTracingMiddleware:
                 if (stream := payload.get("stream")) is not None:
                     is_streaming = bool(stream)
                     span.set_attribute(ATTR_AGENTOS_STREAM, is_streaming)
-                if context := payload.get("context"):
+                if (context := payload.get("context")) and should_send_prompts():
                     span.set_attribute(
                         "gen_ai.agno.agentos.context",
                         json.dumps(context) if not isinstance(context, str) else context,

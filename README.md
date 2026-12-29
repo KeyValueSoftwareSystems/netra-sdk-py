@@ -437,7 +437,7 @@ Netra SDK can be configured using the following environment variables:
 | `NETRA_API_KEY` | API key for authentication | `None` |
 | `NETRA_HEADERS` | Additional headers in W3C Correlation-Context format | `None` |
 | `NETRA_DISABLE_BATCH` | Disable batch span processor (`true`/`false`) | `false` |
-| `NETRA_TRACE_CONTENT` | Whether to capture prompt/completion content (`true`/`false`) | `true` |
+| `NETRA_TRACE_CONTENT` | Whether to record content such as prompts, replies, function inputs and outputs, HTTP bodies, SQL and call audio (`true`/`false`). See [Turning Content Capture Off](#turning-content-capture-off) | `true` |
 | `NETRA_ENV` | Deployment environment (e.g., `prod`, `staging`, `dev`) | `local` |
 | `NETRA_RESOURCE_ATTRS` | JSON string of custom resource attributes | `{}` |
 
@@ -449,6 +449,25 @@ Netra SDK can be configured using the following environment variables:
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | URL for OTLP collector | When `NETRA_OTLP_ENDPOINT` is not set |
 | `OTEL_EXPORTER_OTLP_HEADERS` | Additional headers for OTLP exporter | When `NETRA_HEADERS` is not set |
 | `OTEL_RESOURCE_ATTRIBUTES` | Additional resource attributes | When `NETRA_RESOURCE_ATTRS` is not set |
+
+### Turning Content Capture Off
+
+Set `NETRA_TRACE_CONTENT=false` or call `Netra.init(trace_content=False)` to keep private content out of your traces:
+
+| Not recorded | Still recorded |
+|---|---|
+| Prompts, replies, instructions and transcripts | Model, token counts, cost, timings, finish reasons, ids |
+| Inputs and outputs of decorated functions | Function, agent and tool names |
+| Tool-call arguments and results | Tool definitions and stop sequences |
+| HTTP bodies and headers inside `input` / `output` | HTTP method, status code, host and path |
+| URL query strings | The rest of the URL. Private values in the path are still sent |
+| SQL text and SQL parameters | Database system, name and operation |
+| Documents, metadata, vectors and filters in vector database calls | Result ids, distances, scores and counts |
+| LiveKit call audio | LiveKit timing and usage |
+| Values passed to `set_input`, `set_output`, `add_conversation`, `set_prompt` | Custom attributes and custom events, unless they use a key the SDK reserves for content, such as `input` |
+| | Error messages and stack traces. **An error that quotes user data, SQL or a full URL still sends it** |
+
+If your application registers its own span exporter on a `TracerProvider` before calling `Netra.init()`, that exporter receives spans before the content is removed.
 
 ### Configuration Precedence
 

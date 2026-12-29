@@ -7,8 +7,9 @@ instead of re-reading that variable, and :mod:`netra.processors.content_gating_s
 strips anything that still slips through before a span is exported.
 
 "Content" means what the application's users and models said or sent: prompts,
-completions, function arguments and return values, and HTTP bodies. Metadata
-such as model names, token counts, timings, status codes and URLs is not content.
+completions, function arguments and return values, HTTP bodies, SQL and URL query
+strings. Metadata such as model names, token counts, timings, status codes and the
+rest of a URL is not content.
 """
 
 import os

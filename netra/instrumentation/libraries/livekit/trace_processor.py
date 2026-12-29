@@ -78,6 +78,7 @@ from netra.instrumentation.libraries.livekit.utils import (
 from netra.instrumentation.message_builder import build_messages, cap_message_content
 from netra.instrumentation.span_utils import should_send_prompts
 from netra.netra_logger import get_logger
+from netra.processors.content_gating_span_processor import strip_event_attributes
 
 logger = get_logger(__name__)
 
@@ -987,7 +988,9 @@ class SpanMappingProcessor(SpanProcessor):  # type: ignore[misc]
             attributes: Attributes = None,
             timestamp: Optional[int] = None,
         ) -> None:
-            """Record the event as conversation content, then forward it verbatim.
+            """Record the event as conversation content, then forward it.
+
+            Forwarded verbatim, except that content is removed when content capture is off.
 
             Args:
                 name: The event name LiveKit passed to ``add_event``.
@@ -998,6 +1001,8 @@ class SpanMappingProcessor(SpanProcessor):  # type: ignore[misc]
                 recorder.append_event(name, attributes)
             except Exception:
                 logger.debug("netra.livekit: event -> attribute mapping failed for %s", name, exc_info=True)
+            if attributes and not should_send_prompts():
+                attributes = strip_event_attributes(name, attributes)
             # ALWAYS forward: the user's event must be recorded whatever happens
             # on our side.
             original(name, attributes, timestamp)

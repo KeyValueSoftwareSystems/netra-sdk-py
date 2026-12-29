@@ -9,6 +9,7 @@ Two layers are covered:
 """
 
 import json
+import sqlite3
 from types import SimpleNamespace
 from typing import Any, Dict, Iterator, Tuple
 from unittest.mock import Mock, patch
@@ -18,9 +19,11 @@ import pytest
 import requests
 from opentelemetry import context as context_api
 from opentelemetry.attributes import BoundedAttributes
+from opentelemetry.instrumentation import dbapi
 from opentelemetry.sdk.trace import SpanLimits, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import Status, StatusCode
 
 from netra.config import Config
 from netra.content_capture import CONTENT_OVERRIDE_CONTEXT_KEY, is_content_capture_enabled
@@ -97,6 +100,36 @@ class TestIsContentAttribute:
             "retrieval.documents.0.content",
             "gen_ai.embeddings.2.text",
             "gen_ai.embeddings.2.vector",
+            "tool.arguments",
+            "tool.args",
+            "tool.kwargs",
+            "tool.result",
+            "pydantic_ai.system_prompts.0",
+            "pydantic_ai.tool_results.1",
+            "pydantic_ai.request.parts.0.content",
+            "pydantic_ai.request.parts.0.args",
+            "pydantic_ai.response.parts.12.content",
+            "pydantic_ai.response.parts.12.args",
+            "pydantic_ai.content",
+            "pydantic_ai.message",
+            "pydantic_ai.value",
+            "pydantic_ai.result",
+            "gen_ai.agno.agentos.context",
+            "gen_ai.codex.command",
+            "gen_ai.codex.file_changes",
+            "gen_ai.agent.instruction",
+            "gen_ai.actions.state_delta",
+            "hermes.title",
+            "db.statement",
+            "db.query.text",
+            "db.statement.parameters",
+            "url.query",
+            "db.marqo.search.query",
+            "db.chroma.query.where",
+            "db.chroma.delete.where_document",
+            "db.milvus.search.filter",
+            "pinecone.query.filter",
+            "pinecone.query.queries",
         ],
     )
     def test_content_keys(self, key: str) -> None:
@@ -118,6 +151,24 @@ class TestIsContentAttribute:
             "netra.prompt.name",
             "netra.prompt.version",
             "netra.prompt.label",
+            "tool.name",
+            "tool.description",
+            "pydantic_ai.system_prompts_count",
+            "pydantic_ai.tool_results_count",
+            "pydantic_ai.request.parts_count",
+            "pydantic_ai.request.parts.0.type",
+            "pydantic_ai.response.parts.0.tool_name",
+            "gen_ai.codex.command.exit_code",
+            "db.system",
+            "db.name",
+            "db.operation",
+            "db.chroma.query.n_results",
+            "db.milvus.search.result_count",
+            "pinecone.query.top_k",
+            "gen_ai.request.tools",
+            "llm.chat.stop_sequences",
+            "netra.custom.mine",
+            "netra.entity.error",
         ],
     )
     def test_metadata_keys(self, key: str) -> None:
@@ -139,9 +190,27 @@ class TestContentGatingSpanProcessor:
         assert SECRET not in _exported_text(exporter)
         assert exported.attributes["gen_ai.request.model"] == "gpt-x"
         assert exported.attributes["gen_ai.usage.prompt_tokens"] == 7
-        assert exported.attributes["gen_ai.prompt.0.role"] == "user"
+        # SpanIOProcessor folds the indexed messages into input/output, which are then stripped.
+        assert not [key for key in exported.attributes if key.startswith(("gen_ai.prompt", "gen_ai.completion"))]
         assert "input" not in exported.attributes
         assert "output" not in exported.attributes
+
+    def test_keeps_message_role_and_finish_reason_under_content_prefixes(self) -> None:
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(ContentGatingSpanProcessor())
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        with provider.get_tracer("test").start_as_current_span("llm") as span:
+            span.set_attribute("gen_ai.prompt.0.role", "user")
+            span.set_attribute("gen_ai.prompt.0.content", SECRET)
+            span.set_attribute("gen_ai.completion.0.finish_reason", "stop")
+        provider.shutdown()
+
+        (exported,) = exporter.get_finished_spans()
+        assert dict(exported.attributes) == {
+            "gen_ai.prompt.0.role": "user",
+            "gen_ai.completion.0.finish_reason": "stop",
+        }
 
     def test_strips_content_from_events(self, gated_pipeline: Tuple[Any, InMemorySpanExporter]) -> None:
         tracer, exporter = gated_pipeline
@@ -229,14 +298,164 @@ class TestContentGatingSpanProcessor:
 
     def test_fails_closed_when_stripping_raises(self, gated_pipeline: Tuple[Any, InMemorySpanExporter]) -> None:
         tracer, exporter = gated_pipeline
-        with patch("netra.processors.content_gating_span_processor._content_keys", side_effect=RuntimeError("boom")):
+        with patch("netra.processors.content_gating_span_processor._without_content", side_effect=RuntimeError("boom")):
             with tracer.start_as_current_span("llm") as span:
                 span.set_attribute("output", SECRET)
                 span.add_event("e", {"gen_ai.prompt": SECRET})
+                span.set_status(Status(StatusCode.ERROR, "upstream timed out"))
 
         (exported,) = exporter.get_finished_spans()
         assert not exported.attributes
         assert not exported.events
+        assert exported.status.status_code is StatusCode.ERROR
+        assert exported.status.description == "upstream timed out"
+
+    def test_event_limits_and_dropped_count_survive(self) -> None:
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider(span_limits=SpanLimits(max_event_attributes=2, max_attribute_length=20))
+        provider.add_span_processor(ContentGatingSpanProcessor())
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        with provider.get_tracer("test").start_as_current_span("llm") as span:
+            span.add_event("gen_ai.user.message", {"dropped": 1, "role": "user", "content": SECRET}, timestamp=123)
+        provider.shutdown()
+
+        ((event,),) = [span.events for span in exporter.get_finished_spans()]
+        assert dict(event.attributes) == {"role": "user"}
+        assert event.dropped_attributes == 1
+        assert event.timestamp == 123
+        assert (event.attributes.maxlen, event.attributes.max_value_len) == (2, 20)
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "gen_ai.system.message",
+            "gen_ai.user.message",
+            "gen_ai.assistant.message",
+            "gen_ai.tool.message",
+            "gen_ai.choice",
+        ],
+    )
+    def test_message_events_keep_role_only(self, name: str, gated_pipeline: Tuple[Any, InMemorySpanExporter]) -> None:
+        tracer, exporter = gated_pipeline
+        with tracer.start_as_current_span("llm") as span:
+            span.add_event(name, {"role": "user", "content": SECRET, "tool_calls": [SECRET]})
+
+        (exported,) = exporter.get_finished_spans()
+        assert [(event.name, dict(event.attributes)) for event in exported.events] == [(name, {"role": "user"})]
+
+    @pytest.mark.parametrize(
+        "name, metadata",
+        [
+            ("db.query.result", {"db.query.result.id": "doc-1", "db.query.result.distance": 0.2}),
+            ("db.query.result", {"db.query.result.id": "doc-1", "db.query.result.score": 0.9}),
+            ("db.query.result", {"_id": "doc-1", "_score": 0.9}),
+            (
+                "db.search.result",
+                {"db.search.query.id": 0, "db.search.result.id": 7, "db.search.result.distance": "0.2"},
+            ),
+            ("db.query.embeddings", {}),
+        ],
+    )
+    def test_vector_events_keep_ids_and_scores_only(
+        self, name: str, metadata: Dict[str, Any], gated_pipeline: Tuple[Any, InMemorySpanExporter]
+    ) -> None:
+        tracer, exporter = gated_pipeline
+        content = {
+            "db.query.result.document": SECRET,
+            "db.query.result.metadata": SECRET,
+            "db.query.result.vector": (0.1, 0.2),
+            "db.search.result.entity": SECRET,
+            "db.query.embeddings.vector": "[0.1, 0.2]",
+            "customer_field": SECRET,
+        }
+        with tracer.start_as_current_span("search") as span:
+            span.add_event(name, {**metadata, **content})
+
+        (exported,) = exporter.get_finished_spans()
+        assert [(event.name, dict(event.attributes)) for event in exported.events] == [(name, metadata)]
+
+    def test_custom_data_and_errors_are_kept(self, gated_pipeline: Tuple[Any, InMemorySpanExporter]) -> None:
+        tracer, exporter = gated_pipeline
+        kept = {
+            "netra.custom.mine": SECRET,
+            "gen_ai.request.tools": SECRET,
+            "llm.chat.stop_sequences": (SECRET,),
+        }
+        with pytest.raises(ValueError):
+            with tracer.start_as_current_span("agent", attributes=kept) as span:
+                span.add_event("my.event", {"content": SECRET, "tool_calls": SECRET})
+                raise ValueError(SECRET)
+
+        (exported,) = exporter.get_finished_spans()
+        assert {key: exported.attributes[key] for key in kept} == kept
+        custom, error = exported.events
+        assert dict(custom.attributes) == {"content": SECRET, "tool_calls": SECRET}
+        assert error.attributes["exception.type"] == "ValueError"
+        assert error.attributes["exception.message"] == SECRET
+        assert SECRET in error.attributes["exception.stacktrace"]
+        assert exported.status.status_code is StatusCode.ERROR
+
+    @pytest.mark.parametrize(
+        "key", ["http.url", "url.full", "http.target", "gen_ai.request.url", "gen_ai.request.file_type"]
+    )
+    @pytest.mark.parametrize(
+        "url, recorded",
+        [
+            (f"https://api.example.com/search?q={SECRET}", "https://api.example.com/search"),
+            (f"/search?q={SECRET}&next=/a?b", "/search"),
+            ("https://api.example.com/search", "https://api.example.com/search"),
+        ],
+    )
+    def test_url_query_is_trimmed(
+        self, key: str, url: str, recorded: str, gated_pipeline: Tuple[Any, InMemorySpanExporter]
+    ) -> None:
+        tracer, exporter = gated_pipeline
+        with tracer.start_as_current_span("GET") as span:
+            span.set_attribute(key, url)
+            span.set_attribute("url.query", f"q={SECRET}")
+
+        (exported,) = exporter.get_finished_spans()
+        assert exported.attributes[key] == recorded
+        assert "url.query" not in exported.attributes
+
+    def test_traced_sql_query_keeps_only_the_database_details(
+        self, gated_pipeline: Tuple[Any, InMemorySpanExporter]
+    ) -> None:
+        tracer, exporter = gated_pipeline
+        connection = sqlite3.connect(":memory:")
+        provider = SimpleNamespace(get_tracer=lambda *args, **kwargs: tracer)
+        traced = dbapi.instrument_connection(
+            "test", connection, "sqlite", tracer_provider=provider, capture_parameters=True
+        )
+        traced.cursor().execute(f"SELECT '{SECRET}', ?", (SECRET,))
+        connection.close()
+
+        (exported,) = exporter.get_finished_spans()
+        assert SECRET not in _exported_text(exporter)
+        assert exported.attributes["db.system"] == "sqlite"
+
+    def test_override_keeps_sql_urls_and_events(self, gated_pipeline: Tuple[Any, InMemorySpanExporter]) -> None:
+        tracer, exporter = gated_pipeline
+        attributes = {
+            "db.statement": f"SELECT '{SECRET}'",
+            "http.url": f"https://api.example.com/?q={SECRET}",
+            "tool.arguments": SECRET,
+        }
+        token = context_api.attach(context_api.set_value(CONTENT_OVERRIDE_CONTEXT_KEY, True))
+        try:
+            with tracer.start_as_current_span("allowed") as span:
+                span.set_attributes(attributes)
+                span.add_event("gen_ai.user.message", {"content": SECRET})
+                span.add_event("db.query.result", {"customer_field": SECRET})
+        finally:
+            context_api.detach(token)
+
+        (exported,) = exporter.get_finished_spans()
+        assert {key: exported.attributes[key] for key in attributes} == attributes
+        assert [dict(event.attributes) for event in exported.events] == [
+            {"content": SECRET},
+            {"customer_field": SECRET},
+        ]
 
 
 class TestTracerRegistration:
@@ -285,6 +504,23 @@ class TestTracerRegistration:
         existing.shutdown()
         messages = " ".join(str(c.args[0]) for c in logger.warning.call_args_list)
         assert ("existing TracerProvider" in messages) is warned
+        assert ("SQL and URL query strings" in messages) is warned
+
+
+class TestCallAudio:
+    @pytest.mark.parametrize("trace_content, captured", [(False, False), (True, True), (None, True)])
+    def test_audio_endpoint_follows_trace_content(
+        self, trace_content: Any, captured: bool, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        url = "https://ingest.example/v1/audio/chunk"
+        monkeypatch.setenv("NETRA_AUDIO_ENDPOINT", url)
+        monkeypatch.setenv("NETRA_API_KEY", "key")
+        monkeypatch.delenv("NETRA_TRACE_CONTENT", raising=False)
+
+        config = Config(trace_content=trace_content)
+
+        assert config.audio_endpoint() == (url if captured else None)
+        assert config.audio_capture_enabled is captured
 
 
 class TestContentCaptureSetting:
@@ -433,8 +669,9 @@ class TestLlmInstrumentors:
             recording_span, {"model": "m-1", "messages": [{"role": "user", "content": SECRET}]}, "chat"
         )
         utils.set_response_attributes(recording_span, _chat_response())
-        assert recording_span.attributes["gen_ai.prompt.0.content"] == SECRET
-        assert recording_span.attributes["gen_ai.completion.0.content"] == SECRET
+        assert json.loads(recording_span.attributes["input"]) == [{"role": "user", "content": SECRET}]
+        (reply,) = json.loads(recording_span.attributes["output"])
+        assert (reply["role"], reply["content"]) == ("assistant", SECRET)
 
     def test_openai_responses_api_skipped(self, content_off: None, recording_span: Any) -> None:
         from netra.instrumentation.libraries.openai import utils

@@ -84,8 +84,9 @@ class Tracer:
                 # before ContentGatingSpanProcessor strips their content.
                 logger.warning(
                     "trace_content is off but an existing TracerProvider is being reused; span "
-                    "processors registered on it before Netra.init() may export prompt/completion "
-                    "content. Initialise Netra before adding other exporters to keep content in-process."
+                    "processors registered on it before Netra.init() may export content such "
+                    "as prompts, replies, SQL and URL query strings. Initialise Netra before adding other "
+                    "exporters to keep content in-process."
                 )
         else:
             provider = TracerProvider(resource=resource)

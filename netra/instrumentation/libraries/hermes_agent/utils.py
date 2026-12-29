@@ -339,5 +339,5 @@ def set_title_generation_response_attributes(span: Span, result: Any) -> None:
         span (Span): The title generation span to write attributes to.
         result (Any): The dict returned by ``generate_title``.
     """
-    if result:
+    if result and should_send_prompts():
         span.set_attribute("hermes.title", _serialize(result))

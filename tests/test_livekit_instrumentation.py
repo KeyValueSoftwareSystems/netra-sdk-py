@@ -290,6 +290,20 @@ class TestContentTracingOff:
             "gen_ai.choice",
         ]
 
+    def test_conversation_events_are_forwarded_without_content(self, harness: _Harness) -> None:
+        span = harness.livekit_tracer.start_span("llm_request")
+        span.add_event("gen_ai.user.message", {"content": "hi"})
+        span.add_event("gen_ai.choice", {"role": "assistant", "content": "the reply", "tool_calls": ["{}"]})
+        span.add_event("some.other.event", {"content": "kept"})
+        span.end()
+
+        events = harness.finished("llm_request").events
+        assert [(event.name, dict(event.attributes)) for event in events] == [
+            ("gen_ai.user.message", {}),
+            ("gen_ai.choice", {"role": "assistant"}),
+            ("some.other.event", {"content": "kept"}),
+        ]
+
     def test_orphaned_user_turn_is_not_stamped_with_the_buffered_transcript(self, harness: _Harness) -> None:
         call_id = 0xC0FFEE
         span = harness.livekit_tracer.start_span(USER_TURN_SPAN_NAME)
@@ -609,7 +623,9 @@ class TestConversationEvents:
         span.end()
 
         events = harness.finished("llm_request").events
-        assert [event.name for event in events] == ["gen_ai.user.message"]
+        assert [(event.name, dict(event.attributes)) for event in events] == [
+            ("gen_ai.user.message", {"content": "hi"})
+        ]
 
     def test_unrelated_event_is_recorded_but_not_mapped(self, harness: _Harness) -> None:
         span = harness.livekit_tracer.start_span("llm_request")
