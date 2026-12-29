@@ -59,6 +59,8 @@ from netra.instrumentation.libraries.livekit.utils import (
     content_of_choice_event,
     content_of_event,
     conversation_from_attributes,
+    is_content_attribute,
+    is_content_event,
     is_zero_usage,
     messages_for_parent,
     messages_from_chat_ctx,
@@ -235,7 +237,7 @@ class TestAttributeMirroring:
 
 
 class TestContentTracingOff:
-    """With content tracing off, Netra writes no conversation content; LiveKit's own ``lk.*`` keys stay as written."""
+    """With content tracing off, no conversation content is exported, LiveKit's own copy included."""
 
     @pytest.fixture(autouse=True)
     def _content_off(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -255,7 +257,7 @@ class TestContentTracingOff:
 
         assert "input" not in attributes
         assert "output" not in attributes
-        assert attributes["lk.pii.user_input"] == "what is the weather?", "the original lk.* attribute is preserved"
+        assert not [key for key in attributes if key.startswith("lk.pii.")]
         assert attributes["netra.latency.e2e"] == 1.5
 
     def test_function_tool_arguments_and_output_are_not_mirrored(self, harness: _Harness) -> None:
@@ -271,21 +273,63 @@ class TestContentTracingOff:
 
         assert "input" not in attributes
         assert "output" not in attributes
+        assert "lk.pii.function_tool.arguments" not in attributes
+        assert "lk.pii.function_tool.output" not in attributes
         assert attributes["netra.tool.name"] == "lookup"
+
+    def test_a_bulk_write_drops_only_the_content(self, harness: _Harness) -> None:
+        span = harness.livekit_tracer.start_span("llm_request")
+        span.set_attributes(
+            {
+                "gen_ai.input.messages": '[{"role": "user", "content": "hi"}]',
+                "gen_ai.output.messages": '[{"role": "assistant", "content": "hello"}]',
+                "gen_ai.request.model": "gpt-4o",
+                "gen_ai.usage.input_tokens": 12,
+            }
+        )
+        span.end()
+
+        attributes = harness.attributes("llm_request")
+        assert "gen_ai.input.messages" not in attributes
+        assert "gen_ai.output.messages" not in attributes
+        assert attributes["gen_ai.request.model"] == "gpt-4o"
+        assert attributes["gen_ai.usage.input_tokens"] == 12
+
+    def test_content_passed_at_span_creation_is_dropped(self, harness: _Harness) -> None:
+        initial = {"lk.pii.rpc.payload": "secret", "lk.pii.room_name": "room-1", "lk.rpc.method": "lookup"}
+        harness.livekit_tracer.start_span("rpc_call", attributes=initial).end()
+
+        attributes = harness.attributes("rpc_call")
+        assert "lk.pii.rpc.payload" not in attributes
+        assert attributes["lk.pii.room_name"] == "room-1", "the backend recognises simulation calls by it"
+        assert attributes["lk.rpc.method"] == "lookup"
+
+    def test_nothing_livekit_marks_as_sensitive_is_missed(self) -> None:
+        pii = pytest.importorskip("livekit.agents.telemetry.pii")
+        from livekit.agents.telemetry import trace_types
+
+        names = {
+            value for name, value in vars(trace_types).items() if name.startswith("ATTR_") and isinstance(value, str)
+        }
+        kept = {name for name in names if pii.is_pii_attribute(name) and not is_content_attribute(name)}
+
+        assert kept - {trace_types.ATTR_GEN_AI_PROMPT_VARIABLE} == {"lk.pii.room_name", "lk.pii.participant_identity"}
+        assert is_content_attribute(f"{trace_types.ATTR_GEN_AI_PROMPT_VARIABLE}.name")
+        assert all(is_content_event(name) for name in pii.PII_EVENT_NAMES)
 
     def test_conversation_events_write_no_input_or_output(self, harness: _Harness) -> None:
         span = harness.livekit_tracer.start_span("llm_request")
         span.add_event("gen_ai.user.message", {"content": "hi"})
         span.add_event("gen_ai.choice", {"role": "assistant", "content": "the reply"})
+        span.add_event("rpc", {"lk.pii.rpc.payload": "secret", "attempt": 1})
         span.end()
 
         attributes = harness.attributes("llm_request")
         assert "input" not in attributes
         assert "output" not in attributes
-        assert [event.name for event in harness.finished("llm_request").events] == [
-            "gen_ai.user.message",
-            "gen_ai.choice",
-        ]
+        (event,) = harness.finished("llm_request").events
+        assert event.name == "rpc"
+        assert dict(event.attributes or {}) == {"attempt": 1}
 
     def test_orphaned_user_turn_is_not_stamped_with_the_buffered_transcript(self, harness: _Harness) -> None:
         call_id = 0xC0FFEE

@@ -140,6 +140,10 @@ class Config:
 
     def _resolve_audio_endpoint(self) -> Optional[str]:
         """Work out the recording upload URL, noting a missing credential."""
+        # A recording is content: it holds every word the transcripts would.
+        if not self.trace_content:
+            return None
+
         if self.audio_endpoint_override:
             url = self.audio_endpoint_override
         elif self.otlp_endpoint:

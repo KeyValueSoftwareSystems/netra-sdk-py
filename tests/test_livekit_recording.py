@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,6 +13,7 @@ import pytest
 
 from netra.config import Config
 from netra.instrumentation.libraries.livekit import recording
+from netra.netra_logger import NOTICE_LOGGER_NAME
 
 _URL = "https://ingest.example/telemetry/v1/audio/recording"
 _TRACE_ID = 0xABC
@@ -98,17 +100,31 @@ def _ogg(tmp_path: Path, data: bytes = b"OggS-recording") -> Path:
 
 
 class TestReusesLiveKitsRecorder:
-    def test_uploads_livekits_file_without_closing_or_deleting_it(self, server: _Server, tmp_path: Path) -> None:
+    def test_uploads_livekits_file_once_closed_without_deleting_it(self, server: _Server, tmp_path: Path) -> None:
         recorder = _FakeRecorder(_ogg(tmp_path))
         session = _session(recorder)
 
         _start(session)
         asyncio.run(recording.finish_recording(session))
 
-        assert recorder.closed == 0, "LiveKit closes its own recorder inside _aclose_impl"
+        assert recorder.closed == 1, "LiveKit's session close can time out before the file is complete"
         assert len(server.requests) == 1
         assert server.requests[0].content == b"OggS-recording"
         assert recorder.output_path.exists(), "LiveKit still uploads its own file"
+
+    def test_a_file_still_being_written_is_finished_first(self, server: _Server, tmp_path: Path) -> None:
+        recorder = _FakeRecorder(_ogg(tmp_path, b"half"))
+
+        async def finish_writing() -> None:
+            recorder.output_path.write_bytes(b"half and the rest")  # type: ignore[union-attr]
+
+        recorder.aclose = finish_writing  # type: ignore[method-assign]
+        session = _session(recorder)
+
+        _start(session)
+        asyncio.run(recording.finish_recording(session))
+
+        assert server.requests[0].content == b"half and the rest"
 
     def test_livekits_recorder_is_reused_before_it_has_started_writing(
         self, server: _Server, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -285,7 +301,7 @@ class TestUploadRequest:
     def test_a_hung_attempt_is_abandoned_and_not_resent(
         self, server: _Server, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(recording, "ATTEMPT_TIMEOUT_SECONDS", 0.2)
+        monkeypatch.setattr(recording, "TOTAL_TIMEOUT_SECONDS", 0.2)
         server.delay = 5.0
         session = _session(_FakeRecorder(_ogg(tmp_path)))
 
@@ -322,6 +338,121 @@ class TestUploadRequest:
         asyncio.run(recording.finish_recording(session))
 
         assert server.requests == []
+
+
+def _notices(caplog: pytest.LogCaptureFixture) -> List[str]:
+    return [record.getMessage() for record in caplog.records if record.name == NOTICE_LOGGER_NAME]
+
+
+class TestLostRecordingIsVisible:
+    """A lost recording is reported once, outside debug mode too."""
+
+    @pytest.mark.parametrize(
+        "status, reason",
+        [
+            (401, "status 401 Unauthorized"),
+            (413, "status 413 Request Entity Too Large"),
+            (503, "status 503 Service Unavailable"),
+        ],
+    )
+    def test_a_refused_upload(
+        self, server: _Server, tmp_path: Path, caplog: pytest.LogCaptureFixture, status: int, reason: str
+    ) -> None:
+        server.statuses = [status]
+        session = _session(_FakeRecorder(_ogg(tmp_path)))
+
+        _start(session)
+        asyncio.run(recording.finish_recording(session))
+
+        (notice,) = _notices(caplog)
+        assert reason in notice
+        assert "session_id=RM_1" in notice
+
+    @pytest.mark.parametrize("statuses", [[202], [503, 202], [410]])
+    def test_nothing_is_said_when_nothing_is_lost(
+        self, server: _Server, tmp_path: Path, caplog: pytest.LogCaptureFixture, statuses: List[int]
+    ) -> None:
+        server.statuses = statuses
+        session = _session(_FakeRecorder(_ogg(tmp_path)))
+
+        _start(session)
+        asyncio.run(recording.finish_recording(session))
+
+        assert _notices(caplog) == []
+
+    @pytest.mark.parametrize("error", [httpx.ConnectError("refused"), httpx.LocalProtocolError("bad header key-1")])
+    def test_a_transport_failure_never_shows_the_api_key(
+        self, server: _Server, tmp_path: Path, caplog: pytest.LogCaptureFixture, error: httpx.HTTPError
+    ) -> None:
+        async def fail(request: httpx.Request) -> httpx.Response:
+            raise error
+
+        server.handle = fail  # type: ignore[method-assign]
+        session = _session(_FakeRecorder(_ogg(tmp_path)))
+
+        _start(session)
+        asyncio.run(recording.finish_recording(session))
+
+        (notice,) = _notices(caplog)
+        assert type(error).__name__ in notice
+        assert "key-1" not in notice
+
+    @pytest.mark.parametrize("hangs", ["close", "upload", "retries"])
+    def test_giving_up_at_the_total_limit(
+        self,
+        server: _Server,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        hangs: str,
+    ) -> None:
+        monkeypatch.setattr(recording, "TOTAL_TIMEOUT_SECONDS", 0.3)
+        recorder = _FakeRecorder(_ogg(tmp_path))
+        if hangs == "close":
+            recorder.aclose = lambda: asyncio.sleep(5)  # type: ignore[assignment,method-assign,return-value]
+        elif hangs == "upload":
+            server.delay = 5.0
+        else:
+            server.statuses = [503]
+            monkeypatch.setattr(recording, "_retry_delay", lambda attempt: 0.2)
+        session = _session(recorder)
+
+        _start(session)
+        began = time.monotonic()
+        asyncio.run(recording.finish_recording(session))
+
+        assert time.monotonic() - began < 2.0
+        (notice,) = _notices(caplog)
+        assert "gave up" in notice
+        assert "session_id=RM_1" in notice
+
+    def test_a_missing_file(self, server: _Server, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+        session = _session(_FakeRecorder(tmp_path / "never-written.ogg"))
+
+        _start(session)
+        asyncio.run(recording.finish_recording(session))
+
+        assert len(_notices(caplog)) == 1
+
+    @pytest.mark.parametrize("stage", ["start", "close"])
+    def test_a_broken_recorder(
+        self, server: _Server, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, stage: str
+    ) -> None:
+        recorder = _FakeRecorder(None)
+        recorder.fail_close = True
+
+        async def start_own(session: Any, path: Path) -> Any:
+            if stage == "start":
+                raise RuntimeError("no encoder")
+            return recorder
+
+        monkeypatch.setattr(recording, "_start_own_recorder", start_own)
+        session = _session()
+
+        _start(session)
+        asyncio.run(recording.finish_recording(session))
+
+        assert len(_notices(caplog)) == 1
 
 
 class TestNotRecorded:
@@ -415,6 +546,16 @@ class TestConfig:
         monkeypatch.setenv("NETRA_AUDIO_ENDPOINT", "https://other.example/rec")
 
         assert Config().audio_endpoint() == "https://other.example/rec"
+
+    @pytest.mark.parametrize("override", [None, "https://other.example/rec"])
+    def test_no_recording_when_content_tracing_is_off(
+        self, monkeypatch: pytest.MonkeyPatch, override: Optional[str]
+    ) -> None:
+        monkeypatch.setenv("NETRA_API_KEY", "key-1")
+        if override:
+            monkeypatch.setenv("NETRA_AUDIO_ENDPOINT", override)
+
+        assert Config(trace_content=False).audio_capture_enabled is False
 
 
 def _returning(value: Any) -> Any:
@@ -562,6 +703,51 @@ class TestJobHooks:
         asyncio.run(wrappers.wrap_job_cleanup(_wrapped(order, "livekit cleanup"), job, (), {}))
 
         assert order == ["flush", "livekit cleanup"]
+
+    def test_a_slow_flush_is_not_waited_for_past_its_limit(
+        self, job: _FakeJob, order: List[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from netra.instrumentation.libraries.livekit import wrappers
+
+        release = threading.Event()
+        flushed = threading.Event()
+
+        def slow_flush(timeout: int) -> bool:
+            release.wait(10)
+            flushed.set()
+            return True
+
+        monkeypatch.setattr(wrappers, "_FLUSH_TIMEOUT_MILLIS", 100)
+        monkeypatch.setattr(wrappers.trace, "get_tracer_provider", lambda: SimpleNamespace(force_flush=slow_flush))
+        _start(_session(_FakeRecorder(_ogg(tmp_path))))
+
+        began = time.monotonic()
+        # asyncio.run would also wait here for a ``to_thread`` worker left behind.
+        asyncio.run(wrappers.wrap_job_session_end(_wrapped(order, "livekit"), job, (), {}))
+        elapsed = time.monotonic() - began
+        still_sending = not flushed.is_set()
+        release.set()
+
+        assert elapsed < 3.0
+        assert still_sending
+        assert sorted(order) == ["livekit", "upload"]
+        assert flushed.wait(2), "the abandoned flush still finishes"
+
+    def test_a_failing_flush_is_not_waited_out(
+        self, job: _FakeJob, order: List[str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from netra.instrumentation.libraries.livekit import wrappers
+
+        def broken(timeout: int) -> bool:
+            raise RuntimeError("exporter died")
+
+        monkeypatch.setattr(wrappers.trace, "get_tracer_provider", lambda: SimpleNamespace(force_flush=broken))
+
+        began = time.monotonic()
+        asyncio.run(wrappers.wrap_job_cleanup(_wrapped(order, "livekit cleanup"), job, (), {}))
+
+        assert time.monotonic() - began < 2.0
+        assert order == ["livekit cleanup"]
 
     def test_the_recorder_is_attached_before_the_first_activity(
         self, job: _FakeJob, monkeypatch: pytest.MonkeyPatch

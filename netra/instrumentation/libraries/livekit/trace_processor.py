@@ -63,6 +63,8 @@ from netra.instrumentation.libraries.livekit.utils import (
     content_of_event,
     conversation_from_attributes,
     is_absent,
+    is_content_attribute,
+    is_content_event,
     is_usage_attribute,
     is_zero_usage,
     messages_for_parent,
@@ -600,7 +602,8 @@ class SpanMappingProcessor(SpanProcessor):  # type: ignore[misc]
     Additive throughout: an ``lk.*`` attribute is never deleted or rewritten, and a
     conversation event is always still recorded on the span. The one exception is
     a zero token count, which is dropped rather than mirrored — see
-    ``is_zero_usage``.
+    ``is_zero_usage``. With content tracing off, LiveKit's content attributes and
+    events are dropped instead — see ``is_content_attribute``.
 
     Conversation content — LiveKit's own ``lk.*`` attributes, its serialised chat
     contexts, and its conversation events — are accumulated by
@@ -642,6 +645,7 @@ class SpanMappingProcessor(SpanProcessor):  # type: ignore[misc]
         try:
             if not _is_livekit_span(span):
                 return
+            self._drop_initial_content(span)
             self._stamp_markers(span)
 
             if span.name in SPEAKING_SPAN_NAMES:
@@ -872,6 +876,16 @@ class SpanMappingProcessor(SpanProcessor):  # type: ignore[misc]
             self._io_parents.pop(context.span_id, None)
 
     @staticmethod
+    def _drop_initial_content(span: Span) -> None:
+        """With content tracing off, remove content passed when the span was created, before any wrapper."""
+        if should_send_prompts():
+            return
+        # The SDK has no public way to remove an attribute.
+        attributes = span._attributes
+        for key in [key for key in attributes if is_content_attribute(key)]:
+            del attributes[key]
+
+    @staticmethod
     def _wrap_set_attribute(span: Span, recorder: _ConversationRecorder) -> None:
         """Wrap ``span.set_attribute`` so mapped ``lk.*`` writes also write Netra keys.
 
@@ -940,6 +954,8 @@ class SpanMappingProcessor(SpanProcessor):  # type: ignore[misc]
                 key: The attribute name LiveKit is writing.
                 value: The attribute value LiveKit is writing.
             """
+            if is_content_attribute(key) and not should_send_prompts():
+                return
             try:
                 map_attribute(key, value)
             except Exception:
@@ -991,11 +1007,15 @@ class SpanMappingProcessor(SpanProcessor):  # type: ignore[misc]
                 attributes: The event attributes, if any.
                 timestamp: The event timestamp, if any. Forwarded untouched.
             """
+            if not should_send_prompts():
+                if is_content_event(name):
+                    return
+                attributes = {key: value for key, value in (attributes or {}).items() if not is_content_attribute(key)}
             try:
                 recorder.append_event(name, attributes)
             except Exception:
                 logger.debug("netra.livekit: event -> attribute mapping failed for %s", name, exc_info=True)
-            # ALWAYS forward: the user's event must be recorded whatever happens
+            # ALWAYS forward otherwise: the user's event must be recorded whatever happens
             # on our side.
             original(name, attributes, timestamp)
 

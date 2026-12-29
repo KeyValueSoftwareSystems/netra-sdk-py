@@ -197,8 +197,8 @@ class NetraLiveKitInstrumentor(BaseInstrumentor):  # type: ignore[misc]
         try:
             if not config.audio_capture_enabled:
                 logger.info(
-                    "netra.livekit: call recording is OFF (no authenticated audio endpoint "
-                    "resolved). Traces are unaffected"
+                    "netra.livekit: call recording is OFF (content tracing is off, or no authenticated "
+                    "audio endpoint resolved). Traces are unaffected"
                 )
                 return
 

@@ -24,6 +24,7 @@ raised by the user's code propagate untouched.
 from __future__ import annotations
 
 import asyncio
+import threading
 from contextlib import ExitStack
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, Mapping, Optional, Tuple
 
@@ -555,16 +556,34 @@ async def wrap_job_cleanup(
 
 
 async def _flush_spans() -> None:
-    """Export the spans still buffered, off the event loop."""
+    """Export the spans still buffered, off the event loop, waiting at most the flush timeout."""
     # livekit-agents >= 1.8 flushes (via the shielded provider's shutdown) only when its own
     # recording is on, so otherwise ``agent_session`` and ``livekit-call`` die in the batch buffer.
     flush = getattr(trace.get_tracer_provider(), "force_flush", None)
     if flush is None:
         return
+    loop = asyncio.get_running_loop()
+    done = asyncio.Event()
+
+    def run() -> None:
+        try:
+            flush(_FLUSH_TIMEOUT_MILLIS)
+        except Exception:
+            logger.debug("netra.livekit: flushing spans at job shutdown failed", exc_info=True)
+        try:
+            loop.call_soon_threadsafe(done.set)
+        except RuntimeError:
+            pass  # The loop closed while an abandoned flush was still running.
+
     try:
-        await asyncio.to_thread(flush, _FLUSH_TIMEOUT_MILLIS)
+        # The wait is bounded here because OpenTelemetry's batch processor ignores its timeout. A daemon
+        # thread, since the process would wait at exit for an abandoned ``to_thread`` worker.
+        threading.Thread(target=run, name="netra-span-flush", daemon=True).start()
+        await asyncio.wait_for(done.wait(), timeout=_FLUSH_TIMEOUT_MILLIS / 1000)
+    except asyncio.TimeoutError:
+        logger.debug("netra.livekit: spans are still being sent after %d ms; moving on", _FLUSH_TIMEOUT_MILLIS)
     except Exception:
-        logger.debug("netra.livekit: flushing spans at job shutdown failed", exc_info=True)
+        logger.debug("netra.livekit: could not flush spans at job shutdown", exc_info=True)
 
 
 def _start_ms_of(span: Optional["Span"]) -> Optional[int]:

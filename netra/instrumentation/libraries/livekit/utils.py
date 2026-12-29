@@ -216,6 +216,50 @@ DEFAULT_CHOICE_ROLE = "assistant"
 LK_JOB_ID_ATTRIBUTE = "lk.job_id"
 LK_ROOM_NAME_ATTRIBUTE = "lk.pii.room_name"
 
+# With content tracing off, what LiveKit marks as sensitive is not recorded (its own list is in
+# livekit-agents' ``telemetry/pii.py``): every ``*.pii.*`` key, so one added later is covered too,
+# and the ``gen_ai.*`` names it cannot mark. These two say which call it was, not what was said.
+_IDENTIFYING_PII_ATTRIBUTES = frozenset({LK_ROOM_NAME_ATTRIBUTE, "lk.pii.participant_identity"})
+_GEN_AI_CONTENT_ATTRIBUTES = frozenset(
+    {
+        "gen_ai.input.messages",
+        "gen_ai.output.messages",
+        "gen_ai.system_instructions",
+        "gen_ai.tool.call.arguments",
+        "gen_ai.tool.call.result",
+        "gen_ai.tool.description",
+        "gen_ai.tool.definitions",
+        "gen_ai.retrieval.query.text",
+        "gen_ai.retrieval.documents",
+        "gen_ai.memory.query.text",
+        "gen_ai.memory.records",
+        "gen_ai.evaluation.explanation",
+    }
+)
+_GEN_AI_CONTENT_PREFIX = "gen_ai.prompt.variable."
+_CONTENT_EVENTS = frozenset(
+    {
+        "gen_ai.system.message",
+        "gen_ai.user.message",
+        "gen_ai.assistant.message",
+        "gen_ai.tool.message",
+        "gen_ai.client.inference.operation.details",
+        EVENT_CHOICE,
+    }
+)
+
+
+def is_content_attribute(key: str) -> bool:
+    """Whether a LiveKit attribute holds what was said, prompted or passed to a tool."""
+    if key in _IDENTIFYING_PII_ATTRIBUTES:
+        return False
+    return "pii" in key.split(".") or key in _GEN_AI_CONTENT_ATTRIBUTES or key.startswith(_GEN_AI_CONTENT_PREFIX)
+
+
+def is_content_event(name: str) -> bool:
+    """Whether a LiveKit span event is a conversation message."""
+    return name in _CONTENT_EVENTS
+
 
 # ---------------------------------------------------------------------------
 # Types
