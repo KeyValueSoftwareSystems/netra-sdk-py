@@ -3,7 +3,7 @@ Unit tests for Tracer class.
 Tests the happy path scenarios for OpenTelemetry tracer configuration.
 """
 
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
 from netra.config import Config
 from netra.tracer import Tracer
@@ -13,7 +13,7 @@ class TestTracerInitialization:
     """Test tracer initialization and setup."""
 
     @patch("netra.tracer.FilteringSpanExporter", side_effect=lambda exporter, patterns: exporter)
-    @patch("netra.tracer.TrialAwareOTLPExporter", side_effect=lambda exporter: exporter)
+    @patch("netra.tracer.TrialAwareOTLPExporter", side_effect=lambda exporter, **_: exporter)
     @patch("netra.tracer.trace")
     @patch("netra.tracer.TracerProvider")
     @patch("netra.tracer.Resource")
@@ -74,7 +74,7 @@ class TestTracerInitialization:
 
         # Verify OTLP exporter creation
         mock_otlp_exporter.assert_called_once_with(
-            endpoint="http://localhost:4318/v1/traces", headers={"Authorization": "Bearer token"}
+            endpoint="http://localhost:4318/v1/traces", headers={"Authorization": "Bearer token"}, session=ANY
         )
 
         # Verify span processors are added
@@ -191,7 +191,7 @@ class TestTracerInitialization:
         mock_resource.assert_called_once_with(attributes=expected_attrs)
 
         # Verify OTLP exporter with empty headers
-        mock_otlp_exporter.assert_called_once_with(endpoint="http://jaeger:14268/v1/traces", headers={})
+        mock_otlp_exporter.assert_called_once_with(endpoint="http://jaeger:14268/v1/traces", headers={}, session=ANY)
 
 
 class TestTracerEndpointFormatting:
@@ -334,7 +334,7 @@ class TestTracerConfiguration:
         mock_resource.assert_called_once_with(attributes=expected_attrs)
 
     @patch("netra.tracer.FilteringSpanExporter", side_effect=lambda exporter, patterns: exporter)
-    @patch("netra.tracer.TrialAwareOTLPExporter", side_effect=lambda exporter: exporter)
+    @patch("netra.tracer.TrialAwareOTLPExporter", side_effect=lambda exporter, **_: exporter)
     @patch("netra.tracer.trace")
     @patch("netra.tracer.TracerProvider")
     @patch("netra.tracer.Resource")

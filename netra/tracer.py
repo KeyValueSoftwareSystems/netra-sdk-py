@@ -1,6 +1,7 @@
 import threading
-from typing import Any, Dict, Optional, Set
+from typing import Any, Dict, FrozenSet, Optional, Set
 
+import requests  # type: ignore[import-untyped, unused-ignore]
 from opentelemetry import trace
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 from opentelemetry.sdk import trace as sdk_trace
@@ -33,7 +34,12 @@ class Tracer:
     and appropriate span processors.
     """
 
-    def __init__(self, cfg: Config, root_instrument_names: Optional[Set[str]] = None) -> None:
+    def __init__(
+        self,
+        cfg: Config,
+        root_instrument_names: Optional[Set[str]] = None,
+        cost_excluded_instrument_names: FrozenSet[str] = frozenset(),
+    ) -> None:
         """Initialize the Netra tracer with the provided configuration.
 
         Args:
@@ -42,9 +48,13 @@ class Tracer:
                 that are allowed to produce root-level spans.  When provided, a
                 ``RootInstrumentFilterProcessor`` is installed that discards root
                 spans (and their entire subtree) from all other instrumentations.
+            cost_excluded_instrument_names: Instrumentation-name strings whose
+                spans have their usage attributes removed before export, so core
+                records no cost for them.  Empty by default.
         """
         self.cfg = cfg
         self._root_instrument_names = root_instrument_names
+        self._cost_excluded_instrument_names = cost_excluded_instrument_names
         self._setup_tracer()
 
     def _setup_tracer(self) -> None:
@@ -82,12 +92,16 @@ class Tracer:
                 logger.notice(MISSING_ENDPOINT_NOTICE)
                 exporter = ConsoleSpanExporter()
             else:
+                # Netra owns the session so TrialAwareOTLPExporter can intercept responses without
+                # reaching into OTLPSpanExporter internals (its _session is gone from OTel 1.45).
+                session = requests.Session()
                 otlp_exporter = OTLPSpanExporter(
                     endpoint=self._format_endpoint(self.cfg.otlp_endpoint),
                     headers=self.cfg.headers,
+                    session=session,
                 )
                 # Wrap with TrialAwareOTLPExporter to intercept response
-                exporter = TrialAwareOTLPExporter(otlp_exporter)
+                exporter = TrialAwareOTLPExporter(otlp_exporter, session=session)
             original_exporter = exporter
             try:
                 patterns = getattr(self.cfg, "blocked_spans", None) or []
@@ -126,7 +140,7 @@ class Tracer:
             # It also redacts sensitive HTTP header attributes in on_end (see its
             # own docstring), which must precede the exporting span processor added
             # below -- satisfied here with room to spare.
-            provider.add_span_processor(InstrumentationSpanProcessor())
+            provider.add_span_processor(InstrumentationSpanProcessor(self._cost_excluded_instrument_names))
             provider.add_span_processor(SessionSpanProcessor())
             provider.add_span_processor(SpanIOProcessor())
             provider.add_span_processor(LlmTraceIdentifierSpanProcessor())

@@ -7,6 +7,7 @@ import httpx
 
 from netra.config import Config
 from netra.evaluation.models import DatasetItem, DatasetType, TurnType
+from netra.evaluation.utils import with_scenario_name
 from netra.netra_logger import NoticeLevel, get_logger
 from netra.utils import extract_error_message
 
@@ -140,9 +141,14 @@ class EvaluationHttpClient:
             response = self._client.post(url, json=payload)
             response.raise_for_status()
             data = response.json()
-            if isinstance(data, dict) and "data" in data:
-                logger.info("netra.evaluation: Dataset created successfully")
-                return data.get("data", {})
+            created_dataset = data.get("data") if isinstance(data, dict) else None
+            if not isinstance(created_dataset, dict) or not created_dataset:
+                logger.notice(
+                    "netra.evaluation: Failed to create dataset: response has no dataset data", level=NoticeLevel.ERROR
+                )
+                return None
+            logger.info("netra.evaluation: Dataset created successfully")
+            return created_dataset
         except Exception as exc:
             logger.notice(
                 "netra.evaluation: Failed to create dataset: %s",
@@ -160,29 +166,37 @@ class EvaluationHttpClient:
             item_payload: The dataset item to add.
 
         Returns:
-            A backend JSON response on success or {"success": False} on error.
+            The created item's fields on success, or None on failure.
         """
         if not self._client:
             logger.notice(
                 "netra.evaluation: Evaluation client is not initialized; cannot add item to dataset",
                 level=NoticeLevel.ERROR,
             )
-            return {"success": False}
+            return None
         response: Optional[httpx.Response] = None
         try:
             url = f"/evaluations/dataset/{dataset_id}/items"
+            metadata = with_scenario_name(item.metadata, item.name)
             item_payload: Dict[str, Any] = {
                 "input": item.input if item.input else None,
                 "expectedOutput": item.expected_output if item.expected_output else None,
                 "tags": item.tags if item.tags else None,
-                "metadata": item.metadata if item.metadata else None,
+                "metadata": metadata if metadata else None,
             }
             response = self._client.post(url, json=item_payload)
             response.raise_for_status()
             data = response.json()
-            if isinstance(data, dict) and "data" in data:
-                logger.info("netra.evaluation: Dataset item added successfully")
-                return data.get("data", {})
+            created_item = data.get("data") if isinstance(data, dict) else None
+            if not isinstance(created_item, dict) or not created_item:
+                logger.notice(
+                    "netra.evaluation: Failed to add item to dataset '%s': response has no item data",
+                    dataset_id,
+                    level=NoticeLevel.ERROR,
+                )
+                return None
+            logger.info("netra.evaluation: Dataset item added successfully")
+            return created_item
         except Exception as exc:
             logger.notice(
                 "netra.evaluation: Failed to add item to dataset '%s': %s",
@@ -235,22 +249,29 @@ class EvaluationHttpClient:
             dataset_id: The id of the dataset to fetch.
 
         Returns:
-            A list of dataset items.
+            A list of dataset items on success, or None on failure.
         """
         if not self._client:
             logger.notice(
                 "netra.evaluation: Evaluation client is not initialized; cannot fetch dataset", level=NoticeLevel.ERROR
             )
-            return {"success": False}
+            return None
         response: Optional[httpx.Response] = None
         try:
             url = f"/evaluations/dataset/{dataset_id}"
             response = self._client.get(url)
             response.raise_for_status()
             data = response.json()
-            if isinstance(data, dict) and "data" in data:
-                logger.info("netra.evaluation: Dataset fetched successfully")
-                return data.get("data", [])
+            items = data.get("data") if isinstance(data, dict) else None
+            if not isinstance(items, list):
+                logger.notice(
+                    "netra.evaluation: Failed to fetch dataset '%s': response has no item list",
+                    dataset_id,
+                    level=NoticeLevel.ERROR,
+                )
+                return None
+            logger.info("netra.evaluation: Dataset fetched successfully")
+            return items
         except Exception as exc:
             logger.notice(
                 "netra.evaluation: Failed to fetch dataset '%s': %s",

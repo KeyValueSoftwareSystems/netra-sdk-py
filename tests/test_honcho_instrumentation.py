@@ -1142,6 +1142,66 @@ class TestInputOutputAttributes:
         assert captured.get("output") == "Hello world"
 
 
+class TestContentTracingOff:
+    """With content tracing off, no query text or input/output is recorded; ids and counts still are."""
+
+    @pytest.fixture(autouse=True)
+    def _content_off(self, monkeypatch):
+        monkeypatch.setenv("TRACELOOP_TRACE_CONTENT", "false")
+
+    @staticmethod
+    def _capture_span():
+        span = Mock()
+        span.is_recording.return_value = True
+        captured = {}
+        span.set_attribute.side_effect = lambda k, v: captured.__setitem__(k, v)
+        return span, captured
+
+    def test_chat_records_no_query_input_or_output(self):
+        from netra.instrumentation.libraries.honcho.utils import set_chat_request_attrs, set_chat_response_attrs
+
+        span, captured = self._capture_span()
+        instance = Mock()
+        instance.id = "peer-1"
+        instance.workspace_id = "ws-1"
+
+        set_chat_request_attrs(span, instance, ("What is AI?",), {"target": "bob"})
+        set_chat_response_attrs(span, "AI is artificial intelligence.")
+
+        for key in (attrs.MEMORY_QUERY_TEXT, attrs.INPUT, attrs.OUTPUT):
+            assert key not in captured, key
+        assert captured[attrs.AGENT_ID] == "peer-1"
+        assert captured[attrs.PEER_TARGET] == "bob"
+        assert captured[attrs.RESPONSE_LENGTH] == len("AI is artificial intelligence.")
+
+    def test_peer_context_records_no_retrieval_query(self):
+        from netra.instrumentation.libraries.honcho.utils import set_peer_context_request_attrs
+
+        span, captured = self._capture_span()
+        instance = Mock()
+        instance.id = "peer-1"
+        instance.workspace_id = "ws-1"
+
+        set_peer_context_request_attrs(span, instance, (), {"search_query": "weather", "search_top_k": 3})
+
+        assert attrs.RETRIEVAL_QUERY_TEXT not in captured
+        assert attrs.INPUT not in captured
+        assert captured[attrs.RETRIEVAL_TOP_K] == 3
+
+    def test_streaming_records_length_but_no_output(self):
+        from netra.instrumentation.libraries.honcho.wrappers import StreamingChatWrapper
+
+        span, captured = self._capture_span()
+        stream = Mock()
+        stream.__iter__ = Mock(return_value=iter(["Hello", " world"]))
+        stream.get_final_response.return_value = {"content": "Hello world"}
+
+        list(StreamingChatWrapper(span, stream))
+
+        assert attrs.OUTPUT not in captured
+        assert captured[attrs.RESPONSE_LENGTH] == len("Hello world")
+
+
 class TestSerializationEdgeCases:
     """Test edge cases in _serialize_obj and _jsonify_value."""
 
