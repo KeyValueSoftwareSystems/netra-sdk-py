@@ -18,7 +18,7 @@ Traceloop instrumentors treat that override.
 """
 
 import threading
-from typing import Any, Callable, Dict, FrozenSet, Mapping, Optional, Set, Tuple
+from typing import Any, Callable, Dict, FrozenSet, Mapping, NamedTuple, Optional, Set, Tuple
 
 from opentelemetry import context as otel_context
 from opentelemetry.sdk.trace import Event, ReadableSpan, Span, SpanProcessor
@@ -98,6 +98,12 @@ CONTENT_ATTRIBUTE_KEYS = frozenset(
         "gen_ai.bedrock.guardrail.output_filter",  # bedrock
         "mcp.response.value",  # mcp
         "process.command_args",  # click, asyncclick
+        "llm.headers",  # dspy, free-form call arguments
+        "gen_ai.headers",  # dspy
+        "gen_ai.request.extra_body",  # langsmith's own OpenTelemetry export
+        "gen_ai.request.extra_query",  # langsmith
+        "langsmith.request.headers",
+        "anthropic.tool_result.content",  # anthropic's own tracing, when content is opted in
         "pydantic_ai.user_prompt",
         "pydantic_ai.instructions",
         "pydantic_ai.final_output",
@@ -125,6 +131,7 @@ CONTENT_ATTRIBUTE_KEYS = frozenset(
         "lk.user_input",
         "lk.input_text",
         "lk.user_transcript",
+        "lk.amd.transcript",
         "lk.response.text",
         "lk.response.function_calls",
         "lk.function_tool.arguments",
@@ -164,38 +171,19 @@ _METADATA_KEYS = frozenset(
     }
 )
 
-# Namespaces of libraries that record their own objects or call arguments. Any key is
+# Namespaces of libraries that record their own objects or call arguments, some of them in
+# OpenTelemetry code of the library itself, which never sees ``trace_content``. Any key is
 # content unless its last part is listed, so a field added upstream is not exported.
-_ALLOW_LISTED_PREFIXES: Tuple[str, ...] = ("crewai.", "weaviate.", "db.weaviate.")
-_ALLOW_LISTED_FIELDS = frozenset(
+_WEAVIATE_FIELDS = frozenset(
     {
-        # CrewAI crews, agents and tasks
-        "agent",
-        "allow_delegation",
-        "async_execution",
-        "cache",
-        "human_input",
-        "id",
-        "llm",
-        "max_iter",
-        "max_rpm",
-        "memory",
-        "name",
-        "planning",
-        "process",
-        "role",
-        "share_crew",
-        "token_usage",
-        "tools",
-        "usage_metrics",
-        "verbose",
-        # Weaviate object names, ids and paging
         "additional_properties",
         "after",
         "class_name",
         "consistency_level",
+        "id",
         "include_vector",
         "limit",
+        "name",
         "node_name",
         "offset",
         "return_metadata",
@@ -206,6 +194,219 @@ _ALLOW_LISTED_FIELDS = frozenset(
         "with_vector",
     }
 )
+_NAMESPACE_METADATA_FIELDS: Dict[str, FrozenSet[str]] = {
+    "crewai.": frozenset(
+        {
+            "agent",
+            "allow_delegation",
+            "async_execution",
+            "cache",
+            "fingerprint",
+            "human_input",
+            "id",
+            "max_execution_time",
+            "max_iter",
+            "max_rpm",
+            "memory",
+            "name",
+            "planning",
+            "process",
+            "role",
+            "share_crew",
+            "token_usage",
+            "tools",
+            "usage_metrics",
+            "verbose",
+        }
+    ),
+    "weaviate.": _WEAVIATE_FIELDS,
+    "db.weaviate.": _WEAVIATE_FIELDS,
+    # Google ADK, written to the current span, which is Netra's own agent span
+    "gcp.vertex.agent.": frozenset({"associated_event_ids", "event_id", "invocation_id", "session_id"}),
+    "adk.experimental.": frozenset(
+        {
+            "chunk_count",
+            "contents_count",
+            "ended_with_error",
+            "fingerprint",
+            "hit",
+            "invocations_used",
+            "query_count",
+            "source",  # which callback produced the response
+        }
+    ),
+    "haystack.": frozenset(
+        {
+            "execution_mode",
+            "exit_conditions",
+            "fully_qualified_type",
+            "input_spec",
+            "input_types",
+            "max_runs_per_component",
+            "max_steps",
+            "metadata",  # chosen by the application
+            "name",
+            "output_spec",
+            "state_schema",
+            "step",
+            "steps_taken",
+            "tools",
+            "type",
+            "visits",
+        }
+    ),
+    "mistral_ai.": frozenset(
+        {"code", "doc_size_bytes", "id", "message", "name", "pages_processed", "total_tokens", "type"}  # error.message
+    ),
+}
+_NAMESPACES: Tuple[str, ...] = tuple(_NAMESPACE_METADATA_FIELDS)
+
+
+class _ScopeContent(NamedTuple):
+    """Content that a library's own tracer writes under keys an application could also use."""
+
+    keys: FrozenSet[str]
+    # Any key under these is content unless its last part is in ``metadata_fields``.
+    prefixes: Tuple[str, ...] = ()
+    metadata_fields: FrozenSet[str] = frozenset()
+
+
+# Matched by instrumentation scope, so the same keys on an application's own spans are kept.
+_SCOPE_CONTENT: Dict[str, _ScopeContent] = {
+    # CrewAI's usage telemetry, which goes to the global tracer provider up to at least 1.15.10
+    "crewai.telemetry": _ScopeContent(
+        keys=frozenset(
+            {
+                "crew_agents",
+                "crew_fingerprint_metadata",
+                "crew_inputs",
+                "crew_output",
+                "crew_tasks",
+                "crew_tasks_output",
+                "formatted_description",
+                "formatted_expected_output",
+                "inputs",
+                "task_fingerprint_metadata",
+                "task_output",
+            }
+        )
+    ),
+    # Pydantic AI, when the application turns on its instrumentation
+    "pydantic-ai": _ScopeContent(
+        keys=frozenset(
+            {
+                "all_messages_events",
+                "anthropic.input_transformations",
+                "embeddings",
+                "events",
+                "final_result",
+                "inputs",
+                "model_request_parameters",
+                "model_settings",
+                "openai.input_transformations",
+                "tool_arguments",
+                "tool_response",
+            }
+        ),
+        prefixes=("pydantic_ai.",),
+        metadata_fields=frozenset(
+            {
+                "answered_by",
+                "approved",
+                "attempt",
+                "cause",
+                "collapse_reason",
+                "collapsed",
+                "control_flow",
+                "established_tokens",
+                "failure_stage",
+                "hit_ratio",
+                "id",
+                "input_tokens",
+                "max_retries",
+                "missed_tokens",
+                "name",
+                "namespace",
+                "new_message_index",
+                "not_enabled",
+                "output_tokens",
+                "provider",
+                "realtime",
+                "request_count",
+                "request_id",
+                "root_conversation_id",
+                "status",
+                "variable_instructions",
+            }
+        ),
+    ),
+    # LiteLLM's "otel" callback, which copies the raw request and response to llm.<provider>.<field>
+    "litellm": _ScopeContent(
+        keys=frozenset(
+            {
+                "guardrail_response",
+                "hidden_params",
+                "input.value",
+                "langfuse.observation.input",
+                "langfuse.observation.output",
+                "litellm.guardrail.response",
+                "output.value",
+            }
+        ),
+        prefixes=("llm.", "request.", "response."),
+        metadata_fields=frozenset(
+            {
+                "created",
+                "description",
+                "finish_reason",
+                "frequency_penalty",
+                "id",
+                "is_streaming",
+                "json_schema",
+                "max_completion_tokens",
+                "max_tokens",
+                "model",
+                "model_name",
+                "n",
+                "name",
+                "object",
+                "parameters",
+                "presence_penalty",
+                "provider",
+                "repetition_penalty",
+                "role",
+                "seed",
+                "service_tier",
+                "stop",
+                "stop_reason",
+                "stop_sequences",
+                "stream",
+                "system_fingerprint",
+                "temperature",
+                "token_type",
+                "tool_choice",
+                "tools",
+                "top_k",
+                "top_p",
+                "total_tokens",
+                "type",
+                "usage",
+                "user",
+            }
+        ),
+    ),
+    # Chroma, when its OpenTelemetry granularity setting is on
+    "chromadb.telemetry.opentelemetry": _ScopeContent(keys=frozenset({"where", "where_document"})),
+}
+
+# Transformers traces its functions under one scope per module and records their arguments.
+_TRANSFORMERS_SCOPE_PREFIX = "transformers."
+_TRANSFORMERS_CONTENT = _ScopeContent(keys=frozenset(), prefixes=("args.", "kwargs."))
+
+# LlamaIndex's OpenTelemetry package copies every field of its own events, prompts included.
+_LLAMA_INDEX_SCOPE_NAME = "llamaindex.opentelemetry.tracer"
+_LLAMA_INDEX_EVENT_SUFFIX = "Event"
+_LLAMA_INDEX_EVENT_METADATA_KEYS = frozenset({"class_name", "id_", "span_id", "timestamp"})
 
 # Under the indexed prefixes, these trailing fields describe a message without
 # carrying its text, so they are kept.
@@ -269,6 +470,7 @@ _VECTOR_EVENT_METADATA_KEYS = frozenset(
         "db.search.result.id",
         "db.search.result.score",
         "db.search.result.distance",
+        "id",  # milvus query() returns the primary key under its field name, "id" by default
         "_id",  # marqo
         "_score",  # marqo
     }
@@ -291,9 +493,31 @@ def is_content_attribute(key: str) -> bool:
         return key not in _METADATA_KEYS
     if key.startswith(CONTENT_ATTRIBUTE_PREFIXES):
         return key not in _METADATA_KEYS and not key.endswith(_METADATA_SUFFIXES)
-    if key.startswith(_ALLOW_LISTED_PREFIXES):
-        return key.rsplit(".", 1)[-1] not in _ALLOW_LISTED_FIELDS
+    if key.startswith(_NAMESPACES):
+        namespace = next(prefix for prefix in _NAMESPACES if key.startswith(prefix))
+        return key.rsplit(".", 1)[-1] not in _NAMESPACE_METADATA_FIELDS[namespace]
     return key.startswith(_PARTIAL_CONTENT_PREFIXES) and key.endswith(_PARTIAL_CONTENT_SUFFIXES)
+
+
+def _scope_content(scope_name: str) -> Optional[_ScopeContent]:
+    """Return the extra content rule of a library's own tracer, or None for every other scope."""
+    if scope_name.startswith(_TRANSFORMERS_SCOPE_PREFIX):
+        return _TRANSFORMERS_CONTENT
+    return _SCOPE_CONTENT.get(scope_name)
+
+
+def _content_check(scope_name: str) -> Callable[[str], bool]:
+    """Return the function that tells whether a key is content on spans of the scope *scope_name*."""
+    rule = _scope_content(scope_name)
+    if rule is None:
+        return is_content_attribute
+
+    def is_content(key: str) -> bool:
+        if key in rule.keys or is_content_attribute(key):
+            return True
+        return key.startswith(rule.prefixes) and key.rsplit(".", 1)[-1] not in rule.metadata_fields
+
+    return is_content
 
 
 def _is_vector_event_content(key: str) -> bool:
@@ -321,14 +545,23 @@ def _without_content(attributes: Mapping[str, Any], is_content: Callable[[str], 
     return {key: trimmed_urls.get(key, value) for key, value in attributes.items() if key not in content_keys}
 
 
-def strip_event_attributes(name: str, attributes: Mapping[str, Any]) -> Mapping[str, Any]:
+def strip_event_attributes(name: str, attributes: Mapping[str, Any], scope_name: str = "") -> Mapping[str, Any]:
     """Return the attributes of the event *name* without content; the same object if it has none."""
+    is_content = _content_check(scope_name)
     event_content_keys = _EVENT_CONTENT_KEYS.get(name)
     if event_content_keys is not None:
-        return _without_content(attributes, lambda key: key in event_content_keys or is_content_attribute(key))
+        return _without_content(attributes, lambda key: key in event_content_keys or is_content(key))
     if name in _VECTOR_EVENT_NAMES:
         return _without_content(attributes, _is_vector_event_content)
-    return _without_content(attributes, is_content_attribute)
+    if scope_name == _LLAMA_INDEX_SCOPE_NAME and name.endswith(_LLAMA_INDEX_EVENT_SUFFIX):
+        return _without_content(attributes, lambda key: key not in _LLAMA_INDEX_EVENT_METADATA_KEYS)
+    return _without_content(attributes, is_content)
+
+
+def _scope_name(span: ReadableSpan) -> str:
+    """Return the name of the instrumentation scope that created the span."""
+    scope = span.instrumentation_scope
+    return scope.name if scope else ""
 
 
 def _strip_span_attributes(span: ReadableSpan) -> None:
@@ -336,17 +569,17 @@ def _strip_span_attributes(span: ReadableSpan) -> None:
     attributes = span.attributes
     if not attributes:
         return
-    stripped = _without_content(attributes, is_content_attribute)
+    stripped = _without_content(attributes, _content_check(_scope_name(span)))
     if stripped is not attributes:
         replace_span_attributes(span, stripped)
 
 
-def _strip_event(event: Event) -> Event:
+def _strip_event(event: Event, scope_name: str) -> Event:
     """Return *event* without content, keeping its attribute limits and dropped count."""
     attributes = event.attributes
     if not attributes:
         return event
-    stripped = strip_event_attributes(event.name, attributes)
+    stripped = strip_event_attributes(event.name, attributes, scope_name)
     if stripped is attributes:
         return event
     return Event(name=event.name, attributes=rebuild_attributes(attributes, stripped), timestamp=event.timestamp)
@@ -358,11 +591,13 @@ def _strip_span_events(span: ReadableSpan) -> None:
     if not events:
         return
     originals = tuple(events)
-    stripped = [_strip_event(event) for event in originals]
+    scope_name = _scope_name(span)
+    stripped = [_strip_event(event, scope_name) for event in originals]
     if all(new is old for new, old in zip(stripped, originals)):
         return
     if isinstance(events, BoundedList):
-        rebuilt = BoundedList.from_seq(events._dq.maxlen, stripped)
+        bounded: Any = events  # its size limit is only on a private attribute, which the stubs leave out
+        rebuilt = BoundedList.from_seq(bounded._dq.maxlen, stripped)
         rebuilt.dropped = events.dropped
         span._events = rebuilt
     else:
@@ -371,8 +606,7 @@ def _strip_span_events(span: ReadableSpan) -> None:
 
 def _strip_span_name(span: ReadableSpan) -> None:
     """Replace the name of a CrewAI task span with a fixed one."""
-    scope = span.instrumentation_scope
-    if scope and scope.name == _CREWAI_SCOPE_NAME and span.name.endswith(_CREWAI_TASK_NAME_SUFFIX):
+    if _scope_name(span) == _CREWAI_SCOPE_NAME and span.name.endswith(_CREWAI_TASK_NAME_SUFFIX):
         span._name = _CREWAI_TASK_SPAN_NAME
 
 
@@ -404,11 +638,12 @@ class ContentGatingSpanProcessor(SpanProcessor):  # type: ignore[misc]
         """Strip content from the span's name, attributes and events before the exporter sees it."""
         try:
             span_context = span.get_span_context()
-            key = (span_context.trace_id, span_context.span_id)
-            with self._lock:
-                if key in self._override_span_ids:
-                    del self._override_span_ids[key]
-                    return
+            if span_context is not None:
+                key = (span_context.trace_id, span_context.span_id)
+                with self._lock:
+                    if key in self._override_span_ids:
+                        del self._override_span_ids[key]
+                        return
 
             _strip_span_name(span)
             _strip_span_attributes(span)

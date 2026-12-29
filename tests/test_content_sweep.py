@@ -6,6 +6,7 @@ so a key that is added or renamed upstream fails here. Each case runs twice with
 the filter, to prove that the code really wrote the content, and with it.
 """
 
+import asyncio
 import importlib
 import json
 import sys
@@ -15,10 +16,12 @@ from typing import Any, Callable, Dict, List
 from unittest.mock import MagicMock, patch
 
 import pytest
+from opentelemetry import trace
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
+from netra.instrumentation.libraries.google_adk.wrappers import NoOpTracer, base_agent_run_async_wrapper
 from netra.processors.content_gating_span_processor import ContentGatingSpanProcessor, is_content_attribute
 
 pytestmark = pytest.mark.unit
@@ -191,7 +194,7 @@ def _drive_milvus(tracer: Any) -> None:
             wrapper._set_delete_attributes,
         ):
             set_attributes(span, {"filter": f"note == '{SECRET}'", "data": [[0.1]]})
-        wrapper._add_query_result_events(span, [{"note": SECRET}])
+        wrapper._add_query_result_events(span, [{"id": 7, "note": SECRET}])
 
 
 def _drive_pinecone(tracer: Any) -> None:
@@ -253,7 +256,7 @@ def test_crewai_keeps_names_settings_and_usage() -> None:
     assert crew.attributes["crewai.crew.process"] == "sequential"
     assert crew.attributes["crewai.crew.token_usage"] == "7"
     assert agent.attributes["crewai.agent.role"] == "Analyst"
-    assert "gpt-x" in agent.attributes["crewai.agent.llm"]
+    assert "crewai.agent.llm" not in agent.attributes  # the whole client object, with its credentials
     assert task.attributes["crewai.task.id"] == "task-1"
     assert task.attributes["crewai.task.agent"] == "Analyst"
 
@@ -261,6 +264,12 @@ def test_crewai_keeps_names_settings_and_usage() -> None:
 def test_weaviate_keeps_object_names_and_paging() -> None:
     kept = {key.rsplit(".", 1)[-1] for span in _export(_drive_weaviate, gated=True) for key in span.attributes}
     assert kept == _WEAVIATE_METADATA
+
+
+def test_milvus_query_results_keep_only_the_id() -> None:
+    (span,) = _export(_drive_milvus, gated=True)
+    results = [dict(event.attributes) for event in span.events if event.name == "db.query.result"]
+    assert results == [{"id": 7}]
 
 
 def test_redis_search_keeps_index_and_total() -> None:
@@ -297,6 +306,7 @@ def test_hermes_approval_description_is_not_recorded() -> None:
     [
         # Written by livekit-agents, which isn't a dependency of these tests (checked at 1.8.11 and 1.6)
         "lk.response.function_calls",
+        "lk.amd.transcript",
         "lk.pii.rpc.payload",
         "gen_ai.evaluation.explanation",
         "gen_ai.retrieval.documents",
@@ -325,7 +335,210 @@ def test_swept_key_is_content(key: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "key", ["gen_ai.prompt.name", "gen_ai.embeddings.dimension.count", "gen_ai.agent.sub_agents.0.gen_ai.agent.name"]
+    "key",
+    [
+        "gen_ai.prompt.name",
+        "gen_ai.embeddings.dimension.count",
+        "gen_ai.agent.sub_agents.0.gen_ai.agent.name",
+        # Only some versions of the CrewAI instrumentor write these: a number and a UUID
+        "crewai.agent.max_execution_time",
+        "crewai.agent.fingerprint",
+    ],
 )
 def test_swept_key_is_metadata(key: str) -> None:
     assert not is_content_attribute(key)
+
+
+# The libraries below write spans with OpenTelemetry code of their own. None of them is a dependency of these
+# tests, so the calls their code makes are repeated here; the version read is next to each one.
+
+
+def _drive_adk(tracer: Any) -> None:
+    """google-adk 1.18.0 and 2.17.1: ``trace_call_llm`` and ``trace_tool_call`` write to the current span."""
+    adk_tracer = NoOpTracer()  # what the instrumentor replaces ADK's own tracer with
+
+    async def run_async(*args: Any, **kwargs: Any) -> Any:
+        with adk_tracer.start_as_current_span("call_llm"):
+            span = trace.get_current_span()
+            span.set_attribute("gcp.vertex.agent.invocation_id", "i-1")
+            span.set_attribute("gcp.vertex.agent.session_id", "s-1")
+            span.set_attribute("gcp.vertex.agent.event_id", "e-1")
+            span.set_attribute("gcp.vertex.agent.llm_request", json.dumps({"contents": SECRET}))
+            span.set_attribute("gcp.vertex.agent.llm_response", json.dumps({"text": SECRET}))
+            span.set_attribute("gcp.vertex.agent.data", SECRET)
+            span.set_attribute("adk.experimental.grounding.query_count", 1)
+            span.set_attribute("adk.experimental.grounding.web_search_queries", [SECRET])
+            span.set_attribute("adk.experimental.grounding.source_uris", [f"https://example.com/{SECRET}"])
+        with adk_tracer.start_as_current_span("execute_tool search"):
+            span = trace.get_current_span()
+            span.set_attribute("gcp.vertex.agent.tool_call_args", json.dumps({"q": SECRET}))
+            span.set_attribute("gcp.vertex.agent.tool_response", json.dumps({"r": SECRET}))
+        yield SimpleNamespace(content=None)
+
+    async def consume() -> None:
+        agent = SimpleNamespace(name="root")
+        context = SimpleNamespace(invocation_id="i-1", user_content=None)
+        async for _ in base_agent_run_async_wrapper(tracer)(run_async, agent, (context,), {}):
+            pass
+
+    asyncio.run(consume())
+
+
+def _drive_attributes(*spans: Dict[str, Any]) -> Driver:
+    def drive(tracer: Any) -> None:
+        for attributes in spans:
+            with tracer.start_as_current_span("library span") as span:
+                span.set_attributes(attributes)
+
+    return drive
+
+
+def _drive_llama_index_events(tracer: Any) -> None:
+    """llama-index-observability-otel 0.8.0: every field of an event becomes an event attribute."""
+    with tracer.start_as_current_span("OpenAI.chat") as span:
+        span.add_event("LLMChatStartEvent", {"id_": "ev-1", "messages": SECRET, "model_dict.model": "m"})
+        span.add_event("checkout", {"cart": "custom event of the application"})
+
+
+_LIBRARY_SPANS = {
+    # haystack-ai 2.20.0 and 3.6.0
+    "haystack": (
+        "haystack",
+        {
+            "haystack.pipeline.input_data": SECRET,
+            "haystack.pipeline.output_data": SECRET,
+            "haystack.component.input": SECRET,
+            "haystack.component.output": SECRET,
+            "haystack.agent.step.llm.input": SECRET,
+        },
+        {
+            "haystack.component.name": "llm",
+            "haystack.component.visits": 1,
+            "haystack.pipeline.max_runs_per_component": 9,
+        },
+    ),
+    # mistralai 1.12.0
+    "mistral": (
+        "mistralai_sdk_tracer",
+        {"mistral_ai.tool.call.arguments": SECRET, "mistral_ai.function.call.arguments": SECRET},
+        {"mistral_ai.message.id": "m-1", "mistral_ai.request.total_tokens": 7, "mistral_ai.error.message": "bad key"},
+    ),
+    # crewai 0.86.0 to 1.14.0, with share_crew=True
+    "crewai-telemetry": (
+        "crewai.telemetry",
+        {
+            "crew_agents": SECRET,
+            "crew_tasks": SECRET,
+            "crew_inputs": SECRET,
+            "crew_output": SECRET,
+            "crew_tasks_output": SECRET,
+            "formatted_description": SECRET,
+            "formatted_expected_output": SECRET,
+            "task_output": SECRET,
+            "inputs": SECRET,
+        },
+        {"crew_id": "c-1", "crew_number_of_tasks": 2, "tool_name": "search"},
+    ),
+    # pydantic-ai-slim 1.0.0, 1.60.0 and 2.85.0
+    "pydantic-ai": (
+        "pydantic-ai",
+        {
+            "all_messages_events": SECRET,
+            "final_result": SECRET,
+            "tool_arguments": SECRET,
+            "tool_response": SECRET,
+            "events": SECRET,
+            "model_request_parameters": SECRET,
+            "pydantic_ai.all_messages": SECRET,
+            "pydantic_ai.decision.state": SECRET,
+        },
+        {"agent_name": "a", "logfire.msg": "a run", "pydantic_ai.tool.retry.attempt": 1, "team.custom": "kept"},
+    ),
+    # litellm 1.80.0 and 1.115.1
+    "litellm": (
+        "litellm",
+        {
+            "llm.openai.messages": SECRET,
+            "llm.openai.choices": SECRET,
+            "llm.openai.prompt": SECRET,
+            "llm.openai.stringified_raw_response": SECRET,
+            "hidden_params": SECRET,
+            "guardrail_response": SECRET,
+            "response.token": SECRET,
+        },
+        {"llm.openai.model": "gpt-x", "llm.request.type": "chat", "llm.is_streaming": "False"},
+    ),
+    # langsmith 0.18.3
+    "langsmith": (
+        "langsmith",
+        {"gen_ai.request.extra_body": SECRET, "langsmith.request.headers": SECRET, "gen_ai.prompt": SECRET},
+        {"langsmith.span.kind": "llm", "langsmith.metadata.team": "kept"},
+    ),
+    # chromadb 0.5.0 and 1.5.9
+    "chroma": ("chromadb.telemetry.opentelemetry", {"where": SECRET}, {"collection_id": "c-1", "n_results": 3}),
+    # transformers 4.57.0
+    "transformers": (
+        "transformers.transformers.generation.utils.generate",
+        {"args.1": SECRET, "kwargs.prompt": SECRET},
+        {"function.name": "generate"},
+    ),
+}
+
+
+def test_adk_writes_to_the_agent_span_are_not_exported() -> None:
+    assert SECRET in _text(_export(_drive_adk, gated=False))
+
+    (span,) = _export(_drive_adk, gated=True)
+
+    assert SECRET not in _text([span])
+    assert span.name == "ADK.Agent.root"
+    kept = {key: value for key, value in span.attributes.items() if key.startswith(("gcp.", "adk."))}
+    assert kept == {
+        "adk.invocation_id": "i-1",  # written by Netra's wrapper
+        "gcp.vertex.agent.invocation_id": "i-1",
+        "gcp.vertex.agent.session_id": "s-1",
+        "gcp.vertex.agent.event_id": "e-1",
+        "adk.experimental.grounding.query_count": 1,
+    }
+
+
+@pytest.mark.parametrize("scope, content, metadata", _LIBRARY_SPANS.values(), ids=_LIBRARY_SPANS)
+def test_library_span_keeps_only_metadata(scope: str, content: Dict[str, Any], metadata: Dict[str, Any]) -> None:
+    drive = _drive_attributes({**content, **metadata})
+    (written,) = _export(drive, gated=False, scope=scope)
+    assert dict(written.attributes) == {**content, **metadata}
+
+    (span,) = _export(drive, gated=True, scope=scope)
+
+    assert dict(span.attributes) == metadata
+
+
+def test_llama_index_event_fields_are_not_exported() -> None:
+    (span,) = _export(_drive_llama_index_events, gated=True, scope="llamaindex.opentelemetry.tracer")
+
+    assert [(event.name, dict(event.attributes)) for event in span.events] == [
+        ("LLMChatStartEvent", {"id_": "ev-1"}),
+        ("checkout", {"cart": "custom event of the application"}),
+    ]
+
+
+def test_application_spans_may_use_the_keys_of_library_scopes() -> None:
+    """``where`` or ``final_result`` on a span of the application's own tracer is a custom attribute."""
+    attributes = {
+        "where": "warehouse 4",
+        "final_result": "approved",
+        "inputs": "3 files",
+        "args.0": "x",
+        "llm.team.budget": "low",
+        "request.reason": "refund",
+        "vendor.agent.llm_request": "unknown namespace",
+    }
+
+    (span,) = _export(_drive_attributes(attributes), gated=True, scope="shop.checkout")
+
+    assert dict(span.attributes) == attributes
+
+
+@pytest.mark.parametrize("key", ["llm.headers", "gen_ai.headers"])
+def test_dspy_call_arguments_are_content(key: str) -> None:
+    assert is_content_attribute(key)

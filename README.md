@@ -456,18 +456,22 @@ Set `NETRA_TRACE_CONTENT=false` or call `Netra.init(trace_content=False)` to kee
 
 | Not recorded | Still recorded |
 |---|---|
-| Prompts, replies, instructions and transcripts, including the words matched by Bedrock guardrails | Model, token counts, cost, timings, finish reasons, ids |
+| Prompts, replies, instructions and transcripts, including the words matched by Bedrock guardrails | Model, token counts, cost, timings, finish reasons, ids, and the metadata your application attaches to a run (LangChain, Pydantic AI, Haystack) |
 | Inputs and outputs of decorated functions | Function, agent and tool names |
 | Tool-call arguments and results | Tool definitions and stop sequences |
 | HTTP bodies and headers inside `input` / `output` | HTTP method, status code, host and path |
 | URL query strings | The rest of the URL. Private values in the path are still sent |
 | SQL text and SQL parameters | Database system, name and operation |
 | Documents, metadata, vectors and filters in vector database calls and Redis searches | Result ids, distances, scores and counts |
-| CrewAI goals, backstories, task descriptions and results. Task spans are named `crewai.task` instead of after the description | CrewAI agent roles, crew names, settings and usage |
+| CrewAI goals, backstories, task descriptions and results. Task spans are named `crewai.task` instead of after the description | CrewAI agent roles, crew names, settings and usage. Kickoff inputs used inside a role are still sent |
 | Command-line arguments (Click) | Command name and exit code |
 | LiveKit call audio | LiveKit timing and usage |
-| Values passed to `set_input`, `set_output`, `add_conversation`, `set_prompt` | Custom attributes and custom events, unless they use a key the SDK reserves for content, such as `input` or a key starting with `crewai.`, `weaviate.` or `redis.search.` |
+| Values passed to `set_input`, `set_output`, `add_conversation`, `set_prompt` | Custom attributes and custom events, unless they use a key the SDK reserves for content, such as `input` or a key starting with `crewai.`, `weaviate.`, `db.weaviate.`, `redis.search.`, `haystack.`, `mistral_ai.`, `gcp.vertex.agent.` or `adk.experimental.` |
 | | Error messages and stack traces. **An error that quotes user data, SQL or a full URL still sends it** |
+
+This includes spans that a library writes with its own OpenTelemetry code, such as Google ADK, Haystack, the Mistral client, Pydantic AI, LiteLLM and CrewAI's usage telemetry.
+
+Because CrewAI task spans are named `crewai.task` while the setting is off, `blocked_spans` patterns that match a task description no longer match.
 
 If your application registers its own span exporter on a `TracerProvider` before calling `Netra.init()`, that exporter receives spans before the content is removed.
 

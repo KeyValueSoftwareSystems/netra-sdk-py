@@ -1,6 +1,7 @@
 """Tests for the structured ``input``/``output`` built by the Agno instrumentation."""
 
 import asyncio
+import gc
 import json
 from types import SimpleNamespace
 
@@ -295,3 +296,35 @@ def test_agentos_request_context_follows_trace_content(exporter, monkeypatch, tr
     assert span.attributes.get("gen_ai.agno.agentos.context") == recorded
     assert ("input" in span.attributes, "output" in span.attributes) == (recorded is not None, recorded is not None)
     assert span.attributes[agno_utils.ATTR_AGENT_CONVERSATION_ID] == "s-1"
+
+
+@pytest.mark.parametrize("trace_content, kept", [("true", True), ("false", False)])
+def test_agentos_response_body_is_held_only_while_content_is_on(exporter, monkeypatch, trace_content, kept):
+    """With content off, the middleware must not keep the response in memory."""
+    monkeypatch.setenv("TRACELOOP_TRACE_CONTENT", trace_content)
+    released = []
+    held = []
+
+    class Body(bytes):
+        """A response chunk that reports when nothing holds it any more."""
+
+        def __del__(self):
+            released.append(True)
+
+    async def app(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": Body(b"private reply"), "more_body": True})
+        gc.collect()
+        held.append(not released)
+
+    async def receive():
+        return {"type": "http.request", "body": b"{}", "more_body": False}
+
+    async def send(message):
+        return None
+
+    scope = {"type": "http", "method": "POST", "path": "/agents/a1/runs", "headers": [], "query_string": b""}
+    middleware = agno_wrappers.AgentOSTracingMiddleware(app, SimpleNamespace(agents=[]), exporter.tracer)
+    asyncio.run(middleware(scope, receive, send))
+
+    assert held == [kept]
