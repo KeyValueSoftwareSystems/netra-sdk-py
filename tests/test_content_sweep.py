@@ -343,6 +343,7 @@ def test_swept_key_is_content(key: str) -> None:
         # Only some versions of the CrewAI instrumentor write these: a number and a UUID
         "crewai.agent.max_execution_time",
         "crewai.agent.fingerprint",
+        "crewai.crew.usage_metrics",
     ],
 )
 def test_swept_key_is_metadata(key: str) -> None:
@@ -410,8 +411,19 @@ _LIBRARY_SPANS = {
             "haystack.component.input": SECRET,
             "haystack.component.output": SECRET,
             "haystack.agent.step.llm.input": SECRET,
+            "haystack.agent.step.tool.result": SECRET,
         },
         {
+            "haystack.tool.description": "Searches the web",
+            "haystack.tool.call.id": "t-1",
+            "haystack.tool.error": True,
+            "haystack.agent.hook.point": "before_llm",
+            "haystack.agent.hook.tool_budget.rejected_count": 2,
+            "haystack.agent.hook.compaction.strategy": "pkg.Compactor",
+            "haystack.agent.hook.compaction.triggered": True,
+            "haystack.agent.hook.compaction.compacted": True,
+            "haystack.agent.hook.compaction.target_tokens": 100,
+            "haystack.agent.hook.compaction.estimated_context_tokens": 200,
             "haystack.component.name": "llm",
             "haystack.component.visits": 1,
             "haystack.pipeline.max_runs_per_component": 9,
@@ -436,6 +448,8 @@ _LIBRARY_SPANS = {
             "formatted_expected_output": SECRET,
             "task_output": SECRET,
             "inputs": SECRET,
+            "crew_fingerprint_metadata": SECRET,
+            "task_fingerprint_metadata": SECRET,
         },
         {"crew_id": "c-1", "crew_number_of_tasks": 2, "tool_name": "search"},
     ),
@@ -451,8 +465,28 @@ _LIBRARY_SPANS = {
             "model_request_parameters": SECRET,
             "pydantic_ai.all_messages": SECRET,
             "pydantic_ai.decision.state": SECRET,
+            "prompt": SECRET,
+            "transcript": SECRET,
+            "process.command_line": SECRET,
+            "file.path": SECRET,
+            "image_generation_settings": SECRET,
+            "transcription_settings": SECRET,
+            "embedding_settings": SECRET,
+            "added_in_a_later_release": SECRET,
         },
-        {"agent_name": "a", "logfire.msg": "a run", "pydantic_ai.tool.retry.attempt": 1, "team.custom": "kept"},
+        {
+            "agent_name": "a",
+            "metadata": "chosen by the application",
+            "tools": ("search",),
+            "prompt_length": 5,
+            "logfire.msg": "a run",
+            "process.exit.code": 0,
+            "file.size": 3,
+            "image.0.media_type": "image/png",
+            "pydantic_ai.tool.retry.attempt": 1,
+            "netra.custom.order": "kept",
+            "team.custom": "kept",
+        },
     ),
     # litellm 1.80.0 and 1.115.1
     "litellm": (
@@ -465,17 +499,57 @@ _LIBRARY_SPANS = {
             "hidden_params": SECRET,
             "guardrail_response": SECRET,
             "response.token": SECRET,
+            "request.body": SECRET,
+            "input.value": SECRET,
+            "output.value": SECRET,
+            "langfuse.observation.input": SECRET,
+            "langfuse.observation.output": SECRET,
+            "litellm.guardrail.response": SECRET,
+            "function_args": SECRET,
+            "function_kwargs": SECRET,
+            "metadata.mcp_tool_call_metadata": SECRET,
+            "metadata.vector_store_request_metadata": SECRET,
+            "metadata.prompt_management_metadata": SECRET,
+            "metadata.routing_decision": SECRET,
+            "metadata.requester_custom_headers": SECRET,
         },
-        {"llm.openai.model": "gpt-x", "llm.request.type": "chat", "llm.is_streaming": "False"},
+        {
+            "llm.openai.model": "gpt-x",
+            "llm.request.type": "chat",
+            "llm.is_streaming": "False",
+            "metadata.requester_metadata": "chosen by the application",
+            "metadata.user_api_key_team_id": "team-1",
+        },
     ),
     # langsmith 0.18.3
     "langsmith": (
         "langsmith",
-        {"gen_ai.request.extra_body": SECRET, "langsmith.request.headers": SECRET, "gen_ai.prompt": SECRET},
+        {
+            "gen_ai.request.extra_body": SECRET,
+            "gen_ai.request.extra_query": SECRET,
+            "langsmith.request.headers": SECRET,
+            "gen_ai.prompt": SECRET,
+        },
         {"langsmith.span.kind": "llm", "langsmith.metadata.team": "kept"},
     ),
     # chromadb 0.5.0 and 1.5.9
-    "chroma": ("chromadb.telemetry.opentelemetry", {"where": SECRET}, {"collection_id": "c-1", "n_results": 3}),
+    "chroma": (
+        "chromadb.telemetry.opentelemetry",
+        {"where": SECRET, "where_document": SECRET},
+        {"collection_id": "c-1", "n_results": 3},
+    ),
+    # anthropic 2.25.0, when the application opts in to content
+    "anthropic": (
+        "com.anthropic.sdk.python",
+        {"anthropic.tool_result.content": SECRET},
+        {"anthropic.request.id": "r-1"},
+    ),
+    # google-adk 2.17.1, when the application adds AutoTracingPlugin. An argument can have any name
+    "adk-auto-tracing": (
+        "google.adk.plugins.auto_tracing_plugin",
+        {"adk.fn.arg.q": SECRET, "adk.fn.arg.exc_type": SECRET, "adk.fn.return": SECRET},
+        {"adk.fn.exc_type": "ValueError", "adk.fn.exc_repr": "ValueError('bad date')"},
+    ),
     # transformers 4.57.0
     "transformers": (
         "transformers.transformers.generation.utils.generate",
@@ -513,6 +587,44 @@ def test_library_span_keeps_only_metadata(scope: str, content: Dict[str, Any], m
     assert dict(span.attributes) == metadata
 
 
+@pytest.mark.parametrize("scope", ["litellm", "pydantic-ai", "chromadb.telemetry.opentelemetry", "transformers.x"])
+def test_generic_content_keys_are_removed_on_library_scopes(scope: str) -> None:
+    drive = _drive_attributes({"input": SECRET, "gen_ai.input.messages": SECRET, "gen_ai.request.model": "m"})
+
+    (span,) = _export(drive, gated=True, scope=scope)
+
+    assert dict(span.attributes) == {"gen_ai.request.model": "m"}
+
+
+@pytest.mark.parametrize("key", ["inputs", "embeddings", "openai.input_transformations", "pydantic_ai.all_messages"])
+def test_pydantic_ai_event_content_is_removed_and_custom_event_data_kept(key: str) -> None:
+    def drive(tracer: Any) -> None:
+        with tracer.start_as_current_span("agent run") as span:
+            span.add_event("event", {key: SECRET, "cart": "custom"})
+
+    (span,) = _export(drive, gated=True, scope="pydantic-ai")
+
+    assert dict(span.events[0].attributes) == {"cart": "custom"}
+
+
+def test_span_without_a_scope_keeps_its_metadata() -> None:
+    span = ReadableSpan("checkout", attributes={"input": SECRET, "where": "warehouse 4"}, instrumentation_scope=None)
+
+    ContentGatingSpanProcessor().on_end(span)
+
+    assert dict(span.attributes) == {"where": "warehouse 4"}
+
+
+def test_application_event_named_like_a_llama_index_event_is_kept() -> None:
+    def drive(tracer: Any) -> None:
+        with tracer.start_as_current_span("order") as span:
+            span.add_event("OrderEvent", {"nodes": "3"})
+
+    (span,) = _export(drive, gated=True, scope="shop.checkout")
+
+    assert dict(span.events[0].attributes) == {"nodes": "3"}
+
+
 def test_llama_index_event_fields_are_not_exported() -> None:
     (span,) = _export(_drive_llama_index_events, gated=True, scope="llamaindex.opentelemetry.tracer")
 
@@ -527,6 +639,7 @@ def test_application_spans_may_use_the_keys_of_library_scopes() -> None:
     attributes = {
         "where": "warehouse 4",
         "final_result": "approved",
+        "prompt": "none",
         "inputs": "3 files",
         "args.0": "x",
         "llm.team.budget": "low",

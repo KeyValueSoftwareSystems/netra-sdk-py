@@ -235,11 +235,19 @@ _NAMESPACE_METADATA_FIELDS: Dict[str, FrozenSet[str]] = {
             "source",  # which callback produced the response
         }
     ),
+    # Google ADK's AutoTracingPlugin. An argument can have any name, so none is kept
+    "adk.fn.arg.": frozenset(),
+    "adk.fn.": frozenset({"exc_repr", "exc_type"}),
     "haystack.": frozenset(
         {
+            "compacted",
+            "description",  # of a tool
+            "error",  # whether a tool failed
+            "estimated_context_tokens",
             "execution_mode",
             "exit_conditions",
             "fully_qualified_type",
+            "id",
             "input_spec",
             "input_types",
             "max_runs_per_component",
@@ -247,10 +255,15 @@ _NAMESPACE_METADATA_FIELDS: Dict[str, FrozenSet[str]] = {
             "metadata",  # chosen by the application
             "name",
             "output_spec",
+            "point",
+            "rejected_count",
             "state_schema",
             "step",
             "steps_taken",
+            "strategy",
+            "target_tokens",
             "tools",
+            "triggered",
             "type",
             "visits",
         }
@@ -269,6 +282,8 @@ class _ScopeContent(NamedTuple):
     # Any key under these is content unless its last part is in ``metadata_fields``.
     prefixes: Tuple[str, ...] = ()
     metadata_fields: FrozenSet[str] = frozenset()
+    # When set, a span attribute without a dot in its key is content unless it is listed here.
+    undotted_metadata_keys: Optional[FrozenSet[str]] = None
 
 
 # Matched by instrumentation scope, so the same keys on an application's own spans are kept.
@@ -291,7 +306,8 @@ _SCOPE_CONTENT: Dict[str, _ScopeContent] = {
             }
         )
     ),
-    # Pydantic AI, when the application turns on its instrumentation
+    # Pydantic AI, when the application turns on its instrumentation. Each release adds plain keys
+    # such as "prompt" and "transcript", so unknown plain keys are dropped
     "pydantic-ai": _ScopeContent(
         keys=frozenset(
             {
@@ -299,11 +315,13 @@ _SCOPE_CONTENT: Dict[str, _ScopeContent] = {
                 "anthropic.input_transformations",
                 "embeddings",
                 "events",
+                "file.path",
                 "final_result",
                 "inputs",
                 "model_request_parameters",
                 "model_settings",
                 "openai.input_transformations",
+                "process.command_line",
                 "tool_arguments",
                 "tool_response",
             }
@@ -339,17 +357,47 @@ _SCOPE_CONTENT: Dict[str, _ScopeContent] = {
                 "variable_instructions",
             }
         ),
+        undotted_metadata_keys=frozenset(
+            {
+                "agent_name",
+                "image_count",
+                "input_image_count",
+                "input_type",
+                "inputs_count",
+                "interrupted",
+                "limiter_name",
+                "max_queued",
+                "max_running",
+                "metadata",  # chosen by the application
+                "model_name",
+                "played_ms",
+                "prompt_length",
+                "source",  # which concurrency limit was reached
+                "timestamp_count",
+                "tool_call_ids",
+                "tools",  # names
+                "waiting_count",
+            }
+        ),
     ),
     # LiteLLM's "otel" callback, which copies the raw request and response to llm.<provider>.<field>
     "litellm": _ScopeContent(
         keys=frozenset(
             {
+                "function_args",  # of database calls in LiteLLM's proxy
+                "function_kwargs",
                 "guardrail_response",
                 "hidden_params",
                 "input.value",
                 "langfuse.observation.input",
                 "langfuse.observation.output",
                 "litellm.guardrail.response",
+                # Other "metadata." keys hold identity, cost and the application's own values
+                "metadata.mcp_tool_call_metadata",
+                "metadata.prompt_management_metadata",
+                "metadata.requester_custom_headers",
+                "metadata.routing_decision",  # can quote words of the prompt
+                "metadata.vector_store_request_metadata",
                 "output.value",
             }
         ),
@@ -520,6 +568,16 @@ def _content_check(scope_name: str) -> Callable[[str], bool]:
     return is_content
 
 
+def _span_content_check(scope_name: str) -> Callable[[str], bool]:
+    """Like ``_content_check``, for the attributes of a span rather than of its events."""
+    is_content = _content_check(scope_name)
+    rule = _scope_content(scope_name)
+    if rule is None or rule.undotted_metadata_keys is None:
+        return is_content
+    metadata_keys = rule.undotted_metadata_keys
+    return lambda key: is_content(key) or ("." not in key and key not in metadata_keys)
+
+
 def _is_vector_event_content(key: str) -> bool:
     """Return True if *key* holds content on a vector database event."""
     return key not in _VECTOR_EVENT_METADATA_KEYS
@@ -569,7 +627,7 @@ def _strip_span_attributes(span: ReadableSpan) -> None:
     attributes = span.attributes
     if not attributes:
         return
-    stripped = _without_content(attributes, _content_check(_scope_name(span)))
+    stripped = _without_content(attributes, _span_content_check(_scope_name(span)))
     if stripped is not attributes:
         replace_span_attributes(span, stripped)
 

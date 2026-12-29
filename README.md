@@ -466,10 +466,12 @@ Set `NETRA_TRACE_CONTENT=false` or call `Netra.init(trace_content=False)` to kee
 | CrewAI goals, backstories, task descriptions and results. Task spans are named `crewai.task` instead of after the description | CrewAI agent roles, crew names, settings and usage. Kickoff inputs used inside a role are still sent |
 | Command-line arguments (Click) | Command name and exit code |
 | LiveKit call audio | LiveKit timing and usage |
-| Values passed to `set_input`, `set_output`, `add_conversation`, `set_prompt` | Custom attributes and custom events, unless they use a key the SDK reserves for content, such as `input` or a key starting with `crewai.`, `weaviate.`, `db.weaviate.`, `redis.search.`, `haystack.`, `mistral_ai.`, `gcp.vertex.agent.` or `adk.experimental.` |
+| Values passed to `set_input`, `set_output`, `add_conversation`, `set_prompt` | Custom attributes and custom events, unless they use a key the SDK reserves for content, such as `input` or a key starting with `crewai.`, `weaviate.`, `db.weaviate.`, `redis.search.`, `haystack.`, `mistral_ai.`, `gcp.vertex.agent.`, `adk.experimental.` or `adk.fn.` |
 | | Error messages and stack traces. **An error that quotes user data, SQL or a full URL still sends it** |
 
 This includes spans that a library writes with its own OpenTelemetry code, such as Google ADK, Haystack, the Mistral client, Pydantic AI, LiteLLM and CrewAI's usage telemetry.
+
+On spans that Pydantic AI creates, an unknown attribute whose key has no dot is treated as content, because each release adds such keys. An attribute your code sets there through OpenTelemetry directly is kept if its key has a dot, such as `shop.order_id`. Attributes set with `Netra.set_custom_attributes` are always kept.
 
 Because CrewAI task spans are named `crewai.task` while the setting is off, `blocked_spans` patterns that match a task description no longer match.
 
