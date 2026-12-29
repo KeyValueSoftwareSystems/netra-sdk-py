@@ -33,15 +33,19 @@ from netra.instrumentation.libraries.agno.utils import (
     serialize_value,
     set_agentos_request_input,
     set_agentos_response_output,
-    set_content_attribute,
-    set_llm_completion_attributes,
-    set_llm_prompt_attributes,
     set_request_attributes,
     set_response_attributes,
     should_suppress_instrumentation,
     update_active_span_with_system_prompt,
 )
-from netra.instrumentation.span_utils import record_span_timing, should_capture_content
+from netra.instrumentation.message_builder import (
+    build_messages,
+    merge_tool_call_deltas,
+    model_as_dict,
+    ordered_tool_calls,
+    tool_call_entries,
+)
+from netra.instrumentation.span_utils import record_span_timing, should_send_prompts
 from netra.netra_logger import get_logger
 from netra.span_wrapper import SpanType
 
@@ -129,16 +133,6 @@ def _close_span(span: Span, ctx_token: Any, error: Optional[Exception] = None) -
         logger.error("netra.instrumentation.libraries.agno: failed to end span: %s", e)
 
 
-def _detach_quietly(ctx_token: Any) -> None:
-    """Detach a context token, logging instead of raising on failure."""
-    if ctx_token is None:
-        return
-    try:
-        context_api.detach(ctx_token)
-    except Exception as e:
-        logger.debug("netra.instrumentation.libraries.agno: failed to detach context: %s", e)
-
-
 def _get_span_name(instance: Any, prefix: str, default: Optional[str] = None) -> str:
     """Build a dotted span name from the entity's ``name`` attribute.
 
@@ -177,8 +171,7 @@ class _BaseStreamWrapper:
         Args:
             span: The active OpenTelemetry span to close when streaming ends.
             response: The underlying iterable or async-iterable from the wrapped call.
-            ctx_token: Deprecated; stream factories detach their context before
-                returning, so this is normally ``None``.
+            ctx_token: Context token from ``context_api.attach``; detached on finalization.
         """
         self._span = span
         self._response = response
@@ -191,28 +184,6 @@ class _BaseStreamWrapper:
 
     def _set_output_on_success(self) -> None:
         """Override to write output attributes before the span closes."""
-
-    def _attach_span(self) -> Any:
-        """Make the stream span current while the next item is pulled.
-
-        The span is current only for the duration of one pull, so spans the
-        provider SDK creates while producing a chunk are its children, but the
-        caller's own code between chunks (or after an early ``break``) is not.
-        """
-        try:
-            return context_api.attach(set_span_in_context(self._span))
-        except Exception as e:
-            logger.debug("netra.instrumentation.libraries.agno: failed to attach stream span: %s", e)
-            return None
-
-    @staticmethod
-    def _detach_span(token: Any) -> None:
-        if token is None:
-            return
-        try:
-            context_api.detach(token)
-        except Exception as e:
-            logger.debug("netra.instrumentation.libraries.agno: failed to detach stream span: %s", e)
 
     def _finalize(self, error: Optional[Exception] = None) -> None:
         """Close the span once, writing output attributes on success.
@@ -229,24 +200,6 @@ class _BaseStreamWrapper:
             except Exception as e:
                 logger.warning("netra.instrumentation.libraries.agno: failed to set output attrs on stream end: %s", e)
         _close_span(self._span, self._ctx_token, error)
-
-    def close(self) -> None:
-        """Close the underlying stream and end the span (for consumers that stop early)."""
-        try:
-            close = getattr(self._response, "close", None)
-            if callable(close):
-                close()
-        finally:
-            self._finalize()
-
-    async def aclose(self) -> None:
-        """Async counterpart of :meth:`close`."""
-        try:
-            aclose = getattr(self._response, "aclose", None)
-            if callable(aclose):
-                await aclose()
-        finally:
-            self._finalize()
 
     def __getattr__(self, name: str) -> Any:
         """Proxy attribute access to the underlying response object.
@@ -283,8 +236,22 @@ class _AgentStreamOutputMixin:
             self._netra_output = output if output else ""
         if self._content_chunks:
             output = "".join(self._content_chunks)
-            set_content_attribute(self._span, "output", output)
+            if should_send_prompts():
+                self._span.set_attribute("output", output)
             self._netra_output = output
+
+
+def _merge_streamed_tool_calls(tool_calls: List[Any]) -> List[Any]:
+    """Join streamed OpenAI-style tool-call fragments, which carry an ``index``, into whole calls.
+
+    Providers that stream whole calls carry no ``index``; their calls are returned as they are.
+    """
+    fragments = [model_as_dict(call) for call in tool_calls]
+    if not all(fragment.get("index") is not None for fragment in fragments):
+        return tool_calls
+    message: Dict[str, Any] = {}
+    merge_tool_call_deltas(message, fragments)
+    return ordered_tool_calls(message["tool_calls"])
 
 
 class _LlmStreamOutputMixin:
@@ -303,30 +270,33 @@ class _LlmStreamOutputMixin:
         """
         output_str = None
         self._netra_output = ""
+        entries: List[Dict[str, Any]] = []
         if self._content_chunks:
             content = "".join(self._content_chunks)
-            output_str = json.dumps([{"role": "assistant", "content": content}])
+            entries.append({"role": "assistant", "content": content})
             self._netra_output = content
-        elif self._tool_calls:
+        # A reply can stream text and tool calls together, so the calls are recorded after the text.
+        if self._tool_calls:
             try:
-                tc_serialized = serialize_value(self._tool_calls, clean=True)
+                tc_serialized = serialize_value(_merge_streamed_tool_calls(self._tool_calls), clean=True)
                 if tc_serialized:
                     try:
-                        tc_data = json.loads(tc_serialized)
+                        entries.extend(tool_call_entries(json.loads(tc_serialized)))
                     except (json.JSONDecodeError, ValueError):
-                        tc_data = tc_serialized
-                    output_str = json.dumps([{"role": "assistant", "tool_calls": tc_data}])
-                    self._netra_output = tc_serialized
+                        entries.append({"role": "assistant", "content": tc_serialized})
+                    if not self._content_chunks:
+                        self._netra_output = tc_serialized
             except Exception as e:
                 logger.debug(
                     "netra.instrumentation.libraries.agno: failed to serialize tool_calls for LLM output: %s", e
                 )
+        if entries:
+            output_str = build_messages(entries)
         elif self._last_response is not None:
             output_str = format_response_as_output(self._last_response)
             self._netra_output = output_str if output_str else ""
-        if output_str:
-            set_content_attribute(self._span, "output", output_str)
-            set_llm_completion_attributes(self._span, output_str)
+        if output_str and should_send_prompts():
+            self._span.set_attribute("output", output_str)
         record_span_timing(self._span, LLM_RESPONSE_DURATION)
 
 
@@ -378,7 +348,6 @@ class SpanStreamingWrapper(_AgentStreamOutputMixin, _BaseStreamWrapper):
         Raises:
             StopIteration: When the stream is exhausted.
         """
-        token = self._attach_span()
         try:
             event = next(self._response)
             self._last_response = event
@@ -396,8 +365,6 @@ class SpanStreamingWrapper(_AgentStreamOutputMixin, _BaseStreamWrapper):
         except Exception as e:
             self._finalize(error=e)
             raise
-        finally:
-            self._detach_span(token)
 
 
 class AsyncSpanStreamingWrapper(_AgentStreamOutputMixin, _BaseStreamWrapper):
@@ -448,7 +415,6 @@ class AsyncSpanStreamingWrapper(_AgentStreamOutputMixin, _BaseStreamWrapper):
         Raises:
             StopAsyncIteration: When the stream is exhausted.
         """
-        token = self._attach_span()
         try:
             event = await self._response.__anext__()
             self._last_response = event
@@ -466,8 +432,6 @@ class AsyncSpanStreamingWrapper(_AgentStreamOutputMixin, _BaseStreamWrapper):
         except Exception as e:
             self._finalize(error=e)
             raise
-        finally:
-            self._detach_span(token)
 
 
 class LlmSpanStreamingWrapper(_LlmStreamOutputMixin, _BaseStreamWrapper):
@@ -490,7 +454,6 @@ class LlmSpanStreamingWrapper(_LlmStreamOutputMixin, _BaseStreamWrapper):
         Raises:
             StopIteration: When the stream is exhausted.
         """
-        token = self._attach_span()
         try:
             chunk = next(self._response)
             self._last_response = chunk
@@ -521,8 +484,6 @@ class LlmSpanStreamingWrapper(_LlmStreamOutputMixin, _BaseStreamWrapper):
         except Exception as e:
             self._finalize(error=e)
             raise
-        finally:
-            self._detach_span(token)
 
 
 class AsyncLlmSpanStreamingWrapper(_LlmStreamOutputMixin, _BaseStreamWrapper):
@@ -545,7 +506,6 @@ class AsyncLlmSpanStreamingWrapper(_LlmStreamOutputMixin, _BaseStreamWrapper):
         Raises:
             StopAsyncIteration: When the stream is exhausted.
         """
-        token = self._attach_span()
         try:
             chunk = await self._response.__anext__()
             self._last_response = chunk
@@ -578,8 +538,6 @@ class AsyncLlmSpanStreamingWrapper(_LlmStreamOutputMixin, _BaseStreamWrapper):
         except Exception as e:
             self._finalize(error=e)
             raise
-        finally:
-            self._detach_span(token)
 
 
 def _sync_non_stream(
@@ -690,10 +648,7 @@ def _sync_stream_start(
             )
         raise
 
-    # Do not leave the span attached while the caller holds the stream; the
-    # wrapper re-attaches it around each pull.
-    _detach_quietly(ctx_token)
-    return SpanStreamingWrapper(span=span, response=response)
+    return SpanStreamingWrapper(span=span, response=response, ctx_token=ctx_token)
 
 
 async def _async_non_stream(
@@ -804,10 +759,7 @@ def _async_stream_start(
             )
         raise
 
-    # Do not leave the span attached while the caller holds the stream; the
-    # wrapper re-attaches it around each pull.
-    _detach_quietly(ctx_token)
-    return AsyncSpanStreamingWrapper(span=span, response=response)
+    return AsyncSpanStreamingWrapper(span=span, response=response, ctx_token=ctx_token)
 
 
 def _make_run_wrapper(span_prefix: str, entity_type: str, is_async: bool = False) -> Callable[..., Any]:
@@ -880,10 +832,12 @@ def _set_tool_span_attrs(
         logger.warning(
             "netra.instrumentation.libraries.agno: failed to set request attributes for %s: %s", tool_name, e
         )
+    if not should_send_prompts():
+        return
     try:
         arguments = get_tool_arguments(instance, kwargs)
         if arguments:
-            set_content_attribute(span, "input", arguments)
+            span.set_attribute("input", arguments)
     except Exception as e:
         logger.warning("netra.instrumentation.libraries.agno: failed to set tool arguments for %s: %s", tool_name, e)
 
@@ -917,8 +871,8 @@ def tool_execute_wrapper(tracer: Tracer) -> Callable[..., Any]:
         try:
             response = wrapped(*args, **kwargs)
             try:
-                if response is not None:
-                    set_content_attribute(span, "output", serialize_value(response, clean=True))
+                if response is not None and should_send_prompts():
+                    span.set_attribute("output", serialize_value(response, clean=True))
                 span.set_status(Status(StatusCode.OK))
             except Exception as e:
                 logger.warning(
@@ -974,8 +928,8 @@ def tool_aexecute_wrapper(tracer: Tracer) -> Callable[..., Awaitable[Any]]:
         try:
             response = await wrapped(*args, **kwargs)
             try:
-                if response is not None:
-                    set_content_attribute(span, "output", serialize_value(response, clean=True))
+                if response is not None and should_send_prompts():
+                    span.set_attribute("output", serialize_value(response, clean=True))
                 span.set_status(Status(StatusCode.OK))
             except Exception as e:
                 logger.warning(
@@ -1084,8 +1038,8 @@ def _vectordb_search_attrs(span: Span, instance: Any, args: Tuple[Any, ...], _kw
     """
     _set_common_span_attributes(span, "vectordb")
     span.set_attributes(extract_vectordb_attributes(instance, "search"))
-    if args:
-        set_content_attribute(span, "input", str(args[0]))
+    if args and should_send_prompts():
+        span.set_attribute("input", str(args[0]))
 
 
 def _vectordb_upsert_attrs(span: Span, instance: Any, _args: Tuple[Any, ...], _kwargs: Dict[str, Any]) -> None:
@@ -1138,8 +1092,8 @@ def _knowledge_search_attrs(span: Span, instance: Any, args: Tuple[Any, ...], _k
     """
     _set_common_span_attributes(span, "knowledge")
     span.set_attributes(extract_knowledge_attributes(instance))
-    if args:
-        set_content_attribute(span, "input", str(args[0]))
+    if args and should_send_prompts():
+        span.set_attribute("input", str(args[0]))
 
 
 vectordb_search_wrapper = _make_simple_sync_wrapper(
@@ -1226,11 +1180,10 @@ def _setup_llm_span_with_input(
     except Exception as e:
         logger.error("netra.instrumentation.libraries.agno: failed to attach LLM span context: %s", e)
 
-    if messages:
+    if messages and should_send_prompts():
         input_str = format_messages_as_input(messages)
         if input_str:
-            set_content_attribute(span, "input", input_str)
-        set_llm_prompt_attributes(span, messages)
+            span.set_attribute("input", input_str)
 
     return span, ctx_token
 
@@ -1264,9 +1217,8 @@ def model_response_capture_wrapper(tracer: Tracer) -> Callable[..., Any]:
                 output_str = format_response_as_output(assistant_message)
                 if not output_str and response is not None:
                     output_str = format_response_as_output(response)
-                if output_str:
-                    set_content_attribute(span, "output", output_str)
-                    set_llm_completion_attributes(span, output_str)
+                if output_str and should_send_prompts():
+                    span.set_attribute("output", output_str)
                 record_span_timing(span, LLM_RESPONSE_DURATION, end_time)
                 record_span_timing(span, TIME_TO_FIRST_TOKEN, end_time, record_event_timestamp=True)
                 record_span_timing(span, RELATIVE_TIME_TO_FIRST_TOKEN, end_time, use_root_span=True)
@@ -1328,8 +1280,7 @@ def model_response_stream_capture_wrapper(tracer: Tracer) -> Callable[..., Any]:
                 )
             raise
 
-        _detach_quietly(ctx_token)
-        return LlmSpanStreamingWrapper(span=span, response=response)
+        return LlmSpanStreamingWrapper(span=span, response=response, ctx_token=ctx_token)
 
     return wrapper
 
@@ -1363,9 +1314,8 @@ def model_aresponse_capture_wrapper(tracer: Tracer) -> Callable[..., Any]:
                 output_str = format_response_as_output(assistant_message)
                 if not output_str and response is not None:
                     output_str = format_response_as_output(response)
-                if output_str:
-                    set_content_attribute(span, "output", output_str)
-                    set_llm_completion_attributes(span, output_str)
+                if output_str and should_send_prompts():
+                    span.set_attribute("output", output_str)
                 record_span_timing(span, LLM_RESPONSE_DURATION, end_time)
                 record_span_timing(span, TIME_TO_FIRST_TOKEN, end_time, record_event_timestamp=True)
                 record_span_timing(span, RELATIVE_TIME_TO_FIRST_TOKEN, end_time, use_root_span=True)
@@ -1433,8 +1383,7 @@ def model_aresponse_stream_capture_wrapper(tracer: Tracer) -> Callable[..., Any]
                 )
             raise
 
-        _detach_quietly(ctx_token)
-        return AsyncLlmSpanStreamingWrapper(span=span, response=response)
+        return AsyncLlmSpanStreamingWrapper(span=span, response=response, ctx_token=ctx_token)
 
     return wrapper
 
@@ -1509,8 +1458,10 @@ class AgentOSTracingMiddleware:
 
         body = b"".join(body_parts)
         is_streaming = False
+        capture_content = should_send_prompts()
         try:
-            set_agentos_request_input(span, scope, body)
+            if capture_content:
+                set_agentos_request_input(span, scope, body)
         except Exception as e:
             logger.warning("netra.instrumentation.libraries.agno: failed to set AgentOS request input: %s", e)
         payload: Optional[Dict[str, Any]] = None
@@ -1531,7 +1482,7 @@ class AgentOSTracingMiddleware:
                 if (stream := payload.get("stream")) is not None:
                     is_streaming = bool(stream)
                     span.set_attribute(ATTR_AGENTOS_STREAM, is_streaming)
-                if (context := payload.get("context")) and should_capture_content():
+                if (context := payload.get("context")) and capture_content:
                     span.set_attribute(
                         "gen_ai.agno.agentos.context",
                         json.dumps(context) if not isinstance(context, str) else context,
@@ -1551,7 +1502,7 @@ class AgentOSTracingMiddleware:
                 response_headers[0] = list(message.get("headers", []))
             elif message.get("type") == "http.response.body":
                 chunk = message.get("body", b"")
-                if chunk and not is_streaming:
+                if chunk and capture_content and not is_streaming:
                     response_body_parts.append(chunk)
             await send(message)
 
@@ -1575,11 +1526,11 @@ class AgentOSTracingMiddleware:
                 if response_status:
                     status_code = response_status[0]
                     span.set_attribute(ATTR_HTTP_STATUS_CODE, status_code)
-                    if not is_streaming:
+                    if capture_content and not is_streaming:
                         set_agentos_response_output(
                             span, status_code, response_headers[0], b"".join(response_body_parts)
                         )
-                    else:
+                    elif capture_content:
                         span.set_attribute(
                             "output",
                             json.dumps(

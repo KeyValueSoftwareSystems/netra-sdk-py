@@ -1,6 +1,7 @@
 import threading
 from typing import Any, Dict, FrozenSet, Optional, Set
 
+import requests  # type: ignore[import-untyped, unused-ignore]
 from opentelemetry import trace
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 from opentelemetry.sdk import trace as sdk_trace
@@ -77,6 +78,16 @@ class Tracer:
         if isinstance(current_provider, sdk_trace.TracerProvider):
             provider = current_provider
             logger.info("Reusing existing TracerProvider. Possible loss of Resource attributes")
+            if not getattr(self.cfg, "trace_content", True):
+                # Processors already on this provider run before Netra's, so an
+                # exporter the application registered earlier receives spans
+                # before ContentGatingSpanProcessor strips their content.
+                logger.warning(
+                    "trace_content is off but an existing TracerProvider is being reused; span "
+                    "processors registered on it before Netra.init() may export content such "
+                    "as prompts, replies, SQL and URL query strings. Initialise Netra before adding other "
+                    "exporters to keep content in-process."
+                )
         else:
             provider = TracerProvider(resource=resource)
             trace.set_tracer_provider(provider)
@@ -91,12 +102,16 @@ class Tracer:
                 logger.notice(MISSING_ENDPOINT_NOTICE)
                 exporter = ConsoleSpanExporter()
             else:
+                # Netra owns the session so TrialAwareOTLPExporter can intercept responses without
+                # reaching into OTLPSpanExporter internals (its _session is gone from OTel 1.45).
+                session = requests.Session()
                 otlp_exporter = OTLPSpanExporter(
                     endpoint=self._format_endpoint(self.cfg.otlp_endpoint),
                     headers=self.cfg.headers,
+                    session=session,
                 )
                 # Wrap with TrialAwareOTLPExporter to intercept response
-                exporter = TrialAwareOTLPExporter(otlp_exporter)
+                exporter = TrialAwareOTLPExporter(otlp_exporter, session=session)
             original_exporter = exporter
             try:
                 patterns = getattr(self.cfg, "blocked_spans", None) or []
@@ -110,6 +125,7 @@ class Tracer:
                 exporter = original_exporter
 
             from netra.processors import (
+                ContentGatingSpanProcessor,
                 InstrumentationSpanProcessor,
                 LlmTraceIdentifierSpanProcessor,
                 LocalFilteringSpanProcessor,
@@ -147,6 +163,12 @@ class Tracer:
 
             if self.cfg.enable_scrubbing:
                 provider.add_span_processor(ScrubbingSpanProcessor())  # type: ignore[no-untyped-call]
+
+            # ORDER MATTERS: ContentGatingSpanProcessor must be the last processor before
+            # the exporting one, so no processor's on_end can put content back on a
+            # span after it has been stripped.
+            if not getattr(self.cfg, "trace_content", True):
+                provider.add_span_processor(ContentGatingSpanProcessor())
 
             if self.cfg.disable_batch:
                 provider.add_span_processor(SimpleSpanProcessor(exporter))

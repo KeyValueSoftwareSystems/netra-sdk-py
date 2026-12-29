@@ -11,7 +11,7 @@ from netra.config import Config
 from netra.evaluation.api import Evaluation
 from netra.evaluation.models import ItemContext
 from netra.simulation.api import Simulation
-from netra.simulation.models import ConversationResponse, ConversationStatus, SimulationItem
+from netra.simulation.models import ConversationResponse, ConversationStatus, SimulationItem, TaskResult
 
 EXPECTED_ATTRIBUTES = {Config.TRACE_ORIGIN_KEY: Config.TRACE_ORIGIN_EVALUATION}
 
@@ -67,7 +67,10 @@ def test_simulation_root_span_tagged_with_trace_origin() -> None:
 
     with (
         patch("netra.simulation.api.SpanWrapper", _span_wrapper_mock()) as mock_sw,
-        patch("netra.simulation.api.execute_task", new=AsyncMock(return_value=("response", "sid-1"))),
+        patch(
+            "netra.simulation.api.execute_task",
+            new=AsyncMock(return_value=TaskResult(message="response", session_id="sid-1")),
+        ),
     ):
         result = asyncio.run(
             simulation._execute_conversation(

@@ -18,7 +18,9 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from netra.instrumentation.libraries.hermes_agent import NetraHermesAgentInstrumentor
+from netra.instrumentation.libraries.hermes_agent.utils import set_title_generation_response_attributes
 from netra.processors.session_span_processor import SessionSpanProcessor
+from netra.session_manager import SessionManager
 
 TURN_SPAN_NAME = "hermes-agent.turn"
 SUBAGENT_TURN_SPAN_NAME = "hermes-agent.subagent.turn"
@@ -290,6 +292,25 @@ class TestTurnSpan:
         (span,) = _spans_by_name(exporter, TURN_SPAN_NAME)
         assert not span.status.is_ok
         assert any(e.name == "exception" for e in span.events)
+
+    def test_turn_is_agent_entity_for_itself_and_children(self, hermes_env):
+        modules, exporter = hermes_env
+
+        _run_conversation(modules, FakeAgent(call_tool=True))
+
+        (turn_span,) = _spans_by_name(exporter, TURN_SPAN_NAME)
+        (tool_span,) = _spans_by_name(exporter, "my_tool")
+        assert turn_span.attributes["netra.agent.name"] == TURN_SPAN_NAME
+        assert tool_span.attributes["netra.agent.name"] == TURN_SPAN_NAME
+        assert SessionManager.get_stack_info()["agents"] == []
+
+    def test_agent_entity_popped_when_turn_raises(self, hermes_env):
+        modules, _ = hermes_env
+
+        with pytest.raises(RuntimeError):
+            _run_conversation(modules, FakeAgent(raise_error=True))
+
+        assert SessionManager.get_stack_info()["agents"] == []
 
 
 @pytest.mark.unit
@@ -704,3 +725,14 @@ class TestInstrumentorLifecycle:
             assert exporter.get_finished_spans() == ()
         finally:
             instrumentor.uninstrument()
+
+
+@pytest.mark.parametrize("trace_content, recorded", [("true", "Refund for Ana"), ("false", None)])
+def test_generated_title_follows_trace_content(monkeypatch, trace_content, recorded):
+    """The title is generated from the conversation, so it is content."""
+    monkeypatch.setenv("TRACELOOP_TRACE_CONTENT", trace_content)
+    span = TracerProvider().get_tracer("test").start_span("title")
+
+    set_title_generation_response_attributes(span, "Refund for Ana")
+
+    assert span.attributes.get("hermes.title") == recorded

@@ -1,4 +1,3 @@
-import inspect
 import time
 from typing import Any, AsyncIterator, Callable, Dict
 
@@ -9,13 +8,14 @@ from opentelemetry.trace.status import Status, StatusCode
 
 from netra.instrumentation.libraries.pydantic_ai.utils import (
     MAX_ARGS_LENGTH,
-    MAX_CONTENT_LENGTH,
+    _assistant_message,
     _handle_span_error,
     _safe_get_attribute,
     _safe_set_attribute,
     _set_assistant_response_content,
     _set_content_attribute,
     _set_timing_attributes,
+    _user_message,
     get_node_span_name,
     set_node_attributes,
     set_pydantic_request_attributes,
@@ -25,54 +25,6 @@ from netra.instrumentation.libraries.pydantic_ai.utils import (
 from netra.netra_logger import get_logger
 
 logger = get_logger(__name__)
-
-
-def _infer_agent_name(agent: Any, wrapped: Callable[..., Any], kwargs: Dict[str, Any]) -> Dict[str, Any]:
-    """Infer ``agent.name`` from the caller's variables, as pydantic-ai itself does.
-
-    pydantic-ai inspects the frame that called ``run``/``run_sync``. Behind this
-    wrapper that frame is ours, so pydantic-ai would miss the name or take it
-    from our own ``instance`` variable. We infer it from the real call site and
-    then pass ``infer_name=False`` so pydantic-ai does not retry from our frame.
-    Must be called directly from a wrapper function, whose caller is the user's
-    call site. Returns the kwargs to call ``wrapped`` with.
-    """
-    # The run wrapper is also applied to Model.request; only agents have names.
-    if not hasattr(agent, "_infer_name") or not kwargs.get("infer_name", True) or agent.name is not None:
-        return kwargs
-    _set_name_from_call_site(agent)
-    try:
-        if "infer_name" in inspect.signature(wrapped).parameters:
-            return {**kwargs, "infer_name": False}
-    except (TypeError, ValueError):
-        pass
-    return kwargs
-
-
-def _set_name_from_call_site(agent: Any) -> None:
-    # Three frames up: this helper -> _infer_agent_name -> wrapper -> caller.
-    frame = inspect.currentframe()
-    try:
-        caller = frame
-        for _ in range(3):
-            caller = caller.f_back if caller is not None else None
-        while caller is not None and "wrapt" in caller.f_code.co_filename:
-            caller = caller.f_back
-        if caller is None:
-            return
-        for name, item in caller.f_locals.items():
-            if item is agent:
-                agent.name = name
-                return
-        if caller.f_locals is not caller.f_globals:
-            for name, item in caller.f_globals.items():
-                if item is agent:
-                    agent.name = name
-                    return
-    except Exception:
-        logger.debug("pydantic_ai: failed to infer agent name", exc_info=True)
-    finally:
-        del frame
 
 
 class InstrumentedAgentRun:
@@ -124,19 +76,13 @@ class InstrumentedAgentRun:
         if not self._parent_span or not self._parent_span.is_recording():
             return
 
-        # Extract the same data that _set_end_node_attributes uses
         data = _safe_get_attribute(node, "data")
         if not data:
             return
 
-        # Get the final output and set it on parent span
         output = _safe_get_attribute(data, "output")
         if output is not None:
-            _safe_set_attribute(self._parent_span, f"{SpanAttributes.LLM_COMPLETIONS}.0.role", "assistant")
-            _set_content_attribute(
-                self._parent_span, f"{SpanAttributes.LLM_COMPLETIONS}.0.content", output, MAX_CONTENT_LENGTH
-            )
-            _safe_set_attribute(self._parent_span, f"{SpanAttributes.LLM_COMPLETIONS}.0.finish_reason", "completed")
+            _set_content_attribute(self._parent_span, "output", _assistant_message(output, "completed"))
 
     async def next(self, node: Any = None) -> Any:
         """Manual iteration with instrumentation"""
@@ -174,9 +120,6 @@ def agent_run_wrapper(tracer: Tracer) -> Callable[..., Any]:
     """Wrapper for Agent.run method."""
 
     def wrapper(wrapped: Callable, instance: Any, args: tuple, kwargs: dict) -> Any:  # type: ignore[type-arg]
-        if not should_suppress_instrumentation():
-            kwargs = _infer_agent_name(instance, wrapped, kwargs)
-
         async def async_wrapper() -> Any:
             if should_suppress_instrumentation():
                 return await wrapped(*args, **kwargs)
@@ -193,10 +136,7 @@ def agent_run_wrapper(tracer: Tracer) -> Callable[..., Any]:
                     set_pydantic_request_attributes(span, kwargs, "agent.run")
 
                     if user_prompt:
-                        _safe_set_attribute(span, f"{SpanAttributes.LLM_PROMPTS}.0.role", "user")
-                        _set_content_attribute(
-                            span, f"{SpanAttributes.LLM_PROMPTS}.0.content", user_prompt, MAX_CONTENT_LENGTH
-                        )
+                        _set_content_attribute(span, "input", _user_message(user_prompt))
 
                     # Execute the original async method
                     start_time = time.time()
@@ -212,10 +152,8 @@ def agent_run_wrapper(tracer: Tracer) -> Callable[..., Any]:
 
                     span.set_status(Status(StatusCode.OK))
 
-                    # Node spans come from the Agent.iter wrapper, which run() calls
-                    # internally; return the real result so callers get the type
-                    # pydantic-ai documents.
-                    return result
+                    # Return instrumented AgentRun that will capture child nodes
+                    return InstrumentedAgentRun(result, tracer, "pydantic_ai.agent.run", span)
 
                 except Exception as e:
                     _handle_span_error(span, e)
@@ -233,8 +171,6 @@ def agent_run_sync_wrapper(tracer: Tracer) -> Callable[..., Any]:
         if should_suppress_instrumentation():
             return wrapped(*args, **kwargs)
 
-        kwargs = _infer_agent_name(instance, wrapped, kwargs)
-
         # Extract key parameters
         user_prompt = args[0] if args else kwargs.get("user_prompt", "")
 
@@ -248,18 +184,28 @@ def agent_run_sync_wrapper(tracer: Tracer) -> Callable[..., Any]:
                 set_pydantic_request_attributes(span, kwargs, "agent.run_sync")
 
                 if user_prompt:
-                    _safe_set_attribute(span, f"{SpanAttributes.LLM_PROMPTS}.0.role", "user")
-                    _set_content_attribute(
-                        span, f"{SpanAttributes.LLM_PROMPTS}.0.content", user_prompt, MAX_CONTENT_LENGTH
-                    )
+                    _set_content_attribute(span, "input", _user_message(user_prompt))
 
                 start_time = time.time()
 
-                # Delegate to the real run_sync. It owns event-loop handling,
-                # nested-run detection and agent-name inference; it calls
-                # Agent.run (and so Agent.iter), whose wrappers emit the child
-                # run and node spans under this one.
-                result = wrapped(*args, **kwargs)
+                # Use iter method to capture all nodes, then get final result
+                import asyncio
+
+                async def _run_with_instrumentation() -> Any:
+                    # Use the iter method directly without suppressing instrumentation
+                    # This will create the proper span hierarchy: run_sync -> iter -> nodes
+                    async with instance.iter(*args, **kwargs) as agent_run:
+                        async for node in agent_run:
+                            pass  # Just iterate through to capture all nodes
+                        return agent_run.result
+
+                # Run the async instrumentation in sync context
+                loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
+                try:
+                    result = loop.run_until_complete(_run_with_instrumentation())
+                finally:
+                    loop.close()
 
                 end_time = time.time()
 
@@ -309,10 +255,7 @@ class InstrumentedAgentRunContext:
         set_pydantic_request_attributes(self._span, self._kwargs, "agent.iter")
 
         if self._user_prompt:
-            _safe_set_attribute(self._span, f"{SpanAttributes.LLM_PROMPTS}.0.role", "user")
-            _set_content_attribute(
-                self._span, f"{SpanAttributes.LLM_PROMPTS}.0.content", self._user_prompt, MAX_CONTENT_LENGTH
-            )
+            _set_content_attribute(self._span, "input", _user_message(self._user_prompt))
 
         return InstrumentedAgentRun(result, self._tracer, "pydantic_ai.agent.iter", self._span)  # type: ignore[return-value]
 
@@ -322,7 +265,6 @@ class InstrumentedAgentRunContext:
             result = await self._agent_run.__aexit__(exc_type, exc_val, exc_tb)
 
             if exc_type is None:
-                _safe_set_attribute(self._span, f"{SpanAttributes.LLM_COMPLETIONS}.0.finish_reason", "streaming")
                 self._span.set_status(Status(StatusCode.OK))
             else:
                 _handle_span_error(self._span, exc_val)
@@ -430,21 +372,13 @@ class InstrumentedAgentRunFromStream:
         if output is None:
             return
 
-        # Set assistant content on current iter span
-        if current_span and current_span.is_recording():
-            _safe_set_attribute(current_span, f"{SpanAttributes.LLM_COMPLETIONS}.0.role", "assistant")
-            _set_content_attribute(
-                current_span, f"{SpanAttributes.LLM_COMPLETIONS}.0.content", output, MAX_CONTENT_LENGTH
-            )
-            _safe_set_attribute(current_span, f"{SpanAttributes.LLM_COMPLETIONS}.0.finish_reason", "completed")
+        output_json = _assistant_message(output, "completed")
 
-        # Set assistant content on parent run_stream span
+        if current_span and current_span.is_recording():
+            _set_content_attribute(current_span, "output", output_json)
+
         if self._parent_span and self._parent_span.is_recording():
-            _safe_set_attribute(self._parent_span, f"{SpanAttributes.LLM_COMPLETIONS}.0.role", "assistant")
-            _set_content_attribute(
-                self._parent_span, f"{SpanAttributes.LLM_COMPLETIONS}.0.content", output, MAX_CONTENT_LENGTH
-            )
-            _safe_set_attribute(self._parent_span, f"{SpanAttributes.LLM_COMPLETIONS}.0.finish_reason", "completed")
+            _set_content_attribute(self._parent_span, "output", output_json)
 
     def __getattr__(self, name: str) -> Any:
         """Delegate other attributes to the wrapped AgentRun"""
@@ -540,21 +474,13 @@ class InstrumentedStreamedRunResultIterable:
         if output is None:
             return
 
-        # Set assistant content on current iter span
-        if current_span and current_span.is_recording():
-            _safe_set_attribute(current_span, f"{SpanAttributes.LLM_COMPLETIONS}.0.role", "assistant")
-            _set_content_attribute(
-                current_span, f"{SpanAttributes.LLM_COMPLETIONS}.0.content", output, MAX_CONTENT_LENGTH
-            )
-            _safe_set_attribute(current_span, f"{SpanAttributes.LLM_COMPLETIONS}.0.finish_reason", "completed")
+        output_json = _assistant_message(output, "completed")
 
-        # Set assistant content on parent run_stream span
+        if current_span and current_span.is_recording():
+            _set_content_attribute(current_span, "output", output_json)
+
         if self._parent_span and self._parent_span.is_recording():
-            _safe_set_attribute(self._parent_span, f"{SpanAttributes.LLM_COMPLETIONS}.0.role", "assistant")
-            _set_content_attribute(
-                self._parent_span, f"{SpanAttributes.LLM_COMPLETIONS}.0.content", output, MAX_CONTENT_LENGTH
-            )
-            _safe_set_attribute(self._parent_span, f"{SpanAttributes.LLM_COMPLETIONS}.0.finish_reason", "completed")
+            _set_content_attribute(self._parent_span, "output", output_json)
 
     def __getattr__(self, name) -> Any:  # type: ignore[no-untyped-def]
         """Delegate other attributes to the wrapped StreamedRunResult"""
@@ -607,14 +533,9 @@ class InstrumentedStreamedRunResult:
         if not data:
             return
 
-        # Get the final output and set it on parent span
         output = _safe_get_attribute(data, "output")
         if output is not None:
-            _safe_set_attribute(self._parent_span, f"{SpanAttributes.LLM_COMPLETIONS}.0.role", "assistant")
-            _set_content_attribute(
-                self._parent_span, f"{SpanAttributes.LLM_COMPLETIONS}.0.content", output, MAX_CONTENT_LENGTH
-            )
-            _safe_set_attribute(self._parent_span, f"{SpanAttributes.LLM_COMPLETIONS}.0.finish_reason", "completed")
+            _set_content_attribute(self._parent_span, "output", _assistant_message(output, "completed"))
 
     def _finalize_parent_span(self) -> None:
         """Finalize parent span when streaming is complete"""
@@ -664,8 +585,7 @@ def agent_run_stream_wrapper(tracer: Tracer) -> Callable:  # type: ignore[type-a
             set_pydantic_request_attributes(span, kwargs, "agent.run_stream")
 
             if user_prompt:
-                _safe_set_attribute(span, f"{SpanAttributes.LLM_PROMPTS}.0.role", "user")
-                _set_content_attribute(span, f"{SpanAttributes.LLM_PROMPTS}.0.content", user_prompt, MAX_CONTENT_LENGTH)
+                _set_content_attribute(span, "input", _user_message(user_prompt))
 
             # Execute the original method to get the async context manager
             start_time = time.time()

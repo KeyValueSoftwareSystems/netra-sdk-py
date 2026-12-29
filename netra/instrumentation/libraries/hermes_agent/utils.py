@@ -6,8 +6,8 @@ from opentelemetry.trace import Span
 from opentelemetry.trace.status import Status, StatusCode
 
 from netra.config import Config
-from netra.instrumentation.span_utils import _safe_set_attribute
-from netra.instrumentation.span_utils import should_capture_content as should_send_prompts
+from netra.instrumentation.message_builder import build_messages
+from netra.instrumentation.span_utils import _safe_set_attribute, should_send_prompts
 from netra.netra_logger import get_logger
 from netra.span_wrapper import SpanType
 
@@ -73,17 +73,8 @@ def _serialize(value: Any) -> str:
 
 
 def _build_message_array(role: str, content: str) -> str:
-    """
-    Build a JSON-serialized message array for span input/output attributes.
-
-    Args:
-        role (str): The conversation role (e.g. "user", "assistant", "tool").
-        content (str): The message content to include.
-
-    Returns:
-        str: A JSON string of the form ``[{"role": role, "content": content}]``.
-    """
-    return json.dumps([{"role": role, "content": content}])
+    """Build a JSON-serialized message array for span input/output attributes."""
+    return build_messages([{"role": role, "content": content}])
 
 
 def set_turn_request_attributes(
@@ -303,6 +294,7 @@ def set_approval_request_attributes(
         pattern_key (Optional[str]): Allowlist/session key the decision is
                                      stored under.
         description (Optional[str]): Human-facing reason shown in the prompt.
+                                     Recorded only when content tracing is enabled.
         display_target (Any): The command string or synthetic tool label the
                               approval is gating. Recorded only when content
                               tracing is enabled — it can contain command
@@ -313,8 +305,10 @@ def set_approval_request_attributes(
     """
     _safe_set_attribute(span, NETRA_SPAN_TYPE_ATTR, SpanType.SPAN.value)
     _safe_set_attribute(span, ATTR_APPROVAL_PATTERN_KEY, pattern_key)
+    if not should_send_prompts():
+        return
     _safe_set_attribute(span, ATTR_APPROVAL_DESCRIPTION, description)
-    if should_send_prompts() and display_target is not None:
+    if display_target is not None:
         _safe_set_attribute(span, "input", _build_message_array("user", _serialize(display_target)), MAX_CONTENT_LENGTH)
 
 
@@ -348,5 +342,5 @@ def set_title_generation_response_attributes(span: Span, result: Any) -> None:
         span (Span): The title generation span to write attributes to.
         result (Any): The dict returned by ``generate_title``.
     """
-    if result:
+    if result and should_send_prompts():
         span.set_attribute("hermes.title", _serialize(result))

@@ -4,6 +4,102 @@ All notable changes to this project will be documented in this file.
 
 The format is based on Keep a Changelog and this project adheres to Semantic Versioning.
 
+## [Unreleased]
+
+### Added
+
+- **Keep each job's session, user and tenant ids separate in background workers** - Ids set with `set_session_id`, `set_user_id` and `set_tenant_id` stay on the thread or asyncio task, so a worker could record a job under the previous job's user or tenant. `Netra.session_scope(session_id=..., user_id=..., tenant_id=...)` applies ids to a `with` block and restores the previous ones on exit; `None` keeps the outer id and `""` removes it for the block. `Netra.clear_session_context()` removes all three. The `set_*` methods are unchanged.
+
+  ```python
+  with Netra.session_scope(user_id=job.user_id, tenant_id=job.tenant_id):
+      handle(job)
+  ```
+
+### Removed
+
+- **Breaking: indexed `gen_ai.prompt.N.*` / `gen_ai.completion.N.*` attributes** - Each span carries its conversation only as JSON arrays of `{role, content}` messages in `input` and `output`. The indexed attributes are no longer exported, including ones written by third-party instrumentations (they are folded into `input` / `output`). Evaluator mappings and dashboards that read them must read the span's `input` / `output` instead, for example `metadata."gen_ai.completion.0.content"` becomes `output[0].content` and `metadata."gen_ai.prompt.1.content"` becomes `input[1].content`. Requires a Netra platform release that reads span `input`/`output`.
+
+### Changed
+
+- **Long conversations stay valid JSON** - When `input`/`output` exceed `NETRA_ATTRIBUTE_MAX_LEN`, long contents are shortened and marked `__truncated__`. When that isn't enough, the oldest messages are dropped.
+- **One shape for tool calls** - A tool call is recorded as an assistant entry whose `content` is `{"name", "arguments"}`, and a tool result as a `tool` entry; both carry the call id as `tool_call_id` when there is one. Exceptions: Cohere records no tool-call entries, only the response text; Pydantic AI records tool calls only in its own `pydantic_ai.*` attributes, not in `input`/`output`; Agno tool results have no `tool_call_id`.
+
+### Fixed
+
+- **Speech responses recorded as output** - Cartesia, ElevenLabs and Deepgram responses and transcripts are written to `output`.
+- **SDK object content kept** - Message content such as Mistral or Cohere chunk lists is serialised as JSON instead of being dropped. Base64 images and files inside Mistral chunks are recorded as `[image]` / `[file]`.
+- **Content tracing off keeps private content out of every span** - With `trace_content=False` or `NETRA_TRACE_CONTENT=false`, the OpenAI, LiteLLM, Groq, Cerebras, Google GenAI, DSPy, Google ADK, Agno, Claude Agent SDK, Pydantic AI, Cartesia, ElevenLabs, Deepgram, LiveKit, Honcho and Hermes Agent instrumentations no longer record messages, prompts, replies, tool-call arguments and results, transcripts or instructions. `@workflow`/`@agent`/`@task`/`@span` spans no longer record function inputs and outputs, HTTP client/server spans no longer record bodies, and values passed to `set_input`, `set_output`, `add_conversation` and `set_prompt` are not sent. A filter removes the known content attributes from every span just before export, including spans that Google ADK, Haystack, the Mistral client, Pydantic AI, LiteLLM, LangSmith, LlamaIndex, Chroma, Transformers and CrewAI write with their own OpenTelemetry code. Model, usage, ids, finish reasons, tool names, timings and status codes are still recorded, and so are error messages, stack traces, custom attributes, custom events, tool definitions and stop sequences. The README lists what is and isn't recorded. **If you already have the setting off, upgrading also stops these from being recorded:** SQL text and parameters (`db.statement`, `db.query.text`), URL query strings (the rest of the URL is kept), LiveKit call audio, the documents, metadata, vectors and filters of vector database calls (result ids, distances and scores are kept), Redis search queries and results, the words matched by Bedrock guardrails, command-line arguments (Click), DSPy call headers, and CrewAI goals, backstories, LLM settings, task descriptions and results. CrewAI task spans, which are named after the task description, are named `crewai.task`, so `blocked_spans` patterns on the description stop matching. With the setting on, which is the default, nothing changes.
+- **Streamed tool-call replies recorded** - Groq, LiteLLM and Cerebras streams that reply only with tool calls now record one tool-call entry per call in `output`, with its `tool_call_id` and the choice's `finish_reason`; before, `output` was empty.
+- **List content recorded as JSON** - Message content made of parts (text, images, files, audio) is recorded as JSON text instead of Python text for OpenAI (Chat Completions and Responses), LiteLLM, Groq, Cerebras, Google GenAI, Pydantic AI, DSPy and Agno, as Mistral already was. Cohere content-part lists, which were recorded as nested JSON, become JSON text the same way. Base64 images and files inside it become `[image]` / `[file]`, inline `input_audio` data becomes `[audio]` and remote URLs are kept, so a large image no longer pushes the text out of the length limit. Tool results get the same treatment. Plain string content is unchanged.
+- **Tool calls kept next to text** - An Agno reply that has text and tool calls ("Let me check the weather" plus a call) records both, in input, output and streams; before, the tool calls were dropped.
+- **Gemini function calls recorded** - `google-genai` function calls and function results are recorded as tool-call and tool-result entries in `input` and `output`, streams included; before, a reply that was only a function call left `output` empty. A call without `args` is recorded with `{}`.
+- **Mistral tool calls recorded** - Mistral tool calls are recorded in `input`, `output` and streams, and whole calls that a stream sends at the same index stay separate.
+- **Responses API output items passed back as input** - Items from `response.output` added to the next request's `input` (`input_list += response.output`) are recorded, so a tool result keeps its tool call.
+- **Finish reason recorded on the span** - OpenAI, LiteLLM, Groq, Cerebras and Mistral chat replies record the first choice's finish reason as `llm.response.finish_reason` and `gen_ai.response.finish_reason`, as the JS SDK does, also when content tracing is off or the reply is empty (`length`, `content_filter`).
+- **LiveKit turn registry no longer grows per call** - Ended `user_turn` spans are removed from the registry.
+- **LiveKit greeting no longer becomes the trace input** - An `agent_turn` with no user message (the agent speaking first) gets no `input`, instead of one holding only the system instructions. A turn the user spoke in still reads `[system, user]`.
+- **Mistral response objects recorded** - The response id and output are read from Mistral SDK response objects, not only from dicts.
+- **Scrubbing keeps `input`/`output` valid JSON** - Sensitive values and keys inside JSON `input`/`output` are scrubbed one by one, so the JSON stays parseable; keys inside it don't trigger key-based scrubbing. JSON nested too deep to walk is scrubbed as text, and an attribute that fails to scrub is replaced with `[SCRUBBED]` instead of leaving the whole span unscrubbed.
+- **Dataset methods return `None` on failure instead of raising** - `Netra.evaluation.create_dataset`, `add_dataset_item` and `get_dataset` return `None` and log the failure when the request fails, the SDK has no endpoint configured, or the response has no usable data; before, some of these cases raised an exception, returned an item with empty fields, or were not logged. `get_dataset` also skips items that are not objects, with a notice, instead of raising. Successful calls are unchanged.
+
+### Security
+
+- **Breaking: session identity and `netra.*` baggage sent by callers is ignored by default** - Any client could send a `baggage` header to choose the session, user, tenant or custom attributes its request was recorded under, or to hide its spans. `session_id`, `user_id`, `tenant_id`, `custom_keys` and `custom.*` from incoming headers no longer reach spans or `baggage.get_baggage()`. Trace context and other baggage are still accepted, and child processes still inherit their parent's identity.
+
+  **Services that receive identity from another service must now set `NETRA_TRUST_INBOUND_BAGGAGE=true`**, in addition to the sender listing them in `NETRA_PROPAGATE_BAGGAGE_HOSTS`. Set it only on services that untrusted clients can't reach, because it trusts every caller. It can only be set in the environment. Identity the app has already set is kept; a caller's value fills only what is missing. Custom attributes are kept or accepted as a set: if the app has already set `custom_keys` baggage, a caller's extra custom attributes aren't recorded. "Already set" includes values set at startup or left over from an earlier job, so long-running workers should set the identity for every job.
+
+  `netra.*` control keys are never sent to or accepted from another host, whatever the settings, so `block_spans_local` no longer affects downstream services.
+
+  Configure custom OpenTelemetry propagators before `Netra.init()`. If the global propagator is replaced afterwards, FastAPI requests are still filtered, but other server instrumentations may accept a caller's values.
+
+## [1.5.1] - 2026-12-11
+
+### Fixed
+
+- **LangChain tracing no longer adds empty steps to agents built with `create_agent`** - The LangChain instrumentation (from traceloop) wrapped the `before_agent`, `before_model`, `after_model` and `after_agent` hooks, and their async versions, on LangChain's base `AgentMiddleware` class. LangChain adds a graph node only for the hooks a middleware overrides, and the wrapping made every middleware look as if it overrode all of them. So each middleware got a node for every hook, even the ones it never defined. An agent with 9 middlewares grew from 6 nodes to 40, and each model round cost about 20 graph steps instead of 2. Agents hit LangGraph's recursion limit (or their own step budget) after about a tenth of the rounds they managed without tracing. Netra now removes those wrappers right after the LangChain instrumentation is applied, so a traced agent has the same graph as an untraced one. The rest of the LangChain tracing is unchanged, and hooks a middleware defines are still traced as graph nodes. The only spans that go away are the `execute_task <Middleware>.<hook>` spans for hooks a middleware never defined, which did nothing.
+
+## [1.5.0] - 2026-12-02
+
+### Added
+
+- **Dataset items have a name, and fetched items carry their name and tags** - `DatasetItem` has a new optional `name` field, which Netra shows as the test case name. `Netra.evaluation.add_dataset_item` sends it in the item's metadata as `scenarioName`, and `run_test_suite` does the same for local items (items without a dataset item ID). Items fetched from a dataset are sent by ID, so their name comes from the dataset itself. A `scenarioName` already set in `metadata` wins over `name`, and the caller's `metadata` dict is never changed. Items without a name are sent exactly as before. `Netra.evaluation.get_dataset` now also reads each item's `name` and `tags`, so `DatasetRecord` has a `name` (`None` when missing) and `tags` (an empty list when missing). Backends that do not return these fields are still supported. A name that is not a string is ignored, and so are tags that are not strings.
+
+  ```python
+  Netra.evaluation.add_dataset_item(dataset_id, DatasetItem(input="...", name="Refund flow", tags=["billing"]))
+  ```
+
+## [1.4.0] - 2026-11-27
+
+### Added
+
+- **`cost_excluded_instruments` keeps LLM cost from being counted twice** - Some applications already report the cost of an LLM call on their own span, for example in a proxy or gateway layer. If the provider's instrumentation also records usage, Netra counts the call twice. The new `Netra.init(cost_excluded_instruments=...)` parameter takes a set of `InstrumentSet` members. Spans from those instrumentations are exported without their usage attributes: `netra.usage`, every `gen_ai.usage.*` and `llm.usage.*` key, and `gen_ai.audio.duration`. So Netra records no cost or token counts for them. The model, prompts and completions are kept. `netra.usage.source` is not a usage attribute, so it is kept as well. A set containing `InstrumentSet.ALL` excludes every instrumentation. The default is `None`, which excludes nothing, so existing setups export the same spans as before. Spans created with `Netra.start_span` or the decorators are never affected, so usage set on them is still priced. **This applies only to spans from instrumentations.** A decorator or `Netra.start_span` tracer whose name happens to match an instrumentation, such as `openai` or `litellm`, keeps its usage attributes. The usage attributes are removed when the span ends, just before export. This also covers attributes passed when the span is created and the token aliases that Netra adds later. If removing them fails, the span is still exported and the error is logged in debug mode.
+
+  ```python
+  Netra.init(cost_excluded_instruments={InstrumentSet.OPENAI, InstrumentSet.LITELLM})
+  ```
+
+### Changed
+
+- **Hermes Agent turns are now agent entities** - Each `hermes-agent.turn` and `hermes-agent.subagent.turn` span now opens an agent entity named after the span, the same way an `@agent`-decorated function does. The turn span and every span started inside it, such as LLM calls and tool calls, now carry `netra.agent.name`, so Hermes runs appear in the Agents dashboard and can be selected by agent in online evals. Before, only `netra.span.type: "AGENT"` was set, and the spans had no agent name. The span is still created by the Hermes instrumentation's own tracer, so `root_instruments` and `block_instruments` apply to it as before. The agent entity is removed when the turn ends, including when it raises. **Every Hermes agent is reported under one of these two names**, so separate Hermes agents in one project are not told apart by agent name. When a Hermes turn runs inside an application's own `@agent` span, spans inside the turn take the Hermes name, so they count towards `hermes-agent.turn` in the Agents dashboard instead of the application's agent. The application's own span keeps its name, so online evals scoped to that agent still match the trace.
+
+### Fixed
+
+- **Spans from instrumentations whose scope is not named after their `InstrumentSet` value are recognised again** - Netra used to work out which instrumentation produced a span from the last segment of its instrumentation scope. Many scopes do not end with the `InstrumentSet` value. Some are named after the library's package, such as `netra.instrumentation.mistralai` for `mistral_ai`, `netra.instrumentation.cohere` for `cohere_ai` and `opentelemetry.instrumentation.llamaindex` for `llama_index`. Others come from a submodule, such as `opentelemetry.instrumentation.crewai.instrumentation` and `opentelemetry.instrumentation.mcp.instrumentation`. These spans had two problems:
+  - They got no `netra.instrumentation.name` attribute.
+  - Their root spans, and everything under them, were dropped, even when the instrumentation was in `root_instruments`. This includes Mistral, Cohere, Pydantic AI, LlamaIndex, MCP and CrewAI, which are all in the default root allow-list.
+
+  The instrumentation is now taken from the package segment of the scope. `InstrumentSet` members whose package name differs from their value say so, so these scopes resolve correctly: `AIOHTTP` (`aiohttp_client`), `CHROMA` (`chromadb`), `COHEREAI` (`cohere`), `CREW` (`crewai`), `KAFKA_PYTHON` (`kafka`), `LLAMA_INDEX` (`llamaindex`), `MISTRALAI` (`mistralai`), `PYDANTIC_AI` (`pydantic_ai_slim`), `QDRANTDB` (`qdrant`) and `WEAVIATEDB` (`weaviate`). The `netra.instrumentation.name` attribute, `root_instruments` filtering and `cost_excluded_instruments` all use this one resolution. **Root spans that were dropped before are now exported**, so these instrumentations can produce traces where they produced none, and their spans now carry `netra.instrumentation.name`.
+
+## [1.3.0] - 2026-11-24
+
+### Added
+
+- **OpenAI Decisions API instrumentation** - `client.decisions.create` is now traced, sync and async, with one `openai.decision` CLIENT span per call (`llm.request.type: "decision"`). The Decisions API has no streaming mode, so the whole call is one span. The request's `input` is recorded on the span's `input` attribute as a JSON array of `{"role", "content"}` entries: a string input becomes one user message, function and custom tool calls become `assistant` entries holding `{"name", "arguments"}`, and their outputs become `tool` entries, both carrying the `call_id` as `tool_call_id`. The `questions` are appended as the last `user` entry, so they read after the content they are about. The `answers` are recorded on `output` as one `assistant` entry whose content is the answers as a JSON array, in question order. Model, token usage and timing are recorded as for the other OpenAI APIs. Inline base64 images and files are replaced by `[image]` / `[file]` placeholders. **Both attributes always stay within the attribute length limit and stay valid JSON.** The questions may use at most half of `input`, so a long input never pushes them out. Input entries are cut to fit, and whole questions and answers are dropped from the end once the room is used up. Input, questions and answers are caller content, so nothing is recorded when content tracing is off. Only lists and tuples are read, so a one-shot iterator reaches the API intact. Recording never fails the call: an error logs a warning and leaves the attribute unset. On `openai` releases without the Decisions API, the instrumentation is skipped silently.
+
+- **Gemini Decisions API instrumentation** - `client.decisions.create` from `google-genai` is now traced, sync and async (including `with_raw_response`), with one `genai.decision` CLIENT span per call (`gen_ai.system: "Gemini"`, `llm.request.type: "decision"`). The `input` and `output` attributes use the same shape and the same size limits as the OpenAI Decisions capture. Text blocks are recorded as their text. Media blocks (image, audio, video, document) are recorded as JSON with their inline `data` replaced by a placeholder such as `[image]`, keeping `uri` and `mime_type`. Questions and answers are keyed by caller-chosen IDs, so each is recorded with its key as `id`, and answers can still be matched to their questions. The requested model is recorded as both the request and response model, without the `models/` prefix, because the response does not carry one. Token usage is recorded from `total_input_tokens`, `total_output_tokens` plus `total_thought_tokens`, `total_tokens` and `total_cached_tokens`. When the input is blocked, the block reason is recorded as the finish reason. The decisions module is wrapped from a post-import hook rather than imported at `Netra.init()`, because it takes about half a second to import. Processes that never use decisions do not pay that cost, and `google-genai` releases without it are left untouched.
+
+- **TypeSafe (Jev) instrumentation** - `InstrumentSet.TYPESAFE` traces `system_one` calls made through the `typesafe-sdk` client (`>= 0.7.0`), sync and async, including those made by libraries built on it such as `jev` and `jevlang`. The SDK sends requests with `httpx2`, which the HTTPX instrumentation does not see, so these calls had no span before. Each call gets one `typesafe.system_one` CLIENT span (`llm.request.type: "decision"`) covering the call and its retries. The span records the model the call uses (the per-call override, else the client default), the response model and token usage. The state and questions are recorded on `input`, and the answers on `output`, within the attribute length limit and only when content tracing is on. On failure the span records the exception and sets `error.type`. Releases below 0.7.0 return msgspec structs instead of pydantic models, so instrumentation is skipped for them. Enabled by default. Turn it off with `Netra.init(block_instruments={InstrumentSet.TYPESAFE})`.
+
 ## [1.2.5] - 2026-11-04
 
 ### Changed

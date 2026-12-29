@@ -82,7 +82,7 @@ class Config:
             app_name: Logical name for this service
             headers: Additional headers (W3C Correlation-Context format)
             disable_batch: Whether to disable batch span processor
-            trace_content: Whether to capture prompt/completion content
+            trace_content: Whether to capture content (prompts, replies, function I/O, HTTP bodies, SQL, audio)
             debug_mode: Whether to enable SDK logging (default: False)
             resource_attributes: Custom resource attributes dict (e.g., {'env': 'prod', 'version': '1.0.0'})
             enable_scrubbing: Whether to enable pydantic logfire scrubbing (default: False)
@@ -131,6 +131,7 @@ class Config:
         self.redact_headers = self._get_redact_headers()
 
         self.propagate_baggage_hosts = self._get_propagate_baggage_hosts()
+        self.trust_inbound_baggage = self._get_bool_config(None, "NETRA_TRUST_INBOUND_BAGGAGE", default=False)
 
         self._resolve_audio_settings()
 

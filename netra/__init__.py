@@ -1,7 +1,7 @@
 import atexit
 import threading
 from contextlib import contextmanager
-from typing import AbstractSet, Any, Dict, Iterator, List, Optional
+from typing import AbstractSet, Any, Dict, Generator, List, Optional
 
 from opentelemetry import context as context_api
 from opentelemetry import metrics as otel_metrics
@@ -82,11 +82,7 @@ class Netra:
             app_name: Name of the application
             headers: Headers to be sent to the server
             disable_batch: Whether to disable batch processing
-            trace_content: Whether to record content: prompts, completions, tool
-                arguments and results, transcripts, and HTTP request/response bodies.
-                Model, usage, ids, URLs, status and redacted headers are recorded
-                either way. Inputs and outputs of decorated functions
-                (``@workflow``, ``@task``, ...) are always recorded.
+            trace_content: Whether to trace content
             debug_mode: Whether to enable debug mode
             resource_attributes: Resource attributes to be sent to the server
             environment: Environment to be sent to the server
@@ -375,79 +371,65 @@ class Netra:
         return _get_meter(name, version)
 
     @classmethod
-    def set_session_id(cls, session_id: Optional[str]) -> None:
+    def set_session_id(cls, session_id: str) -> None:
         """
         Set session_id context attributes for all spans.
 
-        The value is sticky for the current thread (or asyncio task) until it
-        is changed or cleared. In servers and workers that reuse threads, prefer
-        :meth:`session_scope` so one request's session_id cannot leak into the next.
+        Sticky to the current thread/task; in worker loops wrap each job in
+        :meth:`session_scope` or call :meth:`clear_session_context`.
 
         Args:
-            session_id: Session identifier. ``""`` or ``None`` clears a previously set session_id.
+            session_id: Session identifier
         """
-        if session_id is None or session_id == "":
-            SessionManager.clear_session_context("session_id")
-            return
         if not isinstance(session_id, str):
             logger.notice(
                 f"netra: set_session_id: session_id must be a string, got {type(session_id)}", level=NoticeLevel.ERROR
             )
             return
-        SessionManager.set_session_context("session_id", session_id)
+        if session_id:
+            SessionManager.set_session_context("session_id", session_id)
+        else:
+            logger.notice("netra: set_session_id: Session ID must be provided for setting session_id.")
 
     @classmethod
-    def set_user_id(cls, user_id: Optional[str]) -> None:
+    def set_user_id(cls, user_id: str) -> None:
         """
         Set user_id context attributes for all spans.
 
-        The value is sticky for the current thread (or asyncio task) until it
-        is changed or cleared. In servers and workers that reuse threads, prefer
-        :meth:`session_scope` so one request's user_id cannot leak into the next.
+        Sticky to the current thread/task; in worker loops wrap each job in
+        :meth:`session_scope` or call :meth:`clear_session_context`.
 
         Args:
-            user_id: User identifier. ``""`` or ``None`` clears a previously set user_id.
+            user_id: User identifier
         """
-        if user_id is None or user_id == "":
-            SessionManager.clear_session_context("user_id")
-            return
         if not isinstance(user_id, str):
             logger.notice(f"netra: set_user_id: user_id must be a string, got {type(user_id)}", level=NoticeLevel.ERROR)
             return
-        SessionManager.set_session_context("user_id", user_id)
+        if user_id:
+            SessionManager.set_session_context("user_id", user_id)
+        else:
+            logger.notice("netra: set_user_id: User ID must be provided for setting user_id.")
 
     @classmethod
-    def set_tenant_id(cls, tenant_id: Optional[str]) -> None:
+    def set_tenant_id(cls, tenant_id: str) -> None:
         """
         Set tenant_id context attributes for all spans.
 
-        The value is sticky for the current thread (or asyncio task) until it
-        is changed or cleared. In servers and workers that reuse threads, prefer
-        :meth:`session_scope` so one request's tenant_id cannot leak into the next.
+        Sticky to the current thread/task; in worker loops wrap each job in
+        :meth:`session_scope` or call :meth:`clear_session_context`.
 
         Args:
-            tenant_id: Tenant identifier. ``""`` or ``None`` clears a previously set tenant_id.
+            tenant_id: Tenant identifier
         """
-        if tenant_id is None or tenant_id == "":
-            SessionManager.clear_session_context("tenant_id")
-            return
         if not isinstance(tenant_id, str):
             logger.notice(
                 f"netra: set_tenant_id: tenant_id must be a string, got {type(tenant_id)}", level=NoticeLevel.ERROR
             )
             return
-        SessionManager.set_session_context("tenant_id", tenant_id)
-
-    @classmethod
-    def clear_session(cls) -> None:
-        """
-        Clear the session_id, user_id and tenant_id set via the ``set_*`` methods.
-
-        Call this at the end of each request or job on a reused thread (for example
-        a gunicorn sync worker or a queue consumer loop) if you use the sticky
-        setters, or use :meth:`session_scope` instead.
-        """
-        SessionManager.clear_session_context()
+        if tenant_id:
+            SessionManager.set_session_context("tenant_id", tenant_id)
+        else:
+            logger.notice("netra: set_tenant_id: Tenant ID must be provided for setting tenant_id.")
 
     @classmethod
     @contextmanager
@@ -457,30 +439,50 @@ class Netra:
         session_id: Optional[str] = None,
         user_id: Optional[str] = None,
         tenant_id: Optional[str] = None,
-    ) -> Iterator[None]:
+    ) -> Generator[None, None, None]:
         """
-        Apply session_id / user_id / tenant_id to spans started inside the block only.
+        Scope session_id, user_id and tenant_id to a block of code.
 
-        The previous values are restored on exit, including when the block raises,
-        so ids never bleed into later requests handled by the same thread. This
-        also undoes ``set_session_id``/``set_user_id``/``set_tenant_id`` calls made
-        inside the block. Fields left as ``None`` are inherited from the enclosing
-        context; a field passed as ``""`` is cleared for the block.
+        On exit the context is restored, discarding any ids set inside the block.
+        For each field, ``None`` inherits the enclosing value and ``""`` removes it
+        for the block. A value that is not a string is reported and also removes it.
 
-        Example:
-            with Netra.session_scope(session_id=req.session, user_id=req.user, tenant_id=req.tenant):
-                handle(req)
+        Use it in a ``with`` statement. As a decorator on an async or generator
+        function it has no effect, and a ``yield`` inside the block can leak the ids
+        to the code consuming the generator.
 
         Args:
-            session_id: Session identifier for the block, if any.
-            user_id: User identifier for the block, if any.
-            tenant_id: Tenant identifier for the block, if any.
+            session_id: Session identifier for spans started in the block.
+            user_id: User identifier for spans started in the block.
+            tenant_id: Tenant identifier for spans started in the block.
 
         Yields:
-            None. The session values are active for the duration of the block.
+            None.
         """
-        with SessionManager.session_scope(session_id=session_id, user_id=user_id, tenant_id=tenant_id):
+        fields: Dict[str, str] = {}
+        for name, value in (("session_id", session_id), ("user_id", user_id), ("tenant_id", tenant_id)):
+            if value is None:
+                continue
+            if not isinstance(value, str):
+                logger.notice(
+                    f"netra: session_scope: {name} must be a string, got {type(value)}", level=NoticeLevel.ERROR
+                )
+                # The caller meant to replace the enclosing id, so don't fall back to it.
+                value = ""
+            fields[name] = value
+        with SessionManager.session_scope(**fields):
             yield
+
+    @classmethod
+    def clear_session_context(cls) -> None:
+        """
+        Remove session_id, user_id and tenant_id from the current context.
+
+        The old ids come back when an enclosing span, decorated function or
+        :meth:`session_scope` exits, so in a worker call this before the job's span
+        opens. Spans already started keep their ids.
+        """
+        SessionManager.clear_session_context()
 
     @classmethod
     def update_span_name(cls, name: str) -> None:

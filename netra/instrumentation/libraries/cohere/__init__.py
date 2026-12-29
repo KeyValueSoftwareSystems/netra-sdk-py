@@ -19,12 +19,13 @@ from opentelemetry.trace import Span, SpanKind, Tracer, get_tracer, set_span_in_
 from opentelemetry.trace.status import Status, StatusCode
 from wrapt import wrap_function_wrapper
 
-from netra.instrumentation.span_utils import should_capture_content as should_send_prompts
+from netra.content_capture import is_content_capture_enabled
+from netra.instrumentation.message_builder import build_messages, content_text
 from netra.netra_logger import get_logger
 
 logger = get_logger(__name__)
 
-_instruments = ("cohere >=4.2.7, <8",)
+_instruments = ("cohere >=4.2.7, <6",)
 
 WRAPPED_METHODS = [
     {
@@ -61,6 +62,10 @@ WRAPPED_METHODS = [
 _TRACER_NAME = "netra.instrumentation.cohere"
 
 
+def should_send_prompts() -> bool:
+    return is_content_capture_enabled()
+
+
 def _set_span_attribute(span: Span, name: str, value: Any) -> None:
     if value is not None:
         if value != "":
@@ -78,50 +83,37 @@ def _set_input_attributes(span: Span, llm_request_type: LLMRequestTypeValues, kw
     _set_span_attribute(span, SpanAttributes.LLM_PRESENCE_PENALTY, kwargs.get("presence_penalty"))
 
     if should_send_prompts():
+        entries = []
         if llm_request_type == LLMRequestTypeValues.COMPLETION:
-            _set_span_attribute(span, f"{SpanAttributes.LLM_PROMPTS}.0.role", "user")
-            _set_span_attribute(span, f"{SpanAttributes.LLM_PROMPTS}.0.content", kwargs.get("prompt"))
+            if prompt := kwargs.get("prompt"):
+                entries.append({"role": "user", "content": prompt})
         elif llm_request_type == LLMRequestTypeValues.CHAT:
             messages = kwargs.get("messages")
             if messages:
-                for index, message in enumerate(messages):
+                for message in messages:
                     if hasattr(message, "content"):
-                        _set_span_attribute(span, f"{SpanAttributes.LLM_PROMPTS}.{index}.role", "user")
-                        _set_span_attribute(span, f"{SpanAttributes.LLM_PROMPTS}.{index}.content", message.content)
+                        content = message.content
+                        entries.append({"role": "user", "content": None if content is None else content_text(content)})
                     elif isinstance(message, dict):
-                        _set_span_attribute(
-                            span, f"{SpanAttributes.LLM_PROMPTS}.{index}.role", message.get("role", "user")
-                        )
-                        _set_span_attribute(
-                            span, f"{SpanAttributes.LLM_PROMPTS}.{index}.content", message.get("content")
-                        )
-            else:
-                _set_span_attribute(span, f"{SpanAttributes.LLM_PROMPTS}.0.role", "user")
-                _set_span_attribute(span, f"{SpanAttributes.LLM_PROMPTS}.0.content", kwargs.get("message"))
+                        role = message.get("role", "user")
+                        content = message.get("content")
+                        if content is not None:
+                            entries.append({"role": role, "content": content_text(content)})
+            elif msg := kwargs.get("message"):
+                entries.append({"role": "user", "content": msg})
         elif llm_request_type == LLMRequestTypeValues.RERANK:
-            documents = kwargs.get("documents", [])
-            for index, document in enumerate(documents):
-                _set_span_attribute(span, f"{SpanAttributes.LLM_PROMPTS}.{index}.role", "system")
-                _set_span_attribute(span, f"{SpanAttributes.LLM_PROMPTS}.{index}.content", document)
+            for document in kwargs.get("documents", []):
+                entries.append({"role": "system", "content": document})
+            if query := kwargs.get("query"):
+                entries.append({"role": "user", "content": query})
 
-            _set_span_attribute(
-                span,
-                f"{SpanAttributes.LLM_PROMPTS}.{len(documents)}.role",
-                "user",
-            )
-            _set_span_attribute(
-                span,
-                f"{SpanAttributes.LLM_PROMPTS}.{len(documents)}.content",
-                kwargs.get("query"),
-            )
+        if entries:
+            span.set_attribute("input", build_messages(entries))
 
     return
 
 
 def _set_span_chat_response(span: Span, response: Any) -> None:
-    index = 0
-    prefix = f"{SpanAttributes.LLM_COMPLETIONS}.{index}"
-
     _set_span_attribute(span, GEN_AI_RESPONSE_ID, response.id)
 
     if hasattr(response, "message") and hasattr(response.message, "content"):
@@ -130,8 +122,7 @@ def _set_span_chat_response(span: Span, response: Any) -> None:
             if hasattr(content_item, "text"):
                 text_content.append(content_item.text)
         if text_content:
-            _set_span_attribute(span, f"{prefix}.content", "\n".join(text_content))
-            _set_span_attribute(span, f"{prefix}.role", "assistant")
+            span.set_attribute("output", build_messages([{"role": "assistant", "content": "\n".join(text_content)}]))
 
     if not hasattr(response, "usage") or response.usage is None:
         logger.debug("No usage information found in response")
@@ -183,28 +174,30 @@ def _set_span_generations_response(span: Span, response: Any) -> None:
     else:
         generations = response  # Cohere v4
 
-    for index, generation in enumerate(generations):
-        prefix = f"{SpanAttributes.LLM_COMPLETIONS}.{index}"
-        _set_span_attribute(span, f"{prefix}.content", generation.text)
-        _set_span_attribute(span, f"gen_ai.response.{index}.id", generation.id)
+    entries = []
+    for generation in generations:
+        if generation.text:
+            entry = {"role": "assistant", "content": generation.text}
+            if generation_id := getattr(generation, "id", None):
+                entry["id"] = generation_id
+            entries.append(entry)
+    if entries:
+        span.set_attribute("output", build_messages(entries))
 
 
 def _set_span_rerank_response(span: Span, response: Any) -> None:
     _set_span_attribute(span, GEN_AI_RESPONSE_ID, response.id)
-    for idx, doc in enumerate(response.results):
-        prefix = f"{SpanAttributes.LLM_COMPLETIONS}.{idx}"
-        _set_span_attribute(span, f"{prefix}.role", "assistant")
+    entries = []
+    for doc in response.results:
         content = f"Doc {doc.index}, Score: {doc.relevance_score}"
         if doc.document:
             if hasattr(doc.document, "text"):
                 content += f"\n{doc.document.text}"
             else:
                 content += f"\n{doc.document.get('text')}"
-        _set_span_attribute(
-            span,
-            f"{prefix}.content",
-            content,
-        )
+        entries.append({"role": "assistant", "content": content})
+    if entries:
+        span.set_attribute("output", build_messages(entries))
 
 
 @dont_throw  # type: ignore[misc]
@@ -243,31 +236,15 @@ def _llm_request_type_by_method(method_name: Optional[str]) -> LLMRequestTypeVal
 
 
 def _build_from_streaming_response(
-    span: Span, response: Iterator[Any], llm_request_type: LLMRequestTypeValues
+    span: Span, response: Iterator[Any], llm_request_type: LLMRequestTypeValues, context_token: Any
 ) -> Generator[Any, None, None]:
-    """Yield the SDK's stream events and record the accumulated response on *span*.
-
-    The span is current only while an event is being pulled from the SDK (that
-    is when its HTTP request runs), never across ``yield``: a generator runs in
-    its caller's context, so a span attached across ``yield`` would parent the
-    caller's own spans between events -- and, after an early ``break``, every
-    later span on that thread.
-    """
+    """Build response from streaming events and set span attributes."""
     response_id = None
     content_parts = []
     usage_info = None
-    iterator = iter(response)
 
     try:
-        while True:
-            token = context_api.attach(set_span_in_context(span))
-            try:
-                event = next(iterator)
-            except StopIteration:
-                break
-            finally:
-                context_api.detach(token)
-
+        for event in response:
             if hasattr(event, "type"):
                 if event.type == "message-start" and hasattr(event, "id"):
                     response_id = event.id
@@ -291,10 +268,8 @@ def _build_from_streaming_response(
             _set_span_attribute(span, GEN_AI_RESPONSE_ID, response_id)
 
         if should_send_prompts() and content_parts:
-            prefix = f"{SpanAttributes.LLM_COMPLETIONS}.0"
             full_content = "".join(content_parts)
-            _set_span_attribute(span, f"{prefix}.content", full_content)
-            _set_span_attribute(span, f"{prefix}.role", "assistant")
+            span.set_attribute("output", build_messages([{"role": "assistant", "content": full_content}]))
 
         if usage_info and hasattr(usage_info, "billed_units") and usage_info.billed_units:
             input_tokens = None
@@ -320,13 +295,8 @@ def _build_from_streaming_response(
         span.set_status(Status(StatusCode.ERROR))
         raise
     finally:
-        try:
-            # Stopping early must still release the SDK's own stream (its HTTP response).
-            close = getattr(iterator, "close", None)
-            if callable(close):
-                close()
-        finally:
-            span.end()
+        span.end()
+        context_api.detach(context_token)
 
 
 @_with_tracer_wrapper
@@ -351,26 +321,26 @@ def _wrap(tracer: Tracer, to_wrap: Dict[str, str], wrapped: Any, instance: Any, 
             },
         )
 
-        # Current only while the call is made; the stream re-attaches the span
-        # around each pull, so nothing stays attached once this returns.
-        token = context_api.attach(set_span_in_context(span))
+        ctx = set_span_in_context(span)
+        token = context_api.attach(ctx)
+
         try:
             if span.is_recording():
                 _set_input_attributes(span, llm_request_type, kwargs)
 
             response = wrapped(*args, **kwargs)
+
+            if response:
+                return _build_from_streaming_response(span, response, llm_request_type, token)
+            else:
+                span.set_status(Status(StatusCode.ERROR))
+                span.end()
+                return response
         except Exception:
             span.set_status(Status(StatusCode.ERROR))
             span.end()
-            raise
-        finally:
             context_api.detach(token)
-
-        if response:
-            return _build_from_streaming_response(span, response, llm_request_type)
-        span.set_status(Status(StatusCode.ERROR))
-        span.end()
-        return response
+            raise
     else:
         with tracer.start_as_current_span(
             name,

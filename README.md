@@ -173,7 +173,6 @@ async def async_span(data):
 - **SQLAlchemy** - SQL toolkit and Object-Relational Mapper
 - **Psycopg** - Modern PostgreSQL database adapter for Python
 - **Pymongo** - Python driver for MongoDB
-- **Elasticsearch** - Distributed, RESTful search and analytics engine
 - **Cassandra** - Distributed NoSQL database
 - **PyMSSQL** - Simple Microsoft SQL Server client
 - **MySQL Connector** - Official MySQL driver
@@ -205,16 +204,6 @@ async def async_span(data):
 - **LiteLLM** - LLM provider agnostic client
 - **OpenAI Codex** - Codex agent turns, model requests and tool calls via the `openai-codex` SDK
 
-
-### When an instrumentation can't be enabled
-
-If a library is installed in a version Netra doesn't support, or its instrumentation fails to start, Netra leaves that library untraced and emits one `RuntimeWarning`, for example:
-
-```text
-Netra: MISTRALAI instrumentation is inactive (installed version is not supported: ...); calls to this library will not be traced.
-```
-
-Your application keeps running either way. If you run with warnings turned into errors (`python -W error`, or pytest `filterwarnings = error`), the message is logged through the `netra.notice` logger instead of raised. To stop the warning for a library you don't want traced, leave it out with `Netra.init(block_instruments={InstrumentSet.MISTRALAI})`.
 
 ## 📊 Context and Event Logging
 
@@ -251,32 +240,44 @@ Netra.set_custom_event(event_name="conversion", attributes={
 })
 ```
 
-### Session context in servers and workers
+### Background workers and queue consumers
 
-`set_session_id`, `set_user_id` and `set_tenant_id` keep their value on the current thread (or asyncio task) until you change or clear it. That is fine for scripts, but servers and workers reuse threads (gunicorn/uWSGI sync workers, Celery, queue consumers), so one request's ids would end up on the next request's traces.
+Identifiers set with `set_session_id`, `set_user_id` and `set_tenant_id` apply to all subsequent spans in the current thread or asyncio task. They remain in effect until the enclosing span or decorated function exits or, if there is none, for the lifetime of the thread or task.
 
-For anything handled per request or per job, use `Netra.session_scope()`. The ids apply only inside the block, and the previous values come back when the block ends, even if it raises:
+In workers that process multiple jobs on the same thread or task, identifiers from one job can therefore be attributed to the next. A job that does not set its own identifiers is recorded under the previous job's user and tenant.
 
-```python
-def handle(request):
-    with Netra.session_scope(
-        session_id=request.session_id,
-        user_id=request.user_id,
-        tenant_id=request.tenant_id,
-    ):
-        return process(request)
-```
-
-- An id you leave out, or pass as `None`, keeps the value from outside the block (for example a tenant set once at startup).
-- An id passed as `""` is empty inside the block. Use `user_id=request.user_id or ""` for anonymous requests so they never pick up another user's id.
-- `set_session_id` / `set_user_id` / `set_tenant_id` calls made inside the block are undone when it ends.
-
-If you use the setters directly instead, clear them when each request ends:
+To isolate jobs, wrap each one in `Netra.session_scope()`. When the block exits, the context in effect before the block is restored, discarding any identifiers set within it:
 
 ```python
-Netra.set_user_id("")   # "" or None clears just that id
-Netra.clear_session()   # clears session_id, user_id and tenant_id
+Netra.clear_session_context()  # drop ids inherited from whatever started this worker
+
+while True:
+    job = queue.get()
+    with Netra.session_scope(user_id=job.user_id, tenant_id=job.tenant_id):
+        handle(job)
 ```
+
+A worker thread or asyncio task started while handling a request inherits that request's identifiers, so clear them once before the loop. This also removes a tenant set at startup; if you need it, set it again after the clear.
+
+For each argument of `session_scope()`:
+
+- `None` (or leaving it out) keeps the identifier in effect outside the block.
+- `""` removes the identifier for the block. A value that is not a string does the same and logs an error.
+
+If the job sets its own identifiers, `session_scope()` can be used without arguments as an isolation boundary:
+
+```python
+Netra.clear_session_context()
+
+while True:
+    job = queue.get()
+    with Netra.session_scope():
+        handle(job)  # may call Netra.set_user_id(...) inside
+```
+
+Use `session_scope()` in a `with` statement, not as a decorator on async or generator functions, where it has no effect. Don't `yield` from inside the block: the identifiers can leak to the code consuming the generator.
+
+Where the processing loop cannot be restructured, call `Netra.clear_session_context()` at the start of each job, before the job's span opens. If you call it inside a span, decorated function or scope, the old identifiers come back when that exits.
 
 ## 🔄 Custom Span Tracking
 
@@ -401,7 +402,7 @@ Netra.prompts.clear_cache()
 
 ### Linking prompts to traces
 
-Wrap your LLM calls in `use_prompt` to tag every span started inside the block with the prompt's identity (`netra.prompt.id`, `netra.prompt.name`, `netra.prompt.version`, `netra.prompt.label`):
+`get_prompt` tags the span that is current at the call with the prompt's identity in the `netra.prompt.identity` attribute (a JSON array with one object per prompt, each holding `id`, `version`, and, when present, `name` and `label`; a span that touches several prompts lists all of them). To tag every span started inside a block, wrap your LLM calls in `use_prompt`:
 
 ```python
 prompt = Netra.prompts.get_prompt("my-prompt", label="production")
@@ -410,6 +411,7 @@ with Netra.prompts.use_prompt(prompt):
     client.chat.completions.create(model="gpt-4o", messages=prompt["messages"])
 ```
 
+- In test runs and multi-turn simulations, the root span (`TestRun.<name>` / each turn's span) is tagged with the prompt the agent fetched or used during the task, with no wrapping needed. If several prompts are used in one task, all of them are listed.
 - Pass the value returned by `get_prompt` as-is. A failed fetch (empty result) links nothing and does not raise.
 - Spans in `threading.Thread`, `Timer` and `ThreadPoolExecutor` workers are linked while Netra's threading instrumentation is enabled (the default). With it disabled, only `asyncio` tasks inherit the prompt.
 - Requires a Netra backend that returns prompt identity from `get_prompt`; older backends link nothing.
@@ -460,34 +462,6 @@ Caching notes:
 - When `use_cache` is `True`, do not mutate the returned list or nested dicts — the same objects may be served on later cache hits.
 - The model pricing cache is cleared automatically when `Netra.shutdown()` is called.
 
-## 🔒 Data Privacy
-
-### Turning off content capture
-
-By default Netra records the content of your AI calls. Pass `trace_content=False` to `Netra.init()` (or set `NETRA_TRACE_CONTENT=false`) to keep it out of your traces:
-
-| Not recorded when `trace_content=False` | Still recorded |
-|---|---|
-| Prompts and completions | Model and provider |
-| Tool call arguments and results | Token usage |
-| Voice transcripts and LiveKit call audio | Latency and errors |
-| HTTP request and response bodies | Span names, ids, URLs and status codes |
-| | HTTP headers (with secrets redacted) |
-
-Inputs and outputs of functions you decorate with `@workflow`, `@task`, `@agent` or `@span` are always recorded, because you choose which functions to decorate. Don't decorate a function whose arguments you don't want recorded.
-
-To stop only LiveKit call audio and keep transcripts and everything else, set `NETRA_AUDIO_CAPTURE=false`.
-
-### Secrets are redacted automatically
-
-Whatever `trace_content` is set to, Netra removes credentials before spans leave your process:
-
-- **HTTP headers**: `Authorization`, `Cookie`, `Set-Cookie`, `X-API-Key`, `apikey`, and any header whose name contains `key`, `token`, `secret`, `password`, `signature` or `credential` as a word (`X-Goog-Api-Key`, `X-Session-Token`, `api_key`). Values are replaced with `[REDACTED]`. Headers such as `X-RateLimit-Remaining-Tokens` and `Idempotency-Key` are kept. To redact more headers, list them in `NETRA_REDACT_HEADERS`.
-- **URLs**: `user:password@` is removed, and query parameters such as `api_key`, `key`, `token`, `access_token`, `code`, `sig` and `signature`, plus any name containing `key`, `token` or `secret` (`subscription-key`, `auth_token`), are replaced with `REDACTED`.
-- **DSPy**: language model objects are recorded as their model name only, and arguments such as `api_key` are dropped, so provider keys passed to `dspy.LM(...)` never reach your traces.
-
-If `NETRA_API_KEY` has surrounding whitespace or a trailing newline (common with Kubernetes secrets and `.env` files), it is trimmed. A key containing other control characters is ignored with a warning, and spans are sent unauthenticated.
-
 ## 🔧 Advanced Configuration
 
 ### Environment Variables
@@ -503,11 +477,15 @@ Netra SDK can be configured using the following environment variables:
 | `NETRA_API_KEY` | API key for authentication | `None` |
 | `NETRA_HEADERS` | Additional headers in W3C Correlation-Context format | `None` |
 | `NETRA_DISABLE_BATCH` | Disable batch span processor (`true`/`false`) | `false` |
-| `NETRA_TRACE_CONTENT` | Record prompts, completions, tool calls, transcripts, call audio and HTTP bodies (`true`/`false`). See [Data Privacy](#-data-privacy) for what is kept when `false` | `true` |
-| `NETRA_AUDIO_CAPTURE` | Send LiveKit call audio to Netra (`true`/`false`). Audio is also off when `NETRA_TRACE_CONTENT` is `false` or no API key is set | `true` |
-| `NETRA_REDACT_HEADERS` | Comma-separated extra HTTP header names to redact, on top of the built-in list | `None` |
+| `NETRA_TRACE_CONTENT` | Whether to record content such as prompts, replies, function inputs and outputs, HTTP bodies, SQL and call audio (`true`/`false`). See [Turning Content Capture Off](#turning-content-capture-off) | `true` |
+| `NETRA_AUDIO_CAPTURE` | Send LiveKit call audio to Netra (`true`/`false`). `false` turns off only the audio and keeps transcripts. `true` does not bring audio back when `NETRA_TRACE_CONTENT` is `false` | `true` |
+| `NETRA_REDACT_HEADERS` | Comma-separated extra HTTP header names to redact, on top of the built-in rules. See [Secrets Are Always Redacted](#secrets-are-always-redacted) | `None` |
 | `NETRA_ENV` | Deployment environment (e.g., `prod`, `staging`, `dev`) | `local` |
 | `NETRA_RESOURCE_ATTRS` | JSON string of custom resource attributes | `{}` |
+| `NETRA_PROPAGATE_BAGGAGE_HOSTS` | Comma-separated hosts (subdomains included) that may receive session, user and tenant ids and custom attributes in the `baggage` header of outgoing requests. Other hosts get no `baggage` header at all | Empty (sent to no host) |
+| `NETRA_TRUST_INBOUND_BAGGAGE` | Accept session, user and tenant ids and custom attributes from the `baggage` header of incoming requests (`true`/`false`). Turn it on only for services that untrusted clients can't reach, because any caller can then choose these values. Values your app has already set are kept | `false` |
+
+If you use custom OpenTelemetry propagators, configure them before calling `Netra.init()`. The baggage rules above may not apply to a propagator set afterwards.
 
 #### Standard OpenTelemetry Variables
 
@@ -517,6 +495,47 @@ Netra SDK can be configured using the following environment variables:
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | URL for OTLP collector | When `NETRA_OTLP_ENDPOINT` is not set |
 | `OTEL_EXPORTER_OTLP_HEADERS` | Additional headers for OTLP exporter | When `NETRA_HEADERS` is not set |
 | `OTEL_RESOURCE_ATTRIBUTES` | Additional resource attributes | When `NETRA_RESOURCE_ATTRS` is not set |
+
+### Turning Content Capture Off
+
+Set `NETRA_TRACE_CONTENT=false` or call `Netra.init(trace_content=False)` to keep private content out of your traces:
+
+| Not recorded | Still recorded |
+|---|---|
+| Prompts, replies, instructions and transcripts, including the words matched by Bedrock guardrails | Model, token counts, cost, timings, finish reasons, ids, and the metadata your application attaches to a run (LangChain, Pydantic AI, Haystack) |
+| Inputs and outputs of decorated functions | Function, agent and tool names |
+| Tool-call arguments and results | Tool definitions and stop sequences |
+| HTTP bodies and headers inside `input` / `output` | HTTP method, status code, host and path |
+| URL query strings | The rest of the URL. Private values in the path are still sent |
+| SQL text and SQL parameters | Database system, name and operation |
+| Documents, metadata, vectors and filters in vector database calls and Redis searches | Result ids, distances, scores and counts |
+| CrewAI goals, backstories, task descriptions and results. Task spans are named `crewai.task` instead of after the description | CrewAI agent roles, crew names, settings and usage. Kickoff inputs used inside a role are still sent |
+| Command-line arguments (Click) | Command name and exit code |
+| LiveKit call audio | LiveKit timing and usage |
+| Values passed to `set_input`, `set_output`, `add_conversation`, `set_prompt` | Custom attributes and custom events, unless they use a key the SDK reserves for content, such as `input` or a key starting with `crewai.`, `weaviate.`, `db.weaviate.`, `redis.search.`, `haystack.`, `mistral_ai.`, `gcp.vertex.agent.`, `adk.experimental.` or `adk.fn.` |
+| | Error messages and stack traces. **An error that quotes user data, SQL or a full URL still sends it** |
+
+This includes spans that a library writes with its own OpenTelemetry code, such as Google ADK, Haystack, the Mistral client, Pydantic AI, LiteLLM and CrewAI's usage telemetry.
+
+On spans that Pydantic AI creates, an unknown attribute whose key has no dot is treated as content, because each release adds such keys. An attribute your code sets there through OpenTelemetry directly is kept if its key has a dot, such as `shop.order_id`. Attributes set with `Netra.set_custom_attributes` are always kept.
+
+Because CrewAI task spans are named `crewai.task` while the setting is off, `blocked_spans` patterns that match a task description no longer match.
+
+If your application registers its own span exporter on a `TracerProvider` before calling `Netra.init()`, that exporter receives spans before the content is removed.
+
+The setting covers traces and call audio, not metrics. If you turn metrics on, the Bedrock guardrail metric still includes the words a guardrail matched.
+
+### Secrets Are Always Redacted
+
+Whatever `trace_content` is set to, Netra removes credentials before spans leave your process:
+
+- **HTTP headers**: `Authorization`, `Cookie`, `Set-Cookie`, `X-API-Key` and any header whose name contains a credential word such as `key`, `token`, `secret`, `password`, `signature` or `credential` (`X-Goog-Api-Key`, `X-Session-Token`) are recorded as `[REDACTED]`. Headers such as `Idempotency-Key` and `X-RateLimit-Remaining-Tokens` are kept. To redact more headers, list them in `NETRA_REDACT_HEADERS`.
+- **URLs**: `user:password@` is removed, and the values of query parameters such as `api_key`, `key`, `token`, `access_token`, `code`, `sig` and `signature` are recorded as `REDACTED`.
+- **DSPy**: language model objects are recorded as their model name only, and arguments such as `api_key` are dropped.
+
+The rules go by name, so a secret under another name, in a request body or in a URL path is still recorded.
+
+If `NETRA_API_KEY` has surrounding whitespace or a trailing newline (common with Kubernetes secrets and `.env` files), it is trimmed. A key that contains other control characters is ignored with a message, and spans are sent unauthenticated.
 
 ### Configuration Precedence
 

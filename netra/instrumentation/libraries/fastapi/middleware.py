@@ -14,6 +14,7 @@ from opentelemetry.propagators import textmap
 from opentelemetry.trace import SpanKind, Status, StatusCode, Tracer
 from starlette.types import ASGIApp
 
+from netra.instrumentation.http.propagation import ensure_gated_propagator
 from netra.instrumentation.libraries.fastapi.utils import (
     build_request_url,
     get_default_span_details,
@@ -22,6 +23,7 @@ from netra.instrumentation.libraries.fastapi.utils import (
     set_span_output,
     should_suppress_instrumentation,
 )
+from netra.instrumentation.span_utils import should_send_prompts
 from netra.netra_logger import get_logger
 
 logger = get_logger(__name__)
@@ -194,6 +196,8 @@ class NetraFastAPIMiddleware:
             await self.app(scope, receive, send)
             return
 
+        # Re-wrap so a propagator replaced after init still filters caller baggage.
+        ensure_gated_propagator()
         ctx = extract(carrier=scope, getter=_asgi_getter)
         token = context_api.attach(ctx)
 
@@ -223,13 +227,16 @@ class NetraFastAPIMiddleware:
         response_status_code: List[int] = []
         response_headers: List[List[Tuple[bytes, bytes]]] = [[]]
         response_body_parts: List[bytes] = []
+        # Bodies are only ever used as span content; don't hold them in memory
+        # for the life of the request when trace_content is off.
+        capture_bodies = should_send_prompts()
 
         async def capture_receive() -> Any:
             """Intercept ASGI receive to accumulate request body chunks."""
             message = await receive()
             if message.get("type") == "http.request":
                 body = message.get("body", b"")
-                if body:
+                if body and capture_bodies:
                     request_body_parts.append(body)
             return message
 
@@ -240,7 +247,7 @@ class NetraFastAPIMiddleware:
                 response_headers[0] = list(message.get("headers", []))
             elif message["type"] == "http.response.body":
                 body = message.get("body", b"")
-                if body:
+                if body and capture_bodies:
                     response_body_parts.append(body)
             await send(message)
 
