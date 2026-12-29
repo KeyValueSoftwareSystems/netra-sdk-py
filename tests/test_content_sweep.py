@@ -469,6 +469,8 @@ _LIBRARY_SPANS = {
             "transcript": SECRET,
             "process.command_line": SECRET,
             "file.path": SECRET,
+            "approval_reviewer.arguments": SECRET,
+            "tool_call_judge.arguments": SECRET,
             "image_generation_settings": SECRET,
             "transcription_settings": SECRET,
             "embedding_settings": SECRET,

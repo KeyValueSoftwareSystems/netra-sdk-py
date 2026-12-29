@@ -313,6 +313,7 @@ _SCOPE_CONTENT: Dict[str, _ScopeContent] = {
             {
                 "all_messages_events",
                 "anthropic.input_transformations",
+                "approval_reviewer.arguments",  # pydantic-ai-harness, arguments of the reviewed tool call
                 "embeddings",
                 "events",
                 "file.path",
@@ -323,6 +324,7 @@ _SCOPE_CONTENT: Dict[str, _ScopeContent] = {
                 "openai.input_transformations",
                 "process.command_line",
                 "tool_arguments",
+                "tool_call_judge.arguments",  # pydantic-ai-harness
                 "tool_response",
             }
         ),
