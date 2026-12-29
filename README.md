@@ -239,6 +239,46 @@ Netra.set_custom_event(event_name="conversion", attributes={
     "value": 99.99
 })
 ```
+
+### Background workers and queue consumers
+
+Identifiers set with `set_session_id`, `set_user_id` and `set_tenant_id` apply to all subsequent spans in the current thread or asyncio task. They remain in effect until the enclosing span or decorated function exits or, if there is none, for the lifetime of the thread or task.
+
+In workers that process multiple jobs on the same thread or task, identifiers from one job can therefore be attributed to the next. A job that does not set its own identifiers is recorded under the previous job's user and tenant.
+
+To isolate jobs, wrap each one in `Netra.session_scope()`. When the block exits, the context in effect before the block is restored, discarding any identifiers set within it:
+
+```python
+Netra.clear_session_context()  # drop ids inherited from whatever started this worker
+
+while True:
+    job = queue.get()
+    with Netra.session_scope(user_id=job.user_id, tenant_id=job.tenant_id):
+        handle(job)
+```
+
+A worker thread or asyncio task started while handling a request inherits that request's identifiers, so clear them once before the loop. This also removes a tenant set at startup; if you need it, set it again after the clear.
+
+For each argument of `session_scope()`:
+
+- `None` (or leaving it out) keeps the identifier in effect outside the block.
+- `""` removes the identifier for the block. A value that is not a string does the same and logs an error.
+
+If the job sets its own identifiers, `session_scope()` can be used without arguments as an isolation boundary:
+
+```python
+Netra.clear_session_context()
+
+while True:
+    job = queue.get()
+    with Netra.session_scope():
+        handle(job)  # may call Netra.set_user_id(...) inside
+```
+
+Use `session_scope()` in a `with` statement, not as a decorator on async or generator functions, where it has no effect. Don't `yield` from inside the block: the identifiers can leak to the code consuming the generator.
+
+Where the processing loop cannot be restructured, call `Netra.clear_session_context()` at the start of each job, before the job's span opens. If you call it inside a span, decorated function or scope, the old identifiers come back when that exits.
+
 ## 🔄 Custom Span Tracking
 
 Use the custom span tracking utility to track external API calls with detailed observability:
