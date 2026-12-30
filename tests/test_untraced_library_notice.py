@@ -42,6 +42,12 @@ def fake_instrumentor(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
         _Instrumentor().uninstrument()
 
 
+@pytest.fixture(autouse=True)
+def notices_reach_caplog(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Undo ``debug_mode``, which another test file may have left on: Netra then prints its records itself."""
+    monkeypatch.setattr(logging.getLogger("netra"), "propagate", True)
+
+
 def _activate() -> None:
     run_activation(Activation("COHEREAI", lambda: apply_custom_instrumentation(InstrumentSet.COHEREAI)))
 
