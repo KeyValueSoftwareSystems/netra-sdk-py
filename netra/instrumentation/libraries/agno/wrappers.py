@@ -155,6 +155,11 @@ def _set_common_span_attributes(span: Span, entity_type: str) -> None:
     span.set_attribute(NETRA_SPAN_TYPE, _ENTITY_SPAN_TYPE_MAP.get(entity_type, SpanType.SPAN))
 
 
+def _run_error(reason: Any) -> ProviderError:
+    """Return the error for a failed run. ``reason`` may be a reply, so it is left out when content is off."""
+    return ProviderError(str(reason if reason and should_send_prompts() else "The run failed"))
+
+
 class _RunStream(BaseLLMStream):
     """Event handling for agent, team and workflow streams.
 
@@ -180,7 +185,7 @@ class _RunStream(BaseLLMStream):
         content = getattr(chunk, "content", None)
         self._self_provider_error = None
         if event_type == f"{prefix}Error":
-            self._self_provider_error = ProviderError(str(content or "The run failed"))
+            self._self_provider_error = _run_error(content)
         elif event_type == f"{prefix}Cancelled":
             self._self_provider_error = ProviderCancelled("The run was cancelled")
         if not content:
@@ -330,11 +335,8 @@ def _record_run_response(errors: List[str], span: Span, response: Any) -> None:
     status = getattr(response, "status", None)
     status = getattr(status, "value", status)
     if status == "ERROR":
-        reason: Any = None
-        if should_send_prompts():
-            # Older releases don't show the reason: their ``content`` has it, or the reply if there was one.
-            reason = errors[-1] if errors else getattr(response, "content", None)
-        raise ProviderError(str(reason or "The run failed"))
+        # Older releases don't show the reason: their ``content`` has it, or the reply if there was one.
+        raise _run_error(errors[-1] if errors else getattr(response, "content", None))
     if status == "CANCELLED":
         raise ProviderCancelled("The run was cancelled")
 

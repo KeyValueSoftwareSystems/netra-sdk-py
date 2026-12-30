@@ -685,6 +685,11 @@ class TestTransparency:
         assert stream.request_id == "r-1"
         assert not hasattr(stream, "missing")
 
+        del stream.request_id
+        assert not hasattr(stream, "request_id")
+        with pytest.raises(AttributeError):
+            del stream.request_id
+
     def test_stream_object_keeps_its_type_and_attributes(self, reader: Reader, provider: Provider) -> None:
         stream, inner = reader.open(provider.chunks())
 
@@ -697,6 +702,15 @@ class TestTransparency:
 
         assert reader.call(raw) is raw
         _assert_ok(_only_span(exporter, provider))
+
+
+@pytest.mark.parametrize("provider", [OPENAI, GROQ, CEREBRAS], ids=lambda provider: provider.name)
+@sync_and_async
+def test_first_token_of_a_raw_response_is_not_recorded(reader: Reader, provider: Provider, exporter: Any) -> None:
+    """Netra sees the headers only: the application reads the tokens itself."""
+    reader.call(SimpleNamespace(headers={}))
+
+    assert [name for name in _only_span(exporter, provider).attributes if "first_token" in name] == []
 
 
 @pytest.mark.parametrize("provider", [OPENAI], ids=lambda provider: provider.name)
@@ -899,6 +913,23 @@ class TestResponsesApi:
         span = _only_span(exporter, provider)
         _assert_cancelled(span)
         assert json.loads(span.attributes["output"]) == [RECORDED_CALL]
+
+    def test_text_of_a_finished_item_is_recorded_once(self, reader: Reader, provider: Provider, exporter: Any) -> None:
+        *events, _ = _response_events()
+        events.append({"type": "response.output_item.done", "output_index": 0, "item": _message_item("Hello")})
+        stream, _ = reader.open(events)
+        reader.read(stream, limit=len(events))
+        reader.close(stream)
+
+        assert _output_text(_only_span(exporter, provider)) == "Hello"
+
+    def test_pieces_of_a_complete_reply_are_not_kept(self, reader: Reader, provider: Provider, exporter: Any) -> None:
+        """The last event has the whole reply, and the application may keep the stream object."""
+        stream, _ = reader.open(_response_events())
+        reader.read(stream)
+
+        assert (stream._self_response_items, stream._self_response_deltas) == ({}, {})
+        assert _output_text(_only_span(exporter, provider)) == "Hello"
 
     def test_generated_image_is_not_kept(self, reader: Reader, provider: Provider, exporter: Any) -> None:
         class Image(str):

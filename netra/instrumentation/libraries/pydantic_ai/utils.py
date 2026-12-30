@@ -114,13 +114,25 @@ def _get_tokens(usage: Any, name: str, old_name: str) -> Any:
     return tokens if tokens is not None else _safe_get_attribute(usage, old_name)
 
 
+def has_tokens(usage: Any) -> bool:
+    prompt_tokens = _get_tokens(usage, "input_tokens", "request_tokens")
+    return bool(prompt_tokens or _get_tokens(usage, "output_tokens", "response_tokens"))
+
+
 def set_usage_attributes(span: Any, usage: Any) -> None:
-    """Set the token counts that Netra adds up over a trace."""
+    """Set the token counts that Netra adds up over a trace.
+
+    The prompt tokens include the cached ones, which Netra's backend prices at their own rates.
+    """
     prompt_tokens = _get_tokens(usage, "input_tokens", "request_tokens")
     completion_tokens = _get_tokens(usage, "output_tokens", "response_tokens")
     _safe_set_attribute(span, f"{SpanAttributes.LLM_USAGE_PROMPT_TOKENS}", prompt_tokens)
     _safe_set_attribute(span, f"{SpanAttributes.LLM_USAGE_COMPLETION_TOKENS}", completion_tokens)
     _safe_set_attribute(span, f"{SpanAttributes.LLM_USAGE_TOTAL_TOKENS}", _safe_get_attribute(usage, "total_tokens"))
+    cache_read_tokens = _safe_get_attribute(usage, "cache_read_tokens")
+    cache_write_tokens = _safe_get_attribute(usage, "cache_write_tokens")
+    _safe_set_attribute(span, f"{SpanAttributes.LLM_USAGE_CACHE_READ_INPUT_TOKENS}", cache_read_tokens)
+    _safe_set_attribute(span, f"{SpanAttributes.LLM_USAGE_CACHE_CREATION_INPUT_TOKENS}", cache_write_tokens)
 
 
 def reply_in_traceback(error: BaseException, run_state: Any) -> Any:

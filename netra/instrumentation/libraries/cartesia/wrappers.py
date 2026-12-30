@@ -1,10 +1,15 @@
 from functools import partial
-from typing import Any, Callable, Dict, Iterator, Literal, Optional, Tuple
+from typing import Any, Callable, ContextManager, Dict, Iterator, Literal, Optional, Tuple
 
 from opentelemetry import context as context_api
 from opentelemetry.trace import Span, SpanKind, Tracer, set_span_in_context
 from wrapt import ObjectProxy
 
+from netra.instrumentation.libraries.cartesia.tts_contexts import (
+    RESPONSE_DURATION,
+    TTS_WEBSOCKET_SPAN_NAME,
+    TtsContexts,
+)
 from netra.instrumentation.libraries.cartesia.utils import (
     set_request_attributes,
     set_response_attributes,
@@ -15,12 +20,11 @@ from netra.instrumentation.llm_common import (
     AsyncLLMStream,
     BaseLLMStream,
     LLMStream,
-    atrace_call,
+    ProviderError,
     atrace_stream,
     record_failure,
     record_safely,
     to_jsonable,
-    trace_call,
     trace_stream,
 )
 from netra.instrumentation.message_builder import build_messages
@@ -32,8 +36,9 @@ logger = get_logger(__name__)
 TTS_SPAN_NAME = "cartesia.tts"
 STT_SPAN_NAME = "cartesia.stt"
 VOICE_CHANGER_SPAN_NAME = "cartesia.voice_changer"
-TTS_WEBSOCKET_SPAN_NAME = "cartesia.tts.websocket"
-RESPONSE_DURATION = "cartesia.response.duration"
+
+# 1000 is a normal closure, and 1001 a server that goes away
+_NORMAL_CLOSE_CODES = (1000, 1001)
 
 # Set while a ``send`` that has a span sends its request on the connection, which must not get another one
 _IN_SEND_KEY = context_api.create_key("netra-cartesia-in-send")
@@ -350,35 +355,43 @@ def async_tts_ws_send_wrapper(tracer: Tracer) -> Callable[..., Any]:
 
 
 def _untraced_request(args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """Return the event given to a connection if it asks for speech and has no span yet, or None."""
+    """Return the event given to a connection, or None if ``send`` of the TTS WebSocket has a span for it."""
     if should_suppress_instrumentation() or context_api.get_value(_IN_SEND_KEY):
         return None
     try:
-        event = to_jsonable(args[0] if args else kwargs.get("event"))
+        event: Any = args[0] if args else kwargs.get("event")
+        # The names of a model's fields differ from those of the API
+        request = event.to_dict() if hasattr(event, "to_dict") else to_jsonable(event)
     except Exception:
         logger.debug("Failed to read a Cartesia websocket request", exc_info=True)
         return None
-    return event if isinstance(event, dict) and event.get("transcript") else None
+    return request if isinstance(request, dict) else None
+
+
+def _open_contexts(connection: Any) -> Optional[TtsContexts]:
+    contexts: Optional[TtsContexts] = vars(connection).get("_netra_contexts")
+    return contexts
+
+
+def _contexts(connection: Any) -> TtsContexts:
+    # ``setdefault`` is atomic, so two threads get the same object
+    return _open_contexts(connection) or vars(connection).setdefault("_netra_contexts", TtsContexts())
+
+
+def _recorded(tracer: Tracer, connection: Any, request: Dict[str, Any]) -> ContextManager[None]:
+    contexts = _contexts(connection)
+    return contexts.cancelling(request) if request.get("cancel") else contexts.sending(tracer, request)
 
 
 def tts_ws_request_wrapper(tracer: Tracer) -> Callable[..., Any]:
-    """Wrap ``send`` of the connection that contexts and ``websocket_connect()`` send their requests on.
-
-    The audio is read separately, and may answer several requests. So the span covers the request only.
-    """
+    """Wrap ``send`` of the connection that contexts and ``websocket_connect()`` send their requests on."""
 
     def wrapper(wrapped: Callable[..., Any], instance: Any, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> Any:
         request = _untraced_request(args, kwargs)
         if request is None:
             return wrapped(*args, **kwargs)
-        return trace_call(
-            tracer,
-            TTS_WEBSOCKET_SPAN_NAME,
-            {},
-            partial(wrapped, *args, **kwargs),
-            lambda span: set_request_attributes(span, request),
-            lambda span, response: None,
-        )
+        with _recorded(tracer, instance, request):
+            return wrapped(*args, **kwargs)
 
     return wrapper
 
@@ -390,14 +403,68 @@ def async_tts_ws_request_wrapper(tracer: Tracer) -> Callable[..., Any]:
         request = _untraced_request(args, kwargs)
         if request is None:
             return await wrapped(*args, **kwargs)
-        return await atrace_call(
-            tracer,
-            TTS_WEBSOCKET_SPAN_NAME,
-            {},
-            partial(wrapped, *args, **kwargs),
-            lambda span: set_request_attributes(span, request),
-            lambda span, response: None,
-        )
+        with _recorded(tracer, instance, request):
+            return await wrapped(*args, **kwargs)
+
+    return wrapper
+
+
+def tts_ws_event_wrapper(tracer: Tracer) -> Callable[..., Any]:
+    """Wrap ``parse_event`` of the connection, which all ways to receive audio go through."""
+
+    def wrapper(wrapped: Callable[..., Any], instance: Any, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> Any:
+        event = wrapped(*args, **kwargs)
+        if (contexts := _open_contexts(instance)) is not None:
+            record_safely(contexts.record_event, event)
+        return event
+
+    return wrapper
+
+
+def tts_ws_context_wrapper(tracer: Tracer) -> Callable[..., Any]:
+    """Wrap ``context`` of the connection, to notice when the returned helper is dropped."""
+
+    def wrapper(wrapped: Callable[..., Any], instance: Any, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> Any:
+        helper = wrapped(*args, **kwargs)
+        if not should_suppress_instrumentation():
+            record_safely(lambda: _contexts(instance).follow(helper, helper._context_id))
+        return helper
+
+    return wrapper
+
+
+def _connection_failure(connection: Any) -> Optional[ProviderError]:
+    """Return the failure that closed a connection before the application did, if any."""
+    code = getattr(getattr(connection, "_connection", None), "close_code", None)
+    if code is None or code in _NORMAL_CLOSE_CODES:
+        return None
+    return ProviderError(f"The websocket connection was lost (code {code})")
+
+
+def tts_ws_close_wrapper(tracer: Tracer) -> Callable[..., Any]:
+    """Wrap ``close`` of the connection, which ends the spans of its contexts."""
+
+    def wrapper(wrapped: Callable[..., Any], instance: Any, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> Any:
+        failure = _connection_failure(instance)
+        try:
+            return wrapped(*args, **kwargs)
+        finally:
+            if (contexts := _open_contexts(instance)) is not None:
+                contexts.end_all(failure)
+
+    return wrapper
+
+
+def async_tts_ws_close_wrapper(tracer: Tracer) -> Callable[..., Any]:
+    """Async version of :func:`tts_ws_close_wrapper`."""
+
+    async def wrapper(wrapped: Callable[..., Any], instance: Any, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> Any:
+        failure = _connection_failure(instance)
+        try:
+            return await wrapped(*args, **kwargs)
+        finally:
+            if (contexts := _open_contexts(instance)) is not None:
+                contexts.end_all(failure)
 
     return wrapper
 

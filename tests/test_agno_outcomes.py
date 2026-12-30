@@ -5,16 +5,19 @@ Agno reports a failed run in its last event, or in the status of its result, ins
 
 import asyncio
 import gc
+from importlib import import_module
 from types import SimpleNamespace
 from typing import Any, AsyncIterator, Dict, Iterator, List
 
 import pytest
 from opentelemetry import trace
+from opentelemetry.instrumentation.utils import unwrap
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import StatusCode
 
+from netra.instrumentation.libraries import agno
 from netra.instrumentation.libraries.agno import NetraAgnoInstrumentor
 from netra.instrumentation.libraries.agno.wrappers import (
     agent_run_wrapper,
@@ -165,6 +168,37 @@ class TestInstalledAgno:
         assert spans["agno.agent.run.greeter"].attributes["output"] == "Hel"
 
     @both
+    def test_failure_has_the_same_text_with_and_without_streaming_with_content_off(
+        self, is_async: bool, spans: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("TRACELOOP_TRACE_CONTENT", "false")
+        self._run(self._agent(fails=True), is_async)
+        _assert_failed(spans["agno.agent.run.greeter"], "The run failed")
+
+        _EXPORTER.clear()
+        self._read(self._agent(fails=True), is_async, stream=True)
+        _assert_failed(spans["agno.agent.run.greeter"], "The run failed")
+
+    def test_uninstrument_restores_the_functions_that_handle_failures(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        for module, name in agno._RUN_FAILURE_FUNCTIONS:
+            try:
+                function = getattr(import_module(module), name)
+            except (AttributeError, ImportError):
+                pytest.skip("This release handles failures elsewhere")
+            assert hasattr(function, "__wrapped__")
+            monkeypatch.setattr(import_module(module), name, function)  # put back after the test
+
+        def unwrap_failure_functions(module: str, name: str) -> None:
+            if (module, name) in agno._RUN_FAILURE_FUNCTIONS:
+                unwrap(module, name)
+
+        monkeypatch.setattr(agno, "unwrap", unwrap_failure_functions)
+        NetraAgnoInstrumentor()._uninstrument()
+
+        for module, name in agno._RUN_FAILURE_FUNCTIONS:
+            assert not hasattr(getattr(import_module(module), name), "__wrapped__")
+
+    @both
     def test_stopped_early(self, is_async: bool, spans: Any) -> None:
         self._read(self._agent(), is_async, limit=1, stream=True)
         gc.collect()
@@ -246,6 +280,14 @@ def test_failed_workflow_result_is_not_recorded_with_content_off(spans: Any, mon
 
     assert wrapper(lambda **kwargs: result, SimpleNamespace(name="greeter"), (), {}) is result
     _assert_failed(spans["agno.workflow.run.greeter"], "The run failed")
+
+
+def test_failed_result_of_a_release_that_has_the_reason_in_its_content(spans: Any) -> None:
+    result = SimpleNamespace(content="model is down", status="ERROR")
+    wrapper = agent_run_wrapper(_PROVIDER.get_tracer("test"))
+
+    assert wrapper(lambda **kwargs: result, SimpleNamespace(name="greeter"), (), {}) is result
+    _assert_failed(spans["agno.agent.run.greeter"], "model is down")
 
 
 def test_cancelled_result(spans: Any) -> None:

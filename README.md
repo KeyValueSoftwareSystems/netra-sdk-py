@@ -216,7 +216,7 @@ This covers the instrumentations that Netra implements itself, not the ones it t
 
 Some calls of a supported library are not traced, without a message:
 
-- **Cartesia websockets** - Each text-to-speech request has a span. For requests sent through `context()` or `websocket_connect()`, it covers sending the request, not the audio that comes back. Speech-to-text websockets are traced only in the releases without `cartesia.resources`.
+- **Cartesia websockets** - Each text-to-speech request has a span. Requests that share a `context_id`, such as the pieces sent with `context().push()`, share one span with all their text. It ends when Cartesia has sent all audio of the context, so read the audio with the library's own methods. If you read it with `recv_bytes()` and parse it yourself, the span ends with the connection and is marked cancelled. Speech-to-text websockets are traced only in the releases without `cartesia.resources`.
 
 
 ## 📊 Context and Event Logging

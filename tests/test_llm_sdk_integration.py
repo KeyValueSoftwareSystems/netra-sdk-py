@@ -806,8 +806,11 @@ def _answer_speech(websocket: Any) -> None:
     """Answer each request on a websocket like Cartesia: two pieces of audio, then ``done``."""
     for message in websocket:
         request = json.loads(message)
-        if request.get("continue"):
+        if request.get("continue") or request.get("cancel"):
             continue
+        if request["transcript"] == "crash":
+            websocket.close(1011)
+            return
         event = {"context_id": request["context_id"], "status_code": 206, "done": False}
         if request["transcript"] == "fail":
             websocket.send(json.dumps({**event, "type": "error", "error": "bad voice", "done": True}))
@@ -818,7 +821,10 @@ def _answer_speech(websocket: Any) -> None:
 
 
 class TestCartesiaWebsockets:
-    """Each request to speak is billed by its characters, so each needs a span, however it is sent."""
+    """Speech is billed by its characters, so all text needs a span, however it is sent.
+
+    Text sent in many pieces, such as the tokens of an LLM reply, shares a context and one span.
+    """
 
     SPEECH = {
         "model_id": "sonic-3",
@@ -896,6 +902,36 @@ class TestCartesiaWebsockets:
         assert asyncio.run(run()) == 6
         assert self._requests(exporter) == [("sonic-3", 3), ("sonic-3", 5)]
 
+    def test_async_websocket_stopped_early(self, urls: Dict[str, str], exporter: Any) -> None:
+        """The span ends with the reading of the audio, not with the connection, which can stay open for long."""
+        import cartesia
+
+        async def run() -> None:
+            websocket = await cartesia.AsyncCartesia(api_key="fake", **urls).tts.websocket()
+            audio = await websocket.send(transcript="one", **self.SPEECH)
+            await anext(audio)
+            await audio.aclose()
+            (span,) = exporter.get_finished_spans()
+            assert span.attributes["netra.entity.cancelled"] is True
+            await websocket.close()
+
+        asyncio.run(run())
+        assert self._requests(exporter) == [("sonic-3", 3)]
+
+    @pytest.fixture
+    def connection(self, client: Any) -> Iterator[Any]:
+        with client.tts.websocket_connect() as connection:
+            yield connection
+
+    @staticmethod
+    def _spoken(span: Any) -> Any:
+        """The text on a span."""
+        (message,) = json.loads(span.attributes["input"])
+        return message["content"]
+
+    def _request(self, context_id: str, transcript: str, is_last: bool) -> Dict[str, Any]:
+        return {**self.SPEECH, "context_id": context_id, "transcript": transcript, "continue": not is_last}
+
     @pytest.mark.parametrize("method", ["websocket", "websocket_connect"])
     def test_context(self, client: Any, method: str, exporter: Any) -> None:
         connection = getattr(client.tts, method)()
@@ -904,10 +940,172 @@ class TestCartesiaWebsockets:
         context.send(transcript="one", **self.SPEECH)
         context.send(transcript="three", **self.SPEECH)
         context.no_more_inputs()
+        assert exporter.get_finished_spans() == ()
         assert len(list(context.receive())) == 3
+
+        assert self._requests(exporter) == [("sonic-3", 8)]
+        (span,) = exporter.get_finished_spans()
+        assert span.status.status_code == StatusCode.OK
+        assert self._spoken(span) == "onethree"
+        assert span.attributes["gen_ai.request.voice_id"] == "v-1"
+        assert float(span.attributes["gen_ai.performance.time_to_first_token"]) > 0
         opened.close()
+        assert len(exporter.get_finished_spans()) == 1
+
+    def test_context_with_many_pieces(self, connection: Any, exporter: Any) -> None:
+        context = connection.context(**self.SPEECH)
+        for _ in range(300):
+            context.push("word ")
+        context.no_more_inputs()
+        list(context.receive())
+
+        assert self._requests(exporter) == [("sonic-3", 1500)]
+
+    @pytest.mark.parametrize("is_model", [False, True], ids=["dict", "model"])
+    def test_requests_of_one_context_without_the_helper(self, connection: Any, is_model: bool, exporter: Any) -> None:
+        for request in (self._request("c-1", "one", False), self._request("c-1", "three", True)):
+            if is_model:
+                from cartesia.types import GenerationRequest
+
+                request = GenerationRequest(**request)
+            connection.send(request)
+        assert [connection.recv().type for _ in range(3)] == ["chunk", "chunk", "done"]
+
+        assert self._requests(exporter) == [("sonic-3", 8)]
+        assert exporter.get_finished_spans()[0].status.status_code == StatusCode.OK
+
+    def test_interleaved_contexts(self, connection: Any, exporter: Any) -> None:
+        with _PROVIDER.get_tracer("app").start_as_current_span("first"):
+            connection.send(self._request("c-1", "one", False))
+        connection.send(self._request("c-2", "fail", True))
+        connection.send(self._request("c-1", "three", True))
+        assert [connection.recv().type for _ in range(4)] == ["error", "chunk", "chunk", "done"]
+
+        app, failed, spoken = exporter.get_finished_spans()
+        assert [self._spoken(failed), self._spoken(spoken)] == ["fail", "onethree"]
+        assert failed.status.status_code == StatusCode.ERROR
+        assert _has_exception(failed)
+        assert spoken.status.status_code == StatusCode.OK
+        assert spoken.parent.span_id == app.context.span_id
+        assert failed.parent is None
+
+    def test_context_id_used_again(self, connection: Any, exporter: Any) -> None:
+        """The second request is sent before the audio of the first was read."""
+        connection.send(self._request("c-1", "one", True))
+        connection.send(self._request("c-1", "three", True))
+        for _ in range(6):
+            connection.recv()
 
         assert self._requests(exporter) == [("sonic-3", 3), ("sonic-3", 5)]
+        assert {span.status.status_code for span in exporter.get_finished_spans()} == {StatusCode.OK}
+
+    @pytest.mark.parametrize("end", ["cancel", "close", "drop_context", "drop_connection"])
+    def test_context_stopped_early(self, client: Any, end: str, exporter: Any) -> None:
+        manager = client.tts.websocket_connect()
+        connection = manager.enter()
+        context = connection.context(**self.SPEECH)
+        context.push("one")
+        socket = connection._connection
+        if end == "cancel":
+            context.cancel()
+        elif end == "close":
+            connection.close()
+        elif end == "drop_context":
+            del context
+        else:
+            del context, connection, manager
+        gc.collect()
+
+        assert self._requests(exporter) == [("sonic-3", 3)]
+        (span,) = exporter.get_finished_spans()
+        assert span.attributes["netra.entity.cancelled"] is True
+        assert span.status.status_code == StatusCode.UNSET
+        socket.close()
+
+    def test_dropped_context_whose_audio_is_still_read(self, connection: Any, exporter: Any) -> None:
+        connection.context(**self.SPEECH).push("one", continue_=False)
+        gc.collect()
+        assert exporter.get_finished_spans() == ()
+        for _ in range(3):
+            connection.recv()
+
+        assert exporter.get_finished_spans()[0].status.status_code == StatusCode.OK
+
+    def test_dropped_context_does_not_end_a_later_one_with_its_id(self, connection: Any, exporter: Any) -> None:
+        first = connection.context("c-1", **self.SPEECH)
+        first.push("one", continue_=False)
+        list(first.receive())
+        second = connection.context("c-1", **self.SPEECH)
+        second.push("three")
+        del first
+        gc.collect()
+
+        assert self._requests(exporter) == [("sonic-3", 3)]
+
+    def test_audio_that_ends_before_the_text(self, connection: Any, exporter: Any) -> None:
+        """A pause in the text must not give the rest of it another span."""
+        connection.send(self._request("c-1", "one", False))
+        connection.parse_event(json.dumps({"type": "done", "context_id": "c-1", "done": True, "status_code": 200}))
+        connection.send(self._request("c-1", "three", True))
+        for _ in range(3):
+            connection.recv()
+
+        assert self._requests(exporter) == [("sonic-3", 8)]
+        assert exporter.get_finished_spans()[0].status.status_code == StatusCode.OK
+
+    def test_connection_lost(self, connection: Any, exporter: Any) -> None:
+        from websockets.exceptions import ConnectionClosedError
+
+        context = connection.context(**self.SPEECH)
+        context.push("crash", continue_=False)
+        with pytest.raises(ConnectionClosedError):
+            list(context.receive())
+        connection.close()
+
+        (span,) = exporter.get_finished_spans()
+        assert span.status.status_code == StatusCode.ERROR
+        assert _has_exception(span)
+
+    def test_context_on_a_closed_connection(self, connection: Any, exporter: Any) -> None:
+        from websockets.exceptions import ConnectionClosed
+
+        connection.close()
+        with pytest.raises(ConnectionClosed):
+            connection.send(self._request("c-1", "one", True))
+
+        (span,) = exporter.get_finished_spans()
+        assert span.status.status_code == StatusCode.ERROR
+        assert _has_exception(span)
+
+    def test_context_without_content(self, connection: Any, exporter: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+        connection.send(self._request("c-1", "one", False))
+        monkeypatch.setenv("TRACELOOP_TRACE_CONTENT", "false")
+        connection.send(self._request("c-1", "secret", True))
+        for _ in range(3):
+            connection.recv()
+
+        assert self._requests(exporter) == [("sonic-3", 9)]
+        assert self._spoken(exporter.get_finished_spans()[0]) == "one"
+
+    def test_long_context_keeps_text_up_to_the_attribute_limit(
+        self, connection: Any, exporter: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("netra.instrumentation.libraries.cartesia.tts_contexts.get_attribute_max_len", lambda: 10)
+        for transcript in ("one two ", "three ", "four"):
+            connection.send(self._request("c-1", transcript, transcript == "four"))
+        for _ in range(3):
+            connection.recv()
+
+        assert self._requests(exporter) == [("sonic-3", 18)]
+        assert self._spoken(exporter.get_finished_spans()[0]) == "one two th"
+
+    def test_contexts_that_never_finish_do_not_add_up(self, connection: Any, exporter: Any) -> None:
+        for number in range(300):
+            connection.send(self._request(f"c-{number}", "one", False))
+
+        ended = exporter.get_finished_spans()
+        assert len(ended) == 44
+        assert {span.attributes["netra.entity.cancelled"] for span in ended} == {True}
 
     def test_async_connection(self, urls: Dict[str, str], exporter: Any) -> None:
         import cartesia
@@ -915,11 +1113,49 @@ class TestCartesiaWebsockets:
         async def run() -> int:
             async with cartesia.AsyncCartesia(api_key="fake", **urls).tts.websocket_connect() as connection:
                 context = connection.context(**self.SPEECH)
-                await context.push("one", continue_=False)
+                await context.push("one")
+                await context.push("three")
+                await context.no_more_inputs()
                 return len([event async for event in context.receive()])
 
         assert asyncio.run(run()) == 3
-        assert self._requests(exporter) == [("sonic-3", 3)]
+        assert self._requests(exporter) == [("sonic-3", 8)]
+        assert exporter.get_finished_spans()[0].status.status_code == StatusCode.OK
+
+    @pytest.mark.parametrize("transcript", ["fail", "crash"])
+    def test_async_context_fails(self, urls: Dict[str, str], transcript: str, exporter: Any) -> None:
+        import cartesia
+
+        async def run() -> None:
+            async with cartesia.AsyncCartesia(api_key="fake", **urls).tts.websocket_connect() as connection:
+                context = connection.context(timeout=0.5, **self.SPEECH)
+                await context.push(transcript, continue_=False)
+                try:
+                    assert [event.type async for event in context.receive()] == ["error"]
+                except asyncio.TimeoutError:
+                    assert transcript == "crash"  # the library waits on although the connection is gone
+
+        asyncio.run(run())
+
+        (span,) = exporter.get_finished_spans()
+        assert span.status.status_code == StatusCode.ERROR
+        assert _has_exception(span)
+
+    def test_async_contexts_stopped_early(self, urls: Dict[str, str], exporter: Any) -> None:
+        import cartesia
+
+        async def run() -> None:
+            async with cartesia.AsyncCartesia(api_key="fake", **urls).tts.websocket_connect() as connection:
+                contexts = [connection.context(**self.SPEECH) for _ in range(2)]
+                for transcript in ("one", "three"):
+                    await asyncio.gather(*(context.push(transcript) for context in contexts))
+                await contexts[0].cancel()
+                assert len(exporter.get_finished_spans()) == 1
+
+        asyncio.run(run())
+
+        assert self._requests(exporter) == [("sonic-3", 8), ("sonic-3", 8)]
+        assert {span.attributes["netra.entity.cancelled"] for span in exporter.get_finished_spans()} == {True}
 
     def test_uninstrument(self, instrumentor: Any, client: Any, exporter: Any) -> None:
         instrumentor.uninstrument()

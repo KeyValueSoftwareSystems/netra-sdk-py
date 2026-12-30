@@ -24,7 +24,7 @@ from netra.instrumentation.libraries.pydantic_ai_slim import NetraPydanticAISlim
 pydantic_ai = pytest.importorskip("pydantic_ai", exc_type=ImportError)
 
 from pydantic_ai.exceptions import ModelHTTPError, UsageLimitExceeded  # noqa: E402
-from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart  # noqa: E402
+from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, ToolCallPart, UserPromptPart  # noqa: E402
 from pydantic_ai.models.fallback import FallbackModel  # noqa: E402
 from pydantic_ai.models.function import DeltaToolCall, FunctionModel  # noqa: E402
 from pydantic_ai.models.test import TestModel  # noqa: E402
@@ -141,6 +141,14 @@ def _streaming_model(name: str = "big") -> FunctionModel:
     return FunctionModel(stream_function=stream, model_name=name)
 
 
+def _text_model() -> FunctionModel:
+    async def stream(messages: List[Any], info: Any) -> Any:
+        yield "Hello "
+        yield "there"
+
+    return FunctionModel(stream_function=stream, model_name="big")
+
+
 def _agent_with_tool(model: Any, look_up: Callable[..., Any] = lambda: "found", **kwargs: Any) -> Any:
     agent: Any = pydantic_ai.Agent(model, **kwargs)
     agent.tool_plain(name="look_up")(look_up)
@@ -238,6 +246,18 @@ def test_each_reply_is_counted_with_its_own_model(exporter: Any) -> None:
     assert asyncio.run(agent.run("hi")).output == "Hello"
 
     assert _priced(exporter) == [("big", 5000, 1), ("mini", 10, 1)]
+
+
+def test_cached_tokens_are_recorded_on_the_reply_that_used_them(exporter: Any) -> None:
+    """The prompt tokens include them: Netra's backend subtracts both to get what costs the full rate."""
+    usage = RequestUsage(input_tokens=1000, cache_read_tokens=900, cache_write_tokens=50, output_tokens=1)
+    first = ModelResponse(parts=[ToolCallPart("look_up", {})], usage=usage)
+
+    asyncio.run(_agent_with_tool(_model("big", first, _reply(200))).run("hi"))
+
+    replies = [span.attributes for span in exporter.get_finished_spans() if PROMPT_TOKENS in span.attributes]
+    names = (PROMPT_TOKENS, "gen_ai.usage.cache_read_input_tokens", "gen_ai.usage.cache_creation_input_tokens")
+    assert [tuple(int(reply[name]) for name in names) for reply in replies] == [(1000, 900, 50), (200, 0, 0)]
 
 
 @pytest.mark.parametrize("is_shared", [False, True], ids=["own_usage", "shared_usage"])
@@ -340,6 +360,30 @@ def test_history_that_ends_with_a_reply_is_not_counted(exporter: Any) -> None:
     assert _priced(exporter) == []
 
 
+@pytest.mark.parametrize("step", ["prepare", "request"])
+@pytest.mark.skipif(
+    "suspended" not in getattr(getattr(pydantic_ai.messages, "ModelResponseState", None), "__args__", ()),
+    reason="This release has no suspended replies",
+)
+def test_suspended_reply_of_an_earlier_run_is_not_counted_when_resuming_it_fails(exporter: Any, step: str) -> None:
+    suspended = _reply(100)
+    suspended.state = "suspended"
+    history = [ModelRequest(parts=[UserPromptPart("hi")]), suspended]
+    agent = _failing_agent()
+
+    async def prepare(ctx: Any, tool: Any) -> Any:
+        if step == "prepare":
+            raise ConnectionError("tools are down")
+        return tool
+
+    agent.tool_plain(name="look_up", prepare=prepare)(lambda: "found")
+
+    with pytest.raises(ConnectionError):
+        asyncio.run(agent.run(message_history=history))
+
+    assert _priced(exporter) == []
+
+
 def test_same_reply_object_sent_twice_is_counted_twice(exporter: Any) -> None:
     cached = _reply(100, tool="look_up")
 
@@ -398,6 +442,25 @@ def test_token_limit_exceeded_by_an_agent_that_a_tool_runs_is_counted_once(expor
     assert sorted(_priced(exporter)) == [("big", 100, 1), ("mini", 9000, 1)]
 
 
+def test_token_limit_exceeded_by_an_agent_that_prepares_a_request_is_counted_once(exporter: Any) -> None:
+    """The error passes through both runs, and the outer one has started a step that has no reply yet."""
+    inner = pydantic_ai.Agent(_model("small", _reply(1000)))
+    outer = pydantic_ai.Agent(_model("big", _reply(10)))
+
+    async def prepare(ctx: Any, tool: Any) -> Any:
+        await inner.run("hi", usage_limits=UsageLimits(input_tokens_limit=500))
+        return tool
+
+    @outer.tool_plain(prepare=prepare)
+    def look_up() -> str:
+        return "found"
+
+    with pytest.raises(UsageLimitExceeded):
+        asyncio.run(outer.run("hi"))
+
+    assert _priced(exporter) == [("small", 1000, 1)]
+
+
 def test_cancelled_run_counts_the_replies_it_got(exporter: Any) -> None:
     async def look_up() -> str:
         await asyncio.sleep(5)
@@ -432,6 +495,8 @@ def test_run_stream_counts_each_reply_once(exporter: Any, ending: str) -> None:
     first, last = _priced(exporter)
     assert first[0] == last[0] == "big"
     assert min(first[1], first[2], last[1], last[2]) > 0
+    names = [span.name for span in exporter.get_finished_spans()]
+    assert names.count("pydantic_ai.model_response") + names.count("pydantic_ai.node.call_tools") == 2
 
 
 def test_agent_run_while_streaming_is_counted_apart(exporter: Any) -> None:
@@ -448,6 +513,73 @@ def test_agent_run_while_streaming_is_counted_apart(exporter: Any) -> None:
     expected = [("mini", 1000, 1), *_replies(result.all_messages()), *_replies(other.all_messages())]
     assert len(expected) == 5
     assert sorted(_priced(exporter)) == sorted(expected)
+
+
+def test_reply_that_exceeds_the_limit_of_an_agent_run_while_streaming_is_counted_apart(exporter: Any) -> None:
+    async def run() -> Any:
+        async with pydantic_ai.Agent(_text_model()).run_stream("hi") as result:
+            with pytest.raises(UsageLimitExceeded):
+                limits = UsageLimits(total_tokens_limit=500)
+                await pydantic_ai.Agent(_model("mini", _reply(1000))).run("hi", usage_limits=limits)
+            await result.get_output()
+        return result
+
+    result = asyncio.run(run())
+
+    assert _priced(exporter) == [("mini", 1000, 1), *_replies(result.all_messages())]
+    assert len(_priced(exporter)) == 2
+
+
+def test_streamed_reply_is_not_counted_again_when_the_next_request_fails(exporter: Any) -> None:
+    async def stream(messages: List[Any], info: Any) -> Any:
+        if len(messages) > 1:
+            raise ConnectionError("model is down")
+        yield {0: DeltaToolCall(name="look_up", json_args="{}")}
+
+    async def run() -> None:
+        async with _agent_with_tool(FunctionModel(stream_function=stream)).iter("hi") as agent_run:
+            async for node in agent_run:
+                if pydantic_ai.Agent.is_model_request_node(node):
+                    async with node.stream(agent_run.ctx) as events:
+                        async for _ in events:
+                            pass
+
+    with pytest.raises(ConnectionError):
+        asyncio.run(run())
+
+    assert len(_priced(exporter)) == 1
+
+
+@pytest.mark.skipif(not hasattr(pydantic_ai.Agent, "run_stream_events"), reason="This release has no run_stream_events")
+def test_reply_that_run_stream_events_leaves_early_is_counted(exporter: Any) -> None:
+    async def run() -> None:
+        async with _agent_with_tool(_streaming_model()).run_stream_events("hi") as events:
+            async for event in events:
+                if type(event).__name__ == "FinalResultEvent":
+                    break
+
+    asyncio.run(run())
+
+    first, unfinished = _priced(exporter)
+    assert first[0] == unfinished[0] == "big"
+    assert unfinished[1] > 0
+
+
+@pytest.mark.parametrize("error", [ValueError, asyncio.CancelledError])
+def test_streamed_reply_that_the_application_stops_is_counted(exporter: Any, error: Type[BaseException]) -> None:
+    async def run() -> None:
+        async with pydantic_ai.Agent(_streaming_model()).iter("hi") as agent_run:
+            async for node in agent_run:
+                if pydantic_ai.Agent.is_model_request_node(node):
+                    async with node.stream(agent_run.ctx) as stream:
+                        async for _ in stream:
+                            raise error()
+
+    with pytest.raises(error):
+        asyncio.run(run())
+
+    ((model, prompt_tokens, _),) = _priced(exporter)
+    assert (model, prompt_tokens > 0) == ("big", True)
 
 
 @pytest.mark.skipif(not hasattr(pydantic_ai.Agent, "run_stream_sync"), reason="This release has no run_stream_sync")

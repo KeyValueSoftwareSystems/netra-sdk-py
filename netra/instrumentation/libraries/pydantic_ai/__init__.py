@@ -12,6 +12,10 @@ from netra.instrumentation.libraries.pydantic_ai.wrappers import (
     agent_run_stream_wrapper,
     agent_run_sync_wrapper,
     agent_run_wrapper,
+    model_request_prepare_wrapper,
+    model_request_run_wrapper,
+    model_request_stream_wrapper,
+    streamed_response_iter_wrapper,
     tool_function_wrapper,
 )
 from netra.netra_logger import get_logger
@@ -35,6 +39,10 @@ _WRAPPED_METHODS: Tuple[Tuple[str, str, str, Callable[[Tracer], Callable[..., An
     ("pydantic_ai.agent", "Agent", "run_stream", agent_run_stream_wrapper),
     ("pydantic_ai.agent", "AgentRun", "run", agent_run_wrapper),
     ("pydantic_ai.agent", "AgentRun", "run_sync", agent_run_sync_wrapper),
+    ("pydantic_ai._agent_graph", "ModelRequestNode", "_prepare_request", model_request_prepare_wrapper),
+    ("pydantic_ai._agent_graph", "ModelRequestNode", "run", model_request_run_wrapper),
+    ("pydantic_ai._agent_graph", "ModelRequestNode", "stream", model_request_stream_wrapper),
+    ("pydantic_ai.models", "StreamedResponse", "__aiter__", streamed_response_iter_wrapper),
     ("pydantic_ai.tools", "Tool", "__call__", tool_function_wrapper),
     ("pydantic_ai.tools", "FunctionTool", "__call__", tool_function_wrapper),
     ("pydantic_ai.models.base", "Model", "request", agent_run_wrapper),

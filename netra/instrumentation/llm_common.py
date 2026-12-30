@@ -329,6 +329,12 @@ class BaseLLMStream(ObjectProxy):  # type: ignore[misc]
             # The provider returned a generator, which takes no attributes
             self._self_app_attributes[name] = value
 
+    def __delattr__(self, name: str) -> None:
+        if name in self._self_app_attributes:
+            del self._self_app_attributes[name]
+        else:
+            super().__delattr__(name)
+
     def __getattr__(self, name: str) -> Any:
         # Only called for what isn't found otherwise. Without the check, a lookup before
         # ``__init__`` has run would call itself.
