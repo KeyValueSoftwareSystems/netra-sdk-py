@@ -73,7 +73,10 @@ LOCAL_DESTINATION = "netra:local"
 # fails between hook and inject) cannot grow it without limit.
 _HOOK_DESTINATIONS_MAX = 1024
 _hook_destinations: "OrderedDict[Tuple[int, int], str]" = OrderedDict()
-_hook_destinations_lock = threading.Lock()
+# Re-entrant, because garbage collection can close a generator while the lock is held, and the
+# generator's cleanup can send a request of its own. Entries can therefore appear or disappear
+# between any two steps of a locked section.
+_hook_destinations_lock = threading.RLock()
 
 # Set by install_gated_propagator(); ensure_gated_propagator() only re-wraps
 # after that, and warns about a replaced propagator once per process.
@@ -202,8 +205,8 @@ def register_hook_destination(span: trace.Span, url: Optional[str]) -> None:
     if key is None or not url:
         return
     with _hook_destinations_lock:
+        _hook_destinations.pop(key, None)  # so that it is added at the end
         _hook_destinations[key] = url
-        _hook_destinations.move_to_end(key)
         while len(_hook_destinations) > _HOOK_DESTINATIONS_MAX:
             _hook_destinations.popitem(last=False)
 

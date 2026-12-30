@@ -12,7 +12,7 @@ line of one module, so also before every line that runs while the module's lock 
 import itertools
 import sys
 import threading
-from collections import Counter
+from collections import Counter, OrderedDict
 from types import FrameType, ModuleType
 from typing import Any, Callable, Iterator, List
 from unittest.mock import MagicMock
@@ -35,6 +35,7 @@ import netra.session_manager as session_manager_module
 from netra.cache import TTLCache
 from netra.content_capture import CONTENT_OVERRIDE_CONTEXT_KEY
 from netra.exporters.filtering_span_exporter import FilteringSpanExporter
+from netra.instrumentation.http import propagation as propagation_module
 from netra.instrumentation.libraries.codex import utils as codex_module
 from netra.instrumentation.libraries.livekit import audio_capture as audio_capture_module
 from netra.instrumentation.libraries.livekit import call_span as call_span_module
@@ -93,10 +94,18 @@ def _own_locks(monkeypatch: pytest.MonkeyPatch) -> None:
     def copy(lock: Any) -> Any:
         return threading.RLock() if isinstance(lock, type(threading.RLock())) else threading.Lock()
 
-    for module in (root_filter_module, exporter_utils_module, livekit_module, session_manager_module, codex_module):
+    for module in (
+        root_filter_module,
+        exporter_utils_module,
+        livekit_module,
+        session_manager_module,
+        codex_module,
+        propagation_module,
+    ):
         for name in [name for name in vars(module) if name.endswith("_lock")]:
             monkeypatch.setattr(module, name, copy(getattr(module, name)))
     monkeypatch.setattr(root_span_module.RootSpanProcessor, "_lock", copy(root_span_module.RootSpanProcessor._lock))
+    monkeypatch.setattr(propagation_module, "_hook_destinations", OrderedDict())
 
 
 @pytest.fixture
@@ -278,6 +287,30 @@ def _use_codex_turns() -> Callable[[], None]:
     return use
 
 
+def _use_hook_destinations() -> Callable[[], None]:
+    span_ids = itertools.count(1)
+
+    def new_span() -> trace.Span:
+        return trace.NonRecordingSpan(trace.SpanContext(trace_id=1, span_id=next(span_ids), is_remote=False))
+
+    shared_span = new_span()
+
+    def abandon_request() -> None:
+        propagation_module.register_hook_destination(new_span(), "https://abandoned.example")
+
+    for _ in range(propagation_module._HOOK_DESTINATIONS_MAX):
+        abandon_request()
+
+    def use() -> None:
+        abandon_request()  # the registry is full, so this evicts the oldest entry
+        for span in (shared_span, new_span()):
+            propagation_module.register_hook_destination(span, "https://api.example")
+            propagation_module._pop_hook_destination(trace.set_span_in_context(span))
+        assert len(propagation_module._hook_destinations) <= propagation_module._HOOK_DESTINATIONS_MAX
+
+    return use
+
+
 @pytest.mark.parametrize(
     ("module", "make"),
     [
@@ -286,8 +319,9 @@ def _use_codex_turns() -> Callable[[], None]:
         (audio_capture_module, _use_coordinator_registry),
         (session_manager_module, _use_entity_frames),
         (codex_module, _use_codex_turns),
+        (propagation_module, _use_hook_destinations),
     ],
-    ids=["cache", "call-spans", "audio-coordinators", "entity-frames", "codex-turns"],
+    ids=["cache", "call-spans", "audio-coordinators", "entity-frames", "codex-turns", "hook-destinations"],
 )
 def test_cleanup_code_that_runs_inside_a_registry(module: ModuleType, make: Callable[[], Callable[[], None]]) -> None:
     use = make()

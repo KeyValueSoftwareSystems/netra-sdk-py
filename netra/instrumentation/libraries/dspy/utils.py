@@ -372,8 +372,24 @@ ALLOWED_INVOCATION_PARAMETERS = frozenset(
     }
 )
 
-# Redacted on top of the rule for headers and query parameters. They hold endpoints.
-_SENSITIVE_ARGUMENT_NAMES = frozenset({"api-base", "apibase", "base-url", "baseurl"})
+# Redacted on top of the rule for headers and query parameters.
+_SENSITIVE_ARGUMENT_NAMES = frozenset(
+    {
+        # Endpoints
+        "api-base",
+        "apibase",
+        "base-url",
+        "baseurl",
+        # Credentials, despite ``_NON_SENSITIVE_ARGUMENT_SEGMENTS``
+        "proxyauthorization",
+        "http-authorization",
+        "httpauthorization",
+        "authorization-header",
+        "authorizationheader",
+        "webhook-signature",
+        "webhooksignature",
+    }
+)
 
 # Secrets as query parameters, or by the rules for names, but ordinary data in a DSPy program.
 _NON_SENSITIVE_ARGUMENT_NAMES = frozenset(

@@ -253,6 +253,8 @@ def _record(value: Any) -> Any:
         *("api_key", "apiKey", "openaiApiKey", "api_key_1", "accessToken", "clientSecret", "auth", "credential"),
         *("credentials", "proxy_authorization", "pwd", "password", "secrets", "authorization", "api_base", "base_url"),
         *("headers", "extra_headers", "defaultHeaders", "baseUrl", "x_amz_signature", "secret_key", "token"),
+        *("proxyAuthorization", "http_authorization", "httpAuthorization", "authorization_header"),
+        *("authorizationHeader", "webhook_signature", "webhookSignature"),
     ],
 )
 def test_an_argument_named_like_a_credential_keeps_its_name_only(name: str) -> None:
