@@ -3,7 +3,6 @@ import functools
 import inspect
 import json
 import weakref
-from contextlib import contextmanager
 from typing import (
     Any,
     AsyncGenerator,
@@ -13,7 +12,6 @@ from typing import (
     Dict,
     Generator,
     Iterable,
-    Iterator,
     Optional,
     ParamSpec,
     Tuple,
@@ -28,7 +26,6 @@ try:
 except Exception:  # pragma: no cover - starlette may not be installed in some environments
     StreamingResponse = None
 
-from opentelemetry import baggage
 from opentelemetry import context as otel_context
 from opentelemetry import trace
 from opentelemetry.trace import Status, StatusCode
@@ -37,7 +34,8 @@ from netra.netra_logger import NoticeLevel, get_logger
 
 from .config import Config
 from .content_capture import is_content_capture_enabled
-from .session_manager import ENTITY_CONTEXT_KEYS, SessionManager
+from .session_manager import SessionManager
+from .span_lifecycle import IterationContext, add_exception_event, exception_message
 from .span_wrapper import SpanType
 
 logger = get_logger(__name__)
@@ -239,35 +237,12 @@ def _record_failure(span: trace.Span, exc: BaseException) -> None:
             return
         if isinstance(exc, SystemExit) and exc.code in (0, None):
             return
-        message = _exception_message(exc)
+        message = exception_message(exc)
         span.set_status(Status(StatusCode.ERROR, f"{type(exc).__name__}: {message}"))
         span.set_attribute(f"{Config.LIBRARY_NAME}.entity.error", message)
-        _add_exception_event(span, exc, message)
+        add_exception_event(span, exc, message)
     except Exception:
         logger.debug("Failed to record exception on span", exc_info=True)
-
-
-def _exception_message(exc: BaseException) -> str:
-    """Return ``str(exc)``, or a placeholder when the exception's own ``__str__`` raises."""
-    try:
-        return str(exc)
-    except Exception:
-        return "<exception str() failed>"
-
-
-def _add_exception_event(span: trace.Span, exc: BaseException, message: str) -> None:
-    """
-    Add the standard ``exception`` event, also for an exception that can't be converted to text.
-
-    Args:
-        span: The span to annotate.
-        exc: The exception to record.
-        message: The text to record when ``record_exception`` fails on ``str(exc)``.
-    """
-    try:
-        span.record_exception(exc)
-    except Exception:
-        span.add_event("exception", {"exception.type": type(exc).__qualname__, "exception.message": message})
 
 
 def _finalize_span(span: trace.Span, span_name: str, entity_type: str, entity_token: Optional[object]) -> None:
@@ -348,89 +323,6 @@ def _is_sync_generator(obj: Any) -> bool:
     return inspect.isgenerator(obj)
 
 
-class _IterationContext:
-    """
-    The tracing state of a decorated generator or stream body.
-
-    It is current only while the body runs, and the reader gets its own state back at every
-    ``yield``. So what the body sets or opens (a session id, a span) lasts from one item to
-    the next without reaching the reader, and a reader that stops early is left with nothing
-    to clean up. That matters for async generators: an abandoned one is closed from another
-    task, which can't undo changes made in the reader's.
-
-    What the reader puts in the OpenTelemetry context also flows in: session, user and tenant
-    ids, custom attributes, the prompt of ``use_prompt``, the flag of
-    ``suppress_instrumentation``. Applications often set these after creating the generator,
-    around the loop that reads it. The rule for each value is that **the last change wins**:
-    one the reader changed since the previous item replaces the body's, and otherwise the
-    body keeps its own. A value that is merely missing when the first item is read doesn't
-    count as a change, because a streaming response is often read in a task that never had
-    it. The reader's current span and entity names never flow in: the body has its own.
-
-    Known limit: when each item is read in a different ``contextvars`` context (Starlette does
-    that for a sync generator), OpenTelemetry can't undo a span that the body holds open
-    across a ``yield``, so the next span in the body becomes a child of that ended span.
-    """
-
-    def __init__(self, context: otel_context.Context) -> None:
-        """
-        Capture the state the body starts from.
-
-        Args:
-            context: The OpenTelemetry context for the first item. Its current span is the
-                parent of what the body traces.
-        """
-        self.is_started = False
-        self._context = context
-        self._registry = SessionManager.get_span_registry()
-        self._reader_context = otel_context.get_current()
-
-    @contextmanager
-    def active(self) -> Iterator[None]:
-        """Make the state current, and keep what the body changed in it for the next item."""
-        reader_registry = SessionManager.get_span_registry()
-        self._apply_reader_changes()
-        self.is_started = True
-        token = otel_context.attach(self._context)
-        SessionManager.set_span_registry(self._registry)
-        try:
-            yield
-        finally:
-            self._context = otel_context.get_current()
-            self._registry = SessionManager.get_span_registry()
-            otel_context.detach(token)
-            SessionManager.set_span_registry(reader_registry)
-
-    def _apply_reader_changes(self) -> None:
-        """Copy what the reader changed since the previous item into the body's context."""
-        previous, current = self._reader_context, otel_context.get_current()
-        if current is previous:
-            return
-        self._reader_context = current
-
-        values: Dict[str, object] = dict(self._context)
-        for name in current.keys() - ENTITY_CONTEXT_KEYS:
-            if name not in previous or previous[name] is not current[name]:
-                values[name] = current[name]
-        if self.is_started:
-            for name in previous.keys() - current.keys() - ENTITY_CONTEXT_KEYS:
-                values.pop(name, None)
-        # The current span is one of the values too, and the body keeps its own.
-        context = trace.set_span_in_context(trace.get_current_span(self._context), otel_context.Context(values))
-
-        # Baggage is another. It holds many ids, and the rule applies to each of them.
-        previous_ids, current_ids = baggage.get_all(previous), baggage.get_all(current)
-        ids = dict(baggage.get_all(self._context))
-        ids.update({name: value for name, value in current_ids.items() if previous_ids.get(name) != value})
-        if self.is_started:
-            for name in previous_ids.keys() - current_ids.keys():
-                ids.pop(name, None)
-        context = baggage.clear(context)
-        for name, value in ids.items():
-            context = baggage.set_baggage(name, value, context)
-        self._context = context
-
-
 def _trace_iteration(
     span: trace.Span, iterable: Any, span_name: str, entity_type: str, entity_token: Optional[object]
 ) -> Any:
@@ -447,7 +339,7 @@ def _trace_iteration(
     Returns:
         A generator of the same kind as ``iterable``.
     """
-    context = _IterationContext(trace.set_span_in_context(span))
+    context = IterationContext(trace.set_span_in_context(span))
     _release_session_state(span, span_name, entity_type, entity_token)
 
     iterate = _aiterate_with_span if hasattr(iterable, "__aiter__") else _iterate_with_span
@@ -457,7 +349,7 @@ def _trace_iteration(
     return traced
 
 
-def _end_unread_span(span: trace.Span, context: _IterationContext) -> None:
+def _end_unread_span(span: trace.Span, context: IterationContext) -> None:
     """
     End the span of a generator that was discarded before its first item.
 
@@ -472,7 +364,7 @@ def _end_unread_span(span: trace.Span, context: _IterationContext) -> None:
 
 
 def _iterate_with_span(
-    iterable: Iterable[Any], context: _IterationContext, get_span: Callable[[], trace.Span]
+    iterable: Iterable[Any], context: IterationContext, get_span: Callable[[], trace.Span]
 ) -> Generator[Any, Any, Any]:
     """
     Behave like ``iterable`` and end its span when the iteration ends, however it ends.
@@ -525,7 +417,7 @@ def _iterate_with_span(
 
 
 async def _aiterate_with_span(
-    iterable: AsyncIterable[Any], context: _IterationContext, get_span: Callable[[], trace.Span]
+    iterable: AsyncIterable[Any], context: IterationContext, get_span: Callable[[], trace.Span]
 ) -> AsyncGenerator[Any, Any]:
     """
     Async version of :func:`_iterate_with_span`.
@@ -658,7 +550,7 @@ def _create_function_wrapper(
         A generator that is never iterated runs none of its body, so it gets no span. The
         span's parent is the span that is active now, not where the generator is read.
         """
-        context = _IterationContext(otel_context.get_current())
+        context = IterationContext(otel_context.get_current())
         try:
             generator = func(*args, **kwargs)
         except BaseException as e:  # wrong arguments; the body has not run
