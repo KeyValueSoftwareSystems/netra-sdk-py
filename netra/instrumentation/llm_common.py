@@ -142,10 +142,11 @@ def trace_call(
     call: Callable[[], Any],
     record_request: Callable[[Span], None],
     record_response: Callable[[Span, Any], None],
+    kind: SpanKind = SpanKind.CLIENT,
 ) -> Any:
     """Run ``call`` inside a span and return its result."""
     with tracer.start_as_current_span(
-        span_name, kind=SpanKind.CLIENT, attributes=attributes, record_exception=False, set_status_on_exception=False
+        span_name, kind=kind, attributes=attributes, record_exception=False, set_status_on_exception=False
     ) as span:
         record_safely(record_request, span)
         try:
@@ -164,10 +165,11 @@ async def atrace_call(
     call: Callable[[], Awaitable[Any]],
     record_request: Callable[[Span], None],
     record_response: Callable[[Span, Any], None],
+    kind: SpanKind = SpanKind.CLIENT,
 ) -> Any:
     """Async version of :func:`trace_call`."""
     with tracer.start_as_current_span(
-        span_name, kind=SpanKind.CLIENT, attributes=attributes, record_exception=False, set_status_on_exception=False
+        span_name, kind=kind, attributes=attributes, record_exception=False, set_status_on_exception=False
     ) as span:
         record_safely(record_request, span)
         try:

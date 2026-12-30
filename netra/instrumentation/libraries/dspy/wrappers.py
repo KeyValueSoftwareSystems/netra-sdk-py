@@ -1,11 +1,11 @@
 from contextvars import ContextVar
 from copy import copy, deepcopy
-from typing import Any, Callable, Mapping, Set, Tuple
+from typing import Any, Callable, Dict, Mapping, Set, Tuple
 
+from opentelemetry import context as context_api
 from opentelemetry.instrumentation.utils import _SUPPRESS_INSTRUMENTATION_KEY
 from opentelemetry.semconv_ai import SpanAttributes
-from opentelemetry.trace import SpanKind, Tracer
-from opentelemetry.trace.status import Status, StatusCode
+from opentelemetry.trace import Span, SpanKind, Tracer
 from wrapt import BoundFunctionWrapper, FunctionWrapper
 
 from netra.instrumentation.libraries.dspy.utils import (
@@ -18,7 +18,6 @@ from netra.instrumentation.libraries.dspy.utils import (
     extract_llm_input_messages,
     extract_llm_output_messages,
     extract_usage_info,
-    flatten_attributes,
     get_input_value_from_method,
     get_llm_invocation_parameters,
     get_llm_model_name,
@@ -28,10 +27,8 @@ from netra.instrumentation.libraries.dspy.utils import (
     should_suppress_instrumentation,
     text_or_type_name,
 )
+from netra.instrumentation.llm_common import atrace_call, trace_call
 from netra.instrumentation.span_utils import should_send_prompts
-from netra.netra_logger import get_logger
-
-logger = get_logger(__name__)
 
 
 class CopyableBoundFunctionWrapper(BoundFunctionWrapper):  # type: ignore
@@ -75,6 +72,67 @@ class CopyableFunctionWrapper(FunctionWrapper):  # type: ignore
 _instrumenting_modules: ContextVar[Set[int]] = ContextVar("_instrumenting_modules", default=set())
 
 
+def _set_input(span: Span, value: str, mime_type: str = "application/json") -> None:
+    span.set_attribute("gen_ai.request.input", value)
+    span.set_attribute("gen_ai.request.input.mime_type", mime_type)
+
+
+def _set_output(span: Span, value: Any) -> None:
+    span.set_attribute("gen_ai.response.output", safe_json_dumps(convert_to_dict(value)))
+    span.set_attribute("gen_ai.response.output.mime_type", "application/json")
+
+
+def _record_output(span: Span, response: Any) -> None:
+    if should_send_prompts():
+        _set_output(span, response)
+
+
+def _lm_attributes(operation: str) -> Dict[str, Any]:
+    return {
+        SpanAttributes.LLM_SYSTEM: "dspy",
+        "gen_ai.operation.name": operation,
+        "dspy.span_kind": SPAN_KIND_LLM,
+        SpanAttributes.LLM_REQUEST_TYPE: "chat",
+    }
+
+
+def _record_lm_request(
+    span: Span, wrapped: Callable[..., Any], instance: Any, args: Tuple[Any, ...], kwargs: Mapping[str, Any]
+) -> None:
+    if model_name := get_llm_model_name(instance):
+        span.set_attribute(SpanAttributes.LLM_REQUEST_MODEL, model_name)
+
+    invocation_params = get_llm_invocation_parameters(instance, kwargs)
+    if invocation_params:
+        span.set_attribute(SpanAttributes.LLM_HEADERS, safe_json_dumps(invocation_params))
+
+        # Extract temperature and max_tokens if present
+        if (temp := invocation_params.get("temperature")) is not None:
+            span.set_attribute(SpanAttributes.LLM_REQUEST_TEMPERATURE, temp)
+        if (max_tokens := invocation_params.get("max_tokens")) is not None:
+            span.set_attribute(SpanAttributes.LLM_REQUEST_MAX_TOKENS, max_tokens)
+
+    arguments = bind_arguments(wrapped, *args, **kwargs)
+    for key, value in extract_llm_input_messages(arguments):
+        span.set_attribute(key, value)
+    if should_send_prompts():
+        span.set_attribute("gen_ai.request.input", safe_json_dumps(convert_to_dict(arguments)))
+
+
+def _record_lm_response(span: Span, response: Any) -> None:
+    for key, value in extract_usage_info(response):
+        span.set_attribute(key, value)
+
+    response_dict = convert_to_dict(response)
+    if isinstance(response_dict, dict) and (resp_model := response_dict.get("model")):
+        span.set_attribute(SpanAttributes.LLM_RESPONSE_MODEL, resp_model)
+
+    for key, value in extract_llm_output_messages(response):
+        span.set_attribute(key, value)
+    if should_send_prompts():
+        span.set_attribute("gen_ai.response.output", safe_json_dumps(response_dict))
+
+
 class LMCallWrapper:
     """
     Wrapper for LM.__call__ method - the primary sync interface for DSPy LM calls.
@@ -93,82 +151,14 @@ class LMCallWrapper:
         if should_suppress_instrumentation():
             return wrapped(*args, **kwargs)
 
-        arguments = bind_arguments(wrapped, *args, **kwargs)
-        span_name = f"DSPy.{instance.__class__.__name__}.__call__"
-
-        # Build span attributes
-        span_attributes = dict(
-            flatten_attributes(
-                {
-                    SpanAttributes.LLM_SYSTEM: "dspy",
-                    "gen_ai.operation.name": "call",
-                    "dspy.span_kind": SPAN_KIND_LLM,
-                }
-            )
+        return trace_call(
+            self._tracer,
+            f"DSPy.{instance.__class__.__name__}.__call__",
+            _lm_attributes("call"),
+            lambda: wrapped(*args, **kwargs),
+            lambda span: _record_lm_request(span, wrapped, instance, args, kwargs),
+            _record_lm_response,
         )
-
-        # Add model name
-        if model_name := get_llm_model_name(instance):
-            span_attributes[SpanAttributes.LLM_REQUEST_MODEL] = model_name
-
-        with self._tracer.start_as_current_span(
-            span_name,
-            kind=SpanKind.CLIENT,
-            attributes=span_attributes,
-        ) as span:
-            try:
-                # Set request attributes
-                span.set_attribute(SpanAttributes.LLM_REQUEST_TYPE, "chat")
-
-                # Set input messages
-                for key, value in extract_llm_input_messages(arguments):
-                    span.set_attribute(key, value)
-
-                # Set invocation parameters
-                invocation_params = get_llm_invocation_parameters(instance, kwargs)
-                if invocation_params:
-                    span.set_attribute(SpanAttributes.LLM_HEADERS, safe_json_dumps(invocation_params))
-
-                    # Extract temperature and max_tokens if present
-                    if (temp := invocation_params.get("temperature")) is not None:
-                        span.set_attribute(SpanAttributes.LLM_REQUEST_TEMPERATURE, temp)
-                    if (max_tokens := invocation_params.get("max_tokens")) is not None:
-                        span.set_attribute(SpanAttributes.LLM_REQUEST_MAX_TOKENS, max_tokens)
-
-                # Set raw input
-                if should_send_prompts():
-                    span.set_attribute("gen_ai.request.input", safe_json_dumps(convert_to_dict(arguments)))
-
-                # Call the wrapped method
-                response = wrapped(*args, **kwargs)
-
-                # Set response attributes
-                response_dict = convert_to_dict(response)
-
-                # Set response model if available
-                if isinstance(response_dict, dict) and (resp_model := response_dict.get("model")):
-                    span.set_attribute(SpanAttributes.LLM_RESPONSE_MODEL, resp_model)
-
-                # Set output messages
-                for key, value in extract_llm_output_messages(response):
-                    span.set_attribute(key, value)
-
-                # Set usage information
-                for key, value in extract_usage_info(response):
-                    span.set_attribute(key, value)
-
-                # Set raw output
-                if should_send_prompts():
-                    span.set_attribute("gen_ai.response.output", safe_json_dumps(response_dict))
-
-                span.set_status(Status(StatusCode.OK))
-                return response
-
-            except Exception as e:
-                span.set_status(Status(StatusCode.ERROR, str(e)))
-                span.record_exception(e)
-                logger.error(f"Exception in LMCallWrapper: {e}", exc_info=True)
-                return None
 
 
 class LMAsyncCallWrapper:
@@ -189,82 +179,14 @@ class LMAsyncCallWrapper:
         if should_suppress_instrumentation():
             return await wrapped(*args, **kwargs)
 
-        arguments = bind_arguments(wrapped, *args, **kwargs)
-        span_name = f"DSPy.{instance.__class__.__name__}.acall"
-
-        # Build span attributes
-        span_attributes = dict(
-            flatten_attributes(
-                {
-                    SpanAttributes.LLM_SYSTEM: "dspy",
-                    "gen_ai.operation.name": "acall",
-                    "dspy.span_kind": SPAN_KIND_LLM,
-                }
-            )
+        return await atrace_call(
+            self._tracer,
+            f"DSPy.{instance.__class__.__name__}.acall",
+            _lm_attributes("acall"),
+            lambda: wrapped(*args, **kwargs),
+            lambda span: _record_lm_request(span, wrapped, instance, args, kwargs),
+            _record_lm_response,
         )
-
-        # Add model name
-        if model_name := get_llm_model_name(instance):
-            span_attributes[SpanAttributes.LLM_REQUEST_MODEL] = model_name
-
-        with self._tracer.start_as_current_span(
-            span_name,
-            kind=SpanKind.CLIENT,
-            attributes=span_attributes,
-        ) as span:
-            try:
-                # Set request attributes
-                span.set_attribute(SpanAttributes.LLM_REQUEST_TYPE, "chat")
-
-                # Set input messages
-                for key, value in extract_llm_input_messages(arguments):
-                    span.set_attribute(key, value)
-
-                # Set invocation parameters
-                invocation_params = get_llm_invocation_parameters(instance, kwargs)
-                if invocation_params:
-                    span.set_attribute(SpanAttributes.LLM_HEADERS, safe_json_dumps(invocation_params))
-
-                    # Extract temperature and max_tokens if present
-                    if (temp := invocation_params.get("temperature")) is not None:
-                        span.set_attribute(SpanAttributes.LLM_REQUEST_TEMPERATURE, temp)
-                    if (max_tokens := invocation_params.get("max_tokens")) is not None:
-                        span.set_attribute(SpanAttributes.LLM_REQUEST_MAX_TOKENS, max_tokens)
-
-                # Set raw input
-                if should_send_prompts():
-                    span.set_attribute("gen_ai.request.input", safe_json_dumps(convert_to_dict(arguments)))
-
-                # Call the wrapped method
-                response = await wrapped(*args, **kwargs)
-
-                # Set response attributes
-                response_dict = convert_to_dict(response)
-
-                # Set response model if available
-                if isinstance(response_dict, dict) and (resp_model := response_dict.get("model")):
-                    span.set_attribute(SpanAttributes.LLM_RESPONSE_MODEL, resp_model)
-
-                # Set output messages
-                for key, value in extract_llm_output_messages(response):
-                    span.set_attribute(key, value)
-
-                # Set usage information
-                for key, value in extract_usage_info(response):
-                    span.set_attribute(key, value)
-
-                # Set raw output
-                if should_send_prompts():
-                    span.set_attribute("gen_ai.response.output", safe_json_dumps(response_dict))
-
-                span.set_status(Status(StatusCode.OK))
-                return response
-
-            except Exception as e:
-                span.set_status(Status(StatusCode.ERROR, str(e)))
-                span.record_exception(e)
-                logger.error(f"Exception in LMAsyncCallWrapper: {e}", exc_info=True)
-                return None
 
 
 class PredictForwardWrapper:
@@ -302,44 +224,36 @@ class PredictForwardWrapper:
         except ImportError:
             pass
 
-        signature = kwargs.get("signature", getattr(instance, "signature", None))
-        span_name = get_predict_span_name(instance)
-        bind_arguments(wrapped, *args, **kwargs)
+        def record_request(span: Span) -> None:
+            if should_send_prompts():
+                _set_input(span, get_input_value_from_method(wrapped, *args, **kwargs))
 
-        with self._tracer.start_as_current_span(
-            span_name,
+        def record_response(span: Span, prediction: Any) -> None:
+            if should_send_prompts():
+                signature = kwargs.get("signature", getattr(instance, "signature", None))
+                _set_output(span, prediction_to_output_dict(prediction, signature) if signature else prediction)
+
+        return trace_call(
+            self._tracer,
+            get_predict_span_name(instance),
+            {"dspy.span_kind": SPAN_KIND_CHAIN, "dspy.operation": "predict"},
+            lambda: wrapped(*args, **kwargs),
+            record_request,
+            record_response,
             kind=SpanKind.INTERNAL,
-            attributes={
-                "dspy.span_kind": SPAN_KIND_CHAIN,
-                "dspy.operation": "predict",
-            },
-        ) as span:
-            try:
-                # Set input
-                if should_send_prompts():
-                    input_value = get_input_value_from_method(wrapped, *args, **kwargs)
-                    span.set_attribute("gen_ai.request.input", input_value)
-                    span.set_attribute("gen_ai.request.input.mime_type", "application/json")
+        )
 
-                # Call the wrapped method
-                prediction = wrapped(*args, **kwargs)
 
-                # Set output
-                if should_send_prompts():
-                    output_dict = (
-                        prediction_to_output_dict(prediction, signature) if signature else convert_to_dict(prediction)
-                    )
-                    span.set_attribute("gen_ai.response.output", safe_json_dumps(output_dict))
-                    span.set_attribute("gen_ai.response.output.mime_type", "application/json")
-
-                span.set_status(Status(StatusCode.OK))
-                return prediction
-
-            except Exception as e:
-                span.set_status(Status(StatusCode.ERROR, str(e)))
-                span.record_exception(e)
-                logger.error(f"Exception in PredictForwardWrapper: {e}", exc_info=True)
-                return None
+def _record_module_request(
+    span: Span, wrapped: Callable[..., Any], instance: Any, args: Tuple[Any, ...], kwargs: Mapping[str, Any]
+) -> None:
+    if not should_send_prompts():
+        return
+    forward_method = getattr(instance.__class__, "forward", None)
+    if forward_method:
+        _set_input(span, get_input_value_from_method(forward_method, *args, **kwargs))
+    else:
+        _set_input(span, safe_json_dumps(bind_arguments(wrapped, *args, **kwargs)))
 
 
 class ModuleForwardWrapper:
@@ -369,51 +283,21 @@ class ModuleForwardWrapper:
             # Already instrumenting this instance, skip to avoid duplicate span
             return wrapped(*args, **kwargs)
 
-        span_name = f"DSPy.{instance.__class__.__name__}.forward"
-        arguments = bind_arguments(wrapped, *args, **kwargs)
-
         # Mark this instance as being instrumented
         new_instrumenting = instrumenting.copy()
         new_instrumenting.add(instance_id)
         token = _instrumenting_modules.set(new_instrumenting)
 
         try:
-            with self._tracer.start_as_current_span(
-                span_name,
+            return trace_call(
+                self._tracer,
+                f"DSPy.{instance.__class__.__name__}.forward",
+                {"dspy.span_kind": SPAN_KIND_CHAIN, "dspy.operation": "module"},
+                lambda: wrapped(*args, **kwargs),
+                lambda span: _record_module_request(span, wrapped, instance, args, kwargs),
+                _record_output,
                 kind=SpanKind.INTERNAL,
-                attributes={
-                    "dspy.span_kind": SPAN_KIND_CHAIN,
-                    "dspy.operation": "module",
-                },
-            ) as span:
-                try:
-                    # Set input
-                    if should_send_prompts():
-                        forward_method = getattr(instance.__class__, "forward", None)
-                        if forward_method:
-                            input_value = get_input_value_from_method(forward_method, *args, **kwargs)
-                        else:
-                            input_value = safe_json_dumps(arguments)
-
-                        span.set_attribute("gen_ai.request.input", input_value)
-                        span.set_attribute("gen_ai.request.input.mime_type", "application/json")
-
-                    # Call the wrapped method
-                    result = wrapped(*args, **kwargs)
-
-                    # Set output
-                    if should_send_prompts():
-                        span.set_attribute("gen_ai.response.output", safe_json_dumps(convert_to_dict(result)))
-                        span.set_attribute("gen_ai.response.output.mime_type", "application/json")
-
-                    span.set_status(Status(StatusCode.OK))
-                    return result
-
-                except Exception as e:
-                    span.set_status(Status(StatusCode.ERROR, str(e)))
-                    span.record_exception(e)
-                    logger.error(f"Exception in ModuleForwardWrapper: {e}", exc_info=True)
-                    return None
+            )
         finally:
             # Clean up: remove this instance from the tracking set
             _instrumenting_modules.reset(token)
@@ -446,52 +330,21 @@ class ModuleAsyncCallWrapper:
             # Already instrumenting this instance, skip to avoid duplicate span
             return await wrapped(*args, **kwargs)
 
-        span_name = f"DSPy.{instance.__class__.__name__}.acall"
-        arguments = bind_arguments(wrapped, *args, **kwargs)
-
         # Mark this instance as being instrumented
         new_instrumenting = instrumenting.copy()
         new_instrumenting.add(instance_id)
         token = _instrumenting_modules.set(new_instrumenting)
 
         try:
-            with self._tracer.start_as_current_span(
-                span_name,
+            return await atrace_call(
+                self._tracer,
+                f"DSPy.{instance.__class__.__name__}.acall",
+                {"dspy.span_kind": SPAN_KIND_CHAIN, "dspy.operation": "module_async"},
+                lambda: wrapped(*args, **kwargs),
+                lambda span: _record_module_request(span, wrapped, instance, args, kwargs),
+                _record_output,
                 kind=SpanKind.INTERNAL,
-                attributes={
-                    "dspy.span_kind": SPAN_KIND_CHAIN,
-                    "dspy.operation": "module_async",
-                },
-            ) as span:
-                try:
-                    # Set input
-                    # Try to get the forward method signature for input extraction
-                    if should_send_prompts():
-                        forward_method = getattr(instance.__class__, "forward", None)
-                        if forward_method:
-                            input_value = get_input_value_from_method(forward_method, *args, **kwargs)
-                        else:
-                            input_value = safe_json_dumps(arguments)
-
-                        span.set_attribute("gen_ai.request.input", input_value)
-                        span.set_attribute("gen_ai.request.input.mime_type", "application/json")
-
-                    # Call the wrapped method
-                    result = await wrapped(*args, **kwargs)
-
-                    # Set output
-                    if should_send_prompts():
-                        span.set_attribute("gen_ai.response.output", safe_json_dumps(convert_to_dict(result)))
-                        span.set_attribute("gen_ai.response.output.mime_type", "application/json")
-
-                    span.set_status(Status(StatusCode.OK))
-                    return result
-
-                except Exception as e:
-                    span.set_status(Status(StatusCode.ERROR, str(e)))
-                    span.record_exception(e)
-                    logger.error(f"Exception in ModuleAsyncCallWrapper: {e}", exc_info=True)
-                    return None
+            )
         finally:
             # Clean up: remove this instance from the tracking set
             _instrumenting_modules.reset(token)
@@ -515,45 +368,28 @@ class RetrieverForwardWrapper:
         if should_suppress_instrumentation():
             return wrapped(*args, **kwargs)
 
-        span_name = f"DSPy.{instance.__class__.__name__}.forward"
-        bind_arguments(wrapped, *args, **kwargs)
+        def record_request(span: Span) -> None:
+            if should_send_prompts():
+                _set_input(span, get_input_value_from_method(wrapped, *args, **kwargs))
 
-        with self._tracer.start_as_current_span(
-            span_name,
-            kind=SpanKind.CLIENT,
-            attributes={
-                "dspy.span_kind": SPAN_KIND_RETRIEVER,
-                "dspy.operation": "retrieve",
-            },
-        ) as span:
-            try:
-                # Set input
-                if should_send_prompts():
-                    input_value = get_input_value_from_method(wrapped, *args, **kwargs)
-                    span.set_attribute("gen_ai.request.input", input_value)
-                    span.set_attribute("gen_ai.request.input.mime_type", "application/json")
+        def record_response(span: Span, prediction: Any) -> None:
+            if not should_send_prompts():
+                return
+            _set_output(span, prediction)
 
-                # Call the wrapped method
-                prediction = wrapped(*args, **kwargs)
+            # Extract documents from prediction
+            if isinstance(prediction, dict) and (passages := prediction.get("passages")):
+                for i, passage_text in enumerate(passages):
+                    span.set_attribute(f"retrieval.documents.{i}.content", text_or_type_name(passage_text))
 
-                # Extract documents from prediction
-                if should_send_prompts() and isinstance(prediction, dict) and (passages := prediction.get("passages")):
-                    for i, passage_text in enumerate(passages):
-                        span.set_attribute(f"retrieval.documents.{i}.content", text_or_type_name(passage_text))
-
-                # Set output
-                if should_send_prompts():
-                    span.set_attribute("gen_ai.response.output", safe_json_dumps(convert_to_dict(prediction)))
-                    span.set_attribute("gen_ai.response.output.mime_type", "application/json")
-
-                span.set_status(Status(StatusCode.OK))
-                return prediction
-
-            except Exception as e:
-                span.set_status(Status(StatusCode.ERROR, str(e)))
-                span.record_exception(e)
-                logger.error(f"Exception in RetrieverForwardWrapper: {e}", exc_info=True)
-                return None
+        return trace_call(
+            self._tracer,
+            f"DSPy.{instance.__class__.__name__}.forward",
+            {"dspy.span_kind": SPAN_KIND_RETRIEVER, "dspy.operation": "retrieve"},
+            lambda: wrapped(*args, **kwargs),
+            record_request,
+            record_response,
+        )
 
 
 class EmbedderCallWrapper:
@@ -574,54 +410,35 @@ class EmbedderCallWrapper:
         if should_suppress_instrumentation():
             return wrapped(*args, **kwargs)
 
-        arguments = bind_arguments(wrapped, *args, **kwargs)
-        input_texts = arguments.get("texts") or (args[0] if args else [])
-        span_name = f"DSPy.{instance.__class__.__name__}.__call__"
+        def record_request(span: Span) -> None:
+            # Set model name
+            if model_name := getattr(instance, "name", None):
+                span.set_attribute("gen_ai.request.model", str(model_name))
 
-        with self._tracer.start_as_current_span(
-            span_name,
-            kind=SpanKind.CLIENT,
-            attributes={
-                "dspy.span_kind": SPAN_KIND_EMBEDDING,
-                "dspy.operation": "embedding",
-            },
-        ) as span:
-            try:
-                # Set model name
-                if model_name := getattr(instance, "name", None):
-                    span.set_attribute("gen_ai.request.model", str(model_name))
+            # Set input texts
+            if should_send_prompts():
+                input_texts = bind_arguments(wrapped, *args, **kwargs).get("texts") or (args[0] if args else [])
+                _set_input(span, safe_json_dumps(input_texts), "text/plain")
+                if isinstance(input_texts, list):
+                    for i, text in enumerate(input_texts):
+                        span.set_attribute(f"gen_ai.embeddings.{i}.text", text_or_type_name(text))
 
-                # Set input texts
-                if should_send_prompts():
-                    if isinstance(input_texts, list):
-                        for i, text in enumerate(input_texts):
-                            span.set_attribute(f"gen_ai.embeddings.{i}.text", text_or_type_name(text))
+        def record_response(span: Span, response: Any) -> None:
+            # Set embedding outputs (vectors)
+            if isinstance(response, list):
+                for i, embedding in enumerate(response):
+                    if hasattr(embedding, "tolist"):
+                        span.set_attribute(f"gen_ai.embeddings.{i}.vector", str(embedding.tolist()))
+            _record_output(span, response)
 
-                    span.set_attribute("gen_ai.request.input", safe_json_dumps(input_texts))
-                    span.set_attribute("gen_ai.request.input.mime_type", "text/plain")
-
-                # Call the wrapped method
-                response = wrapped(*args, **kwargs)
-
-                # Set embedding outputs (vectors)
-                if isinstance(response, list):
-                    for i, embedding in enumerate(response):
-                        if hasattr(embedding, "tolist"):
-                            embedding_vector = embedding.tolist()
-                            span.set_attribute(f"gen_ai.embeddings.{i}.vector", str(embedding_vector))
-
-                if should_send_prompts():
-                    span.set_attribute("gen_ai.response.output", safe_json_dumps(convert_to_dict(response)))
-                    span.set_attribute("gen_ai.response.output.mime_type", "application/json")
-
-                span.set_status(Status(StatusCode.OK))
-                return response
-
-            except Exception as e:
-                span.set_status(Status(StatusCode.ERROR, str(e)))
-                span.record_exception(e)
-                logger.error(f"Exception in EmbedderCallWrapper: {e}", exc_info=True)
-                return None
+        return trace_call(
+            self._tracer,
+            f"DSPy.{instance.__class__.__name__}.__call__",
+            {"dspy.span_kind": SPAN_KIND_EMBEDDING, "dspy.operation": "embedding"},
+            lambda: wrapped(*args, **kwargs),
+            record_request,
+            record_response,
+        )
 
 
 class ModuleForwardSyncWrapper:
@@ -646,58 +463,70 @@ class ModuleForwardSyncWrapper:
             # Already instrumenting this instance, skip to avoid duplicate span
             return wrapped(*args, **kwargs)
 
-        # Get the module class name (e.g., "UpperModule", "ReAct", "ChainOfThought")
-        module_class_name = instance.__class__.__name__
-        operation_name = f"DSPy.{module_class_name}.forward"
-
         # Mark this instance as being instrumented
         new_instrumenting = instrumenting.copy()
         new_instrumenting.add(instance_id)
-        token_ctx = _instrumenting_modules.set(new_instrumenting)
+        token = _instrumenting_modules.set(new_instrumenting)
+
+        # Get the module class name (e.g., "UpperModule", "ReAct", "ChainOfThought")
+        module_class_name = instance.__class__.__name__
+
+        def call() -> Any:
+            # Call the actual forward method with suppression to avoid duplicate spans
+            suppression = context_api.attach(context_api.set_value(_SUPPRESS_INSTRUMENTATION_KEY, True))
+            try:
+                return wrapped(*args, **kwargs)
+            finally:
+                context_api.detach(suppression)
+
+        def record_request(span: Span) -> None:
+            if should_send_prompts() and (args or kwargs):
+                _set_input(span, safe_json_dumps(convert_to_dict({"args": args, "kwargs": kwargs})))
+
+        def record_response(span: Span, response: Any) -> None:
+            if response is not None:
+                _record_output(span, response)
 
         try:
-            with self._tracer.start_as_current_span(
-                operation_name,
-                kind=SpanKind.INTERNAL,
-                attributes={
+            return trace_call(
+                self._tracer,
+                f"DSPy.{module_class_name}.forward",
+                {
                     "dspy.span_kind": SPAN_KIND_CHAIN,
                     "dspy.operation": "forward",
                     "dspy.module_type": module_class_name,
                 },
-            ) as span:
-                try:
-                    # Call the actual forward method with suppression to avoid duplicate spans
-                    from opentelemetry.context import attach, detach, set_value
-
-                    token = attach(set_value(_SUPPRESS_INSTRUMENTATION_KEY, True))
-                    try:
-                        response = wrapped(*args, **kwargs)
-                    finally:
-                        detach(token)
-
-                    # Extract input arguments
-                    if should_send_prompts() and (args or kwargs):
-                        span.set_attribute(
-                            "gen_ai.request.input", safe_json_dumps(convert_to_dict({"args": args, "kwargs": kwargs}))
-                        )
-                        span.set_attribute("gen_ai.request.input.mime_type", "application/json")
-
-                    # Extract output
-                    if should_send_prompts() and response is not None:
-                        span.set_attribute("gen_ai.response.output", safe_json_dumps(convert_to_dict(response)))
-                        span.set_attribute("gen_ai.response.output.mime_type", "application/json")
-
-                    span.set_status(Status(StatusCode.OK))
-                    return response
-
-                except Exception as e:
-                    span.set_status(Status(StatusCode.ERROR, str(e)))
-                    span.record_exception(e)
-                    logger.error(f"Exception in ModuleForwardSyncWrapper: {e}", exc_info=True)
-                    return None
+                call,
+                record_request,
+                record_response,
+                kind=SpanKind.INTERNAL,
+            )
         finally:
             # Clean up: remove this instance from the tracking set
-            _instrumenting_modules.reset(token_ctx)
+            _instrumenting_modules.reset(token)
+
+
+def _tool_name(instance: Any) -> str:
+    return getattr(instance, "name", "unknown_tool")
+
+
+def _tool_attributes(instance: Any, operation: str) -> Dict[str, Any]:
+    return {
+        "dspy.span_kind": "tool",
+        "dspy.operation": operation,
+        "dspy.tool.name": _tool_name(instance),
+        "dspy.tool.description": getattr(instance, "desc", None) or "",
+    }
+
+
+def _record_tool_request(span: Span, kwargs: Mapping[str, Any]) -> None:
+    if should_send_prompts() and kwargs:
+        _set_input(span, safe_json_dumps(convert_to_dict(kwargs)))
+
+
+def _record_tool_response(span: Span, response: Any) -> None:
+    if response is not None:
+        _record_output(span, response)
 
 
 class ToolCallWrapper:
@@ -713,43 +542,15 @@ class ToolCallWrapper:
         if should_suppress_instrumentation():
             return wrapped(*args, **kwargs)
 
-        tool_name = getattr(instance, "name", "unknown_tool")
-        operation_name = f"DSPy.Tool.{tool_name}"
-
-        tool_desc = getattr(instance, "desc", None) or ""
-
-        with self._tracer.start_as_current_span(
-            operation_name,
+        return trace_call(
+            self._tracer,
+            f"DSPy.Tool.{_tool_name(instance)}",
+            _tool_attributes(instance, "tool_call"),
+            lambda: wrapped(*args, **kwargs),
+            lambda span: _record_tool_request(span, kwargs),
+            _record_tool_response,
             kind=SpanKind.INTERNAL,
-            attributes={
-                "dspy.span_kind": "tool",
-                "dspy.operation": "tool_call",
-                "dspy.tool.name": tool_name,
-                "dspy.tool.description": tool_desc,
-            },
-        ) as span:
-            try:
-                # Extract input arguments
-                if should_send_prompts() and kwargs:
-                    span.set_attribute("gen_ai.request.input", safe_json_dumps(convert_to_dict(kwargs)))
-                    span.set_attribute("gen_ai.request.input.mime_type", "application/json")
-
-                # Call the actual tool function
-                response = wrapped(*args, **kwargs)
-
-                # Extract output
-                if should_send_prompts() and response is not None:
-                    span.set_attribute("gen_ai.response.output", safe_json_dumps(convert_to_dict(response)))
-                    span.set_attribute("gen_ai.response.output.mime_type", "application/json")
-
-                span.set_status(Status(StatusCode.OK))
-                return response
-
-            except Exception as e:
-                span.set_status(Status(StatusCode.ERROR, str(e)))
-                span.record_exception(e)
-                logger.error(f"Exception in ToolCallWrapper: {e}", exc_info=True)
-                return None
+        )
 
 
 class ToolAsyncCallWrapper:
@@ -765,39 +566,12 @@ class ToolAsyncCallWrapper:
         if should_suppress_instrumentation():
             return await wrapped(*args, **kwargs)
 
-        tool_name = getattr(instance, "name", "unknown_tool")
-        operation_name = f"DSPy.Tool.{tool_name}"
-        tool_desc = getattr(instance, "desc", None) or ""
-
-        with self._tracer.start_as_current_span(
-            operation_name,
+        return await atrace_call(
+            self._tracer,
+            f"DSPy.Tool.{_tool_name(instance)}",
+            _tool_attributes(instance, "tool_acall"),
+            lambda: wrapped(*args, **kwargs),
+            lambda span: _record_tool_request(span, kwargs),
+            _record_tool_response,
             kind=SpanKind.INTERNAL,
-            attributes={
-                "dspy.span_kind": "tool",
-                "dspy.operation": "tool_acall",
-                "dspy.tool.name": tool_name,
-                "dspy.tool.description": tool_desc,
-            },
-        ) as span:
-            try:
-                # Extract input arguments
-                if should_send_prompts() and kwargs:
-                    span.set_attribute("gen_ai.request.input", safe_json_dumps(convert_to_dict(kwargs)))
-                    span.set_attribute("gen_ai.request.input.mime_type", "application/json")
-
-                # Call the actual async tool function
-                response = await wrapped(*args, **kwargs)
-
-                # Extract output
-                if should_send_prompts() and response is not None:
-                    span.set_attribute("gen_ai.response.output", safe_json_dumps(convert_to_dict(response)))
-                    span.set_attribute("gen_ai.response.output.mime_type", "application/json")
-
-                span.set_status(Status(StatusCode.OK))
-                return response
-
-            except Exception as e:
-                span.set_status(Status(StatusCode.ERROR, str(e)))
-                span.record_exception(e)
-                logger.error(f"Exception in ToolAsyncCallWrapper: {e}", exc_info=True)
-                return None
+        )
