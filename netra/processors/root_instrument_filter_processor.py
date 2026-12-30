@@ -37,7 +37,7 @@ ROOT_BLOCK_CANDIDATE_FIELD = "_netra_root_block_candidate"
 # root-instrument filtering silently drops nothing, so it must not be swallowed —
 # but it is a structural condition, not a per-span one, so it is reported loudly
 # once and at DEBUG thereafter rather than once per ending span.
-_marker_failure_lock = threading.Lock()
+_marker_failure_lock = threading.RLock()
 _marker_failure_reported = False
 
 
@@ -85,7 +85,11 @@ def _report_marker_failure(span: ReadableSpan) -> None:
 # clock only starts when a candidate *ends*, so a long-lived root is never
 # evicted while still active, and ended entries survive long enough for
 # late-exporting children to still find their dropped ancestor's parent.
-_root_candidates_lock = threading.Lock()
+#
+# The lock is re-entrant because garbage collection can run while it is held and end
+# (or start) a span on the same thread. The registry can therefore change between any two
+# steps of a locked section, so none of them iterates over it or relies on an earlier check.
+_root_candidates_lock = threading.RLock()
 ROOT_BLOCK_CANDIDATES: "OrderedDict[int, tuple[Optional[SpanContext], Optional[float]]]" = OrderedDict()
 
 
@@ -100,8 +104,13 @@ def get_root_block_candidates() -> Dict[int, Optional[SpanContext]]:
         A plain dict mapping each candidate span's ID to the ``SpanContext`` of
         its parent (``None`` for a candidate that is itself a trace root).
     """
+    snapshot: Dict[int, Optional[SpanContext]] = {}
     with _root_candidates_lock:
-        return {span_id: parent_ctx for span_id, (parent_ctx, _ended_at) in ROOT_BLOCK_CANDIDATES.items()}
+        for span_id in list(ROOT_BLOCK_CANDIDATES):
+            entry = ROOT_BLOCK_CANDIDATES.get(span_id)
+            if entry is not None:
+                snapshot[span_id] = entry[0]
+    return snapshot
 
 
 def root_block_candidates_contains(span_ids: Set[int]) -> bool:
@@ -120,7 +129,10 @@ def root_block_candidates_contains(span_ids: Set[int]) -> bool:
     if not span_ids:
         return False
     with _root_candidates_lock:
-        return any(span_id in ROOT_BLOCK_CANDIDATES for span_id in span_ids)
+        for span_id in span_ids:
+            if span_id in ROOT_BLOCK_CANDIDATES:
+                return True
+    return False
 
 
 class RootInstrumentFilterProcessor(SpanProcessor):  # type: ignore[misc]
@@ -413,7 +425,8 @@ class RootInstrumentFilterProcessor(SpanProcessor):  # type: ignore[misc]
         cutoff = time.monotonic() - _ROOT_CANDIDATE_TTL_SECONDS
         with _root_candidates_lock:
             while ROOT_BLOCK_CANDIDATES:
-                _, (_, ended_at) = next(iter(ROOT_BLOCK_CANDIDATES.items()))
-                if ended_at is None or ended_at > cutoff:
+                oldest_id = next(iter(ROOT_BLOCK_CANDIDATES))
+                entry = ROOT_BLOCK_CANDIDATES.get(oldest_id)
+                if entry is not None and (entry[1] is None or entry[1] > cutoff):
                     break
-                ROOT_BLOCK_CANDIDATES.popitem(last=False)
+                ROOT_BLOCK_CANDIDATES.pop(oldest_id, None)

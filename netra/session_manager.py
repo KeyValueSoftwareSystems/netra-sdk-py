@@ -53,6 +53,9 @@ _ENTITY_STACK_KEYS: Dict[str, str] = {
     "span": "netra.span_stack",
 }
 
+# Kept in the OTel context, but owned by the code that opened the entity.
+ENTITY_CONTEXT_KEYS = frozenset(_ENTITY_STACK_KEYS.values())
+
 
 class _EntityFrame:
     """A single frame on an entity stack: a per-push identity holding the entity name.
@@ -105,7 +108,9 @@ _active_spans_var: "contextvars.ContextVar[Tuple[trace.Span, ...]]" = contextvar
 # garbage-collected, so spans ended on deferred paths (generators, streams)
 # cannot leak it.
 _span_entity_frames: "weakref.WeakKeyDictionary[trace.Span, Tuple[str, object]]" = weakref.WeakKeyDictionary()
-_span_entity_frames_lock = threading.Lock()
+# Re-entrant, because garbage collection can run while it is held and close a generator
+# whose cleanup starts or renames a span.
+_span_entity_frames_lock = threading.RLock()
 
 
 def _read_entity_frames(entity_type: str) -> Tuple[_EntityFrame, ...]:

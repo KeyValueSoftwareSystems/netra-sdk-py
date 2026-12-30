@@ -12,11 +12,14 @@ status UNSET instead of ERROR.
 import asyncio
 import contextlib
 import gc
+import json
 import threading
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, AsyncIterator, Callable, Iterator, List, Optional
 
 import pytest
+from opentelemetry.instrumentation.utils import is_instrumentation_enabled, suppress_instrumentation
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -27,6 +30,7 @@ import netra.session_manager as session_manager_module
 from netra.decorators import task, workflow
 from netra.processors.root_span_processor import RootSpanProcessor
 from netra.processors.session_span_processor import SessionSpanProcessor
+from netra.prompts.context import use_prompt
 from netra.session_manager import SessionManager
 from netra.span_wrapper import SpanWrapper
 
@@ -737,6 +741,221 @@ class TestSessionIdsInGenerators:
         _run_in_thread(lambda: list(stream))
 
         assert self._ids(exporter, "step1", "step3", "work") == ["S1", "S1", "S1"]
+
+
+class TestReaderContextInGenerators:
+    """Everything the reader puts in the OpenTelemetry context reaches the body, by the same rule as ids."""
+
+    PROMPT_ATTR = "netra.prompt.identity"
+
+    @staticmethod
+    def _prompt(prompt_id: str) -> Any:
+        return use_prompt({"promptId": prompt_id, "versionNumber": 1})
+
+    def _prompt_ids(self, exporter: InMemorySpanExporter, *names: str) -> List[Optional[str]]:
+        recorded = [_finished(exporter, name).attributes.get(self.PROMPT_ATTR) for name in names]
+        return [json.loads(value)[0]["id"] if value else None for value in recorded]
+
+    @pytest.mark.parametrize("kind", ["generator", "async-generator", "function"])
+    def test_a_prompt_around_the_loop_tags_the_spans_of_the_body(
+        self, exporter: InMemorySpanExporter, kind: str
+    ) -> None:
+        stream = _run_in_thread(TestSessionIdsInGenerators._body(kind)) if kind != "async-generator" else None
+
+        async def main() -> None:
+            source = stream if stream is not None else TestSessionIdsInGenerators._body(kind)()
+            with self._prompt("around"):
+                if hasattr(source, "__aiter__"):
+                    async for _ in source:
+                        pass
+                else:
+                    list(source)
+
+        _run_in_thread(lambda: asyncio.run(main()))
+
+        assert self._prompt_ids(exporter, "step1", "step2", "step3") == ["around"] * 3
+
+    def test_a_prompt_set_between_items_applies_until_the_reader_leaves_it(
+        self, exporter: InMemorySpanExporter
+    ) -> None:
+        def run() -> None:
+            stream = TestSessionIdsInGenerators._body("generator")()
+            next(stream)
+            with self._prompt("between"):
+                next(stream)
+            next(stream, None)
+
+        _run_in_thread(run)
+
+        assert self._prompt_ids(exporter, "step1", "step2", "step3") == [None, "between", None]
+
+    def test_a_prompt_the_body_opened_outlasts_an_unchanged_reader(self, exporter: InMemorySpanExporter) -> None:
+        @task(name="work")
+        def work() -> Iterator[int]:
+            with self._prompt("body"):
+                yield 1
+                _record("step2")
+                yield 2
+                _record("step3")
+
+        def run() -> None:
+            stream = work()
+            with self._prompt("reader"):
+                next(stream)
+                _record("reader-span")
+                next(stream)
+                with self._prompt("reader-later"):
+                    next(stream, None)
+
+        _run_in_thread(run)
+
+        names = ("step2", "reader-span", "step3")
+        assert self._prompt_ids(exporter, *names) == ["body", "reader", "reader-later"]
+
+    @pytest.mark.parametrize("kind", ["generator", "async-generator", "function"])
+    def test_suppression_by_the_reader_is_honoured_in_the_body(self, exporter: InMemorySpanExporter, kind: str) -> None:
+        seen: List[bool] = []
+
+        def body() -> Iterator[int]:
+            for item in range(3):
+                seen.append(is_instrumentation_enabled())
+                yield item
+
+        @task(name="work")
+        def generator() -> Iterator[int]:
+            yield from body()
+
+        @task(name="work")
+        async def async_generator() -> AsyncIterator[int]:
+            for item in body():
+                yield item
+
+        @task(name="work")
+        def function() -> Any:
+            return body()
+
+        work = {"generator": generator, "async-generator": async_generator, "function": function}[kind]
+
+        async def read(stream: Any) -> None:
+            if hasattr(stream, "__aiter__"):
+                await anext(stream)
+            else:
+                next(stream)
+
+        async def main() -> None:
+            stream = work()
+            await read(stream)
+            with suppress_instrumentation():
+                await read(stream)
+            await read(stream)
+
+        _run_in_thread(lambda: asyncio.run(main()))
+
+        assert seen == [True, False, True]
+
+    def test_the_span_and_entity_of_the_reader_stay_out_of_the_body(self, exporter: InMemorySpanExporter) -> None:
+        stacks: List[Any] = []
+
+        @task(name="work")
+        def work() -> Iterator[int]:
+            for item in range(2):
+                _record(f"step{item}")
+                stacks.append(SessionManager.get_stack_info()["workflows"])
+                yield item
+
+        @workflow(name="reader")
+        def reader() -> None:
+            with self._prompt("p"), _span("open"):
+                list(stream)
+
+        stream = _run_in_thread(work)
+        _run_in_thread(reader)
+
+        work_id = _finished(exporter, "work").context.span_id
+        assert [_finished(exporter, f"step{item}").parent.span_id for item in range(2)] == [work_id, work_id]
+        assert stacks == [[], []]
+
+
+def test_a_span_the_body_registered_is_still_found_at_the_next_item(exporter: InMemorySpanExporter) -> None:
+    found: List[Any] = []
+
+    @task(name="work")
+    def work() -> Iterator[int]:
+        with SpanWrapper("inner"):
+            yield 1
+            found.append(SessionManager.get_current_span())
+            SessionManager.set_custom_event("noted", {"at": "second item"})
+            yield 2
+
+    def run() -> None:
+        registered = [SessionManager.get_current_span() for _ in work()]
+        assert registered == [None, None]
+        _assert_no_registered_spans()
+
+    _run_in_thread(run)
+
+    assert [span.name for span in found] == ["inner"]
+
+
+def test_closing_a_stream_whose_body_is_already_being_closed(exporter: InMemorySpanExporter) -> None:
+    """At loop shutdown asyncio closes the stream and its body at the same time."""
+
+    async def body() -> AsyncIterator[int]:
+        try:
+            yield 1
+        finally:
+            await asyncio.sleep(0)
+
+    async def main() -> None:
+        items = body()
+
+        @task(name="work")
+        def work() -> Any:
+            return items
+
+        stream = work()
+        await anext(stream)
+        closing = asyncio.ensure_future(items.aclose())  # type: ignore[attr-defined]
+        await asyncio.sleep(0)
+        await stream.aclose()
+        await closing
+
+    _run_in_thread(lambda: asyncio.run(main()))
+
+    assert _only_span(exporter).attributes.get(CANCELLED_ATTR) is True
+
+
+class _Argument:
+    """An argument whose lifetime a test can follow."""
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+def test_an_argument_the_body_is_done_with_is_released(exporter: InMemorySpanExporter, is_async: bool) -> None:
+    @task(name="work")
+    def generator(argument: Any) -> Iterator[int]:
+        yield 1
+        del argument
+        yield 2
+
+    @task(name="work")
+    async def async_generator(argument: Any) -> AsyncIterator[int]:
+        yield 1
+        del argument
+        yield 2
+
+    async def main() -> List[bool]:
+        argument = _Argument()
+        reference = weakref.ref(argument)
+        stream: Any = async_generator(argument) if is_async else generator(argument)
+        del argument
+        is_alive = []
+        for _ in range(2):
+            _ = await anext(stream) if is_async else next(stream)
+            gc.collect()
+            is_alive.append(reference() is not None)
+        return is_alive
+
+    assert _run_in_thread(lambda: asyncio.run(main())) == [True, False]
 
 
 def test_the_parent_is_the_span_active_at_the_call_not_at_the_read(exporter: InMemorySpanExporter) -> None:

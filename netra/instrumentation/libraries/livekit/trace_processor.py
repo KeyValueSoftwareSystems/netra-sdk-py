@@ -245,7 +245,9 @@ def _numeric(value: Any) -> Optional[float]:
 # ends cannot leak. One turn records at a time per session, so a call id identifies
 # exactly one candidate.
 _user_turn_spans: "weakref.WeakValueDictionary[int, Span]" = weakref.WeakValueDictionary()
-_user_turn_lock = threading.Lock()
+# This lock and the ones below are re-entrant, because garbage collection can end a span
+# while they are held.
+_user_turn_lock = threading.RLock()
 
 # Streaming transcript for the open ``user_turn`` in each call, built from LiveKit's
 # ``user_input_transcribed`` events. LiveKit only writes ``lk.user_transcript`` onto
@@ -296,9 +298,11 @@ def _deregister_user_turn_span(span: ReadableSpan) -> None:
     if context is None:
         return
     with _user_turn_lock:
-        for call_id, registered in list(_user_turn_spans.items()):
-            if registered.get_span_context().span_id == context.span_id:
-                del _user_turn_spans[call_id]
+        for reference in _user_turn_spans.valuerefs():  # a list, unlike ``items()``
+            registered = reference()
+            if registered is not None and registered.get_span_context().span_id == context.span_id:
+                call_id = reference.key
+                _user_turn_spans.pop(call_id, None)
                 _user_transcripts.pop(call_id, None)
                 return
 
@@ -407,8 +411,7 @@ def record_stt_usage(call_id: int, metrics_payload: Any) -> None:
 
     The lookup and the accumulating write are held under one lock: the write is a
     read-modify-write of the totals on the span, so two samples landing at once
-    would otherwise lose one. Nothing on the write path reads the registry, so the
-    lock cannot be re-entered.
+    would otherwise lose one.
 
     Args:
         call_id: The call the metrics belong to — the ``livekit-call`` span's own
@@ -463,7 +466,7 @@ class _ConversationRecorder:
         self._prompts: list[Dict[str, Any]] = []
         self._completions: list[Dict[str, Any]] = []
         self._truncated = False
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._holds_system_prompt = hold_system_prompt
         self._held_system_prompt: Optional[Dict[str, Any]] = None
 
@@ -626,7 +629,7 @@ class SpanMappingProcessor(SpanProcessor):  # type: ignore[misc]
         # a span that somehow never ends cannot leak. Guarded by a lock because
         # spans can start and end on threads other than the agent's event loop.
         self._io_parents: "weakref.WeakValueDictionary[int, Span]" = weakref.WeakValueDictionary()
-        self._io_parents_lock = threading.Lock()
+        self._io_parents_lock = threading.RLock()
 
         # Deferred call-span close: if speaking spans are still open when
         # agent_session ends, the root close is deferred until they all end.
@@ -634,7 +637,7 @@ class SpanMappingProcessor(SpanProcessor):  # type: ignore[misc]
         self._open_speaking_counts: Dict[int, int] = {}
         # trace_id -> (call_span_id, Optional[Status]) for deferred closes.
         self._pending_closes: Dict[int, Tuple[int, Any]] = {}
-        self._speaking_lock = threading.Lock()
+        self._speaking_lock = threading.RLock()
 
     def on_start(self, span: Span, parent_context: Optional[otel_context.Context] = None) -> None:
         """Stamp the Netra markers and install the mapping wrappers on a LiveKit span.

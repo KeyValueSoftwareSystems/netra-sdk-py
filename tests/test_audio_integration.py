@@ -892,6 +892,64 @@ class TestTeardownWithSlowUploads:
         assert self._is_session_end(session_end[2])
         assert all(answered <= session_end[0] for _, answered, _ in requests[:-1])
 
+    @pytest.mark.parametrize(
+        ("frame_count", "seconds"), [(1, 1.8), (12, 1.0)], ids=["one-chunk-1.8s", "twelve-chunks-1.0s"]
+    )
+    def test_the_budget_covers_a_slow_endpoint(
+        self, monkeypatch: pytest.MonkeyPatch, frame_count: int, seconds: float
+    ) -> None:
+        sender, requests = self._run(
+            monkeypatch,
+            lambda n: seconds,
+            frames_before_the_end=frame_count,
+            seconds_before_the_end=0.0,
+            max_batch_frames=1,
+        )
+
+        chunks = [request for _, _, request in requests if request.content]
+        assert [request.headers[HEADER_SEQUENCE] for request in chunks] == [str(n) for n in range(frame_count)]
+        assert self._is_session_end(requests[-1][2])
+        assert sender.stats.session_last_sent is True
+        assert sender.stats.frames_dropped == 0
+        assert sender.stats.drain_status == AUDIO_DRAIN_STATUS_COMPLETE
+
+    def test_the_budget_never_exceeds_the_maximum(self) -> None:
+        sender = build_sender("http://ingest.invalid/telemetry/v1/audio/chunk", max_batch_frames=1)
+        enqueue_frames(sender, 100, role=SpeakerRole.USER, span_id=USER_SPAN_ID)
+
+        assert sender._estimate_drain_timeout() == 30.0
+
+    def test_no_chunk_is_retried_after_the_session_end_request(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        requests: List[httpx.Request] = []
+        loop = _VirtualTimeLoop()
+        monkeypatch.setattr(audio_sender_module.time, "monotonic", loop.time)
+
+        async def answer(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            if not self._is_session_end(request):
+                await asyncio.sleep(5.0)
+                raise httpx.ReadTimeout("no answer", request=request)
+            return httpx.Response(200)
+
+        async def drive() -> AudioChunkSender:
+            sender = build_sender("http://ingest.invalid/telemetry/v1/audio/chunk", max_batch_frames=1)
+            await sender.start()
+            await sender._client.aclose()
+            sender._client = httpx.AsyncClient(transport=httpx.MockTransport(answer))
+            enqueue_frames(sender, 6, role=SpeakerRole.USER, span_id=USER_SPAN_ID)
+            await asyncio.sleep(0)
+            await sender.end_session()
+            return sender
+
+        try:
+            sender = loop.run_until_complete(drive())
+        finally:
+            loop.close()
+
+        assert [self._is_session_end(request) for request in requests].index(True) == len(requests) - 1
+        assert sender.stats.session_last_sent is True
+        assert sender.stats.drain_status == AUDIO_DRAIN_STATUS_ABORTED
+
     def test_uploads_holding_every_slot_do_not_stop_the_session_end_request(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

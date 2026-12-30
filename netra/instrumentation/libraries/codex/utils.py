@@ -318,7 +318,9 @@ class TurnState:
 # Keyed by turn id. TurnHandle / AsyncTurnHandle are slots dataclasses without
 # __weakref__, so per-turn state cannot live on the handle itself.
 _turns: dict[str, TurnState] = {}
-_turns_lock = threading.Lock()
+# Re-entrant, because garbage collection can close an abandoned turn stream, which releases
+# its turn, while the lock is held.
+_turns_lock = threading.RLock()
 
 
 def _input_messages(input_items: Any, params: Any) -> list[dict[str, str]]:
@@ -522,7 +524,7 @@ def finish_open_turns_for_client(client: Any) -> None:
         None
     """
     with _turns_lock:
-        orphaned = [state for state in _turns.values() if state.client is client]
+        orphaned = [state for state in list(_turns.values()) if state.client is client]
         for state in orphaned:
             if state.turn_id is not None:
                 _turns.pop(state.turn_id, None)

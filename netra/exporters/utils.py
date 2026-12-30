@@ -20,7 +20,8 @@ logger = get_logger(__name__)
 LOCAL_BLOCKED_SPANS_ATTR = "netra.local_blocked_spans"
 LOCAL_BLOCKED_FLAG_ATTR = "netra.local_blocked"
 
-_trial_status_lock = threading.Lock()
+# Re-entrant, because garbage collection can end, and so export, a span while it is held.
+_trial_status_lock = threading.RLock()
 _trial_blocked_at: Optional[float] = None
 _blocked_trace_ids: Set[str] = set()
 
@@ -36,23 +37,26 @@ def set_trial_blocked(blocked: bool) -> None:
         blocked: True to start the 15-minute blocking period, False to reset
     """
     global _trial_blocked_at
+    now = time.time()
     with _trial_status_lock:
-        if blocked:
-            if _trial_blocked_at is None:
-                # Start a new 15-minute blocking period
-                _trial_blocked_at = time.time()
-                logger.notice(
-                    "netra: Trial/quota exhausted: blocking span export for %d seconds (15 minutes)",
-                    get_trial_block_duration_seconds(),
-                )
-            else:
-                elapsed = time.time() - _trial_blocked_at
-                remaining = get_trial_block_duration_seconds() - elapsed
-                logger.debug("Trial already blocked: %d seconds remaining", max(0, int(remaining)))
-        else:
-            if _trial_blocked_at is not None:
-                logger.info("Trial blocking manually reset")
+        blocked_at = _trial_blocked_at
+        if not blocked:
             _trial_blocked_at = None
+        elif blocked_at is None:
+            # Start a new 15-minute blocking period
+            _trial_blocked_at = now
+
+    if not blocked:
+        if blocked_at is not None:
+            logger.info("Trial blocking manually reset")
+    elif blocked_at is None:
+        logger.notice(
+            "netra: Trial/quota exhausted: blocking span export for %d seconds (15 minutes)",
+            get_trial_block_duration_seconds(),
+        )
+    else:
+        remaining = get_trial_block_duration_seconds() - (now - blocked_at)
+        logger.debug("Trial already blocked: %d seconds remaining", max(0, int(remaining)))
 
 
 def is_trial_blocked() -> bool:
@@ -67,17 +71,17 @@ def is_trial_blocked() -> bool:
     global _trial_blocked_at
 
     with _trial_status_lock:
-        if _trial_blocked_at is None:
+        blocked_at = _trial_blocked_at
+        if blocked_at is None:
             return False
 
         # Check if 15 minutes have passed since blocking started
-        elapsed = time.time() - _trial_blocked_at
-        if elapsed >= get_trial_block_duration_seconds():
-            _trial_blocked_at = None
-            logger.info("Trial blocking period (15 minutes) expired, resuming exports")
-            return False
+        if time.time() - blocked_at < get_trial_block_duration_seconds():
+            return True
+        _trial_blocked_at = None
 
-        return True
+    logger.info("Trial blocking period (15 minutes) expired, resuming exports")
+    return False
 
 
 def add_blocked_trace_id(trace_id: str) -> None:
@@ -92,7 +96,7 @@ def add_blocked_trace_id(trace_id: str) -> None:
     """
     with _trial_status_lock:
         _blocked_trace_ids.add(trace_id)
-        logger.debug("Added trace ID to blocked list: %s (total blocked: %d)", trace_id, len(_blocked_trace_ids))
+    logger.debug("Added trace ID to blocked list: %s (total blocked: %d)", trace_id, len(_blocked_trace_ids))
 
 
 def is_trace_id_blocked(trace_id: str) -> bool:

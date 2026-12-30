@@ -1,7 +1,11 @@
 import json
+import math
+from collections import deque
+from collections.abc import ItemsView, KeysView, ValuesView
 from datetime import date, time, timedelta
 from decimal import Decimal
 from inspect import signature
+from itertools import islice
 from pathlib import PurePath
 from typing import Any, Callable, Dict, FrozenSet, Iterable, Iterator, List, Mapping, Optional, Set, Tuple, Union
 from uuid import UUID
@@ -66,6 +70,10 @@ _PRINTABLE_TYPES = (date, time, timedelta, Decimal, UUID, PurePath, complex, ran
 # Objects nested deeper than this are recorded by type name.
 _MAX_DEPTH = 50
 
+# Larger arrays (NumPy, PyTorch) are recorded as type, shape and data type. One embedding
+# vector fits; the vectors of a whole corpus don't, and copying them out is slow.
+_MAX_ARRAY_ITEMS = 5_000
+
 # Python refuses to convert longer integers to text (its limit is 4300 digits).
 _MAX_INT_BITS = 10_000
 
@@ -83,6 +91,17 @@ def text_or_type_name(obj: Any) -> str:
         return _type_name(obj)
 
 
+def _summarize_large_array(obj: Any) -> Optional[str]:
+    """Return a short description of an array with too many items to record, else None."""
+    shape = getattr(obj, "shape", None)
+    if not isinstance(shape, tuple):
+        # ``array.array`` has no shape
+        shape = (len(obj),) if hasattr(obj, "tolist") and hasattr(obj, "__len__") else ()
+    if not all(isinstance(length, int) for length in shape) or math.prod(shape) <= _MAX_ARRAY_ITEMS:
+        return None
+    return f"<{type(obj).__name__} shape={tuple(shape)} dtype={getattr(obj, 'dtype', None)}>"
+
+
 def _read_object(obj: Any) -> Any:
     """Return the data of an object that JSON has no form for.
 
@@ -97,6 +116,8 @@ def _read_object(obj: Any) -> Any:
         return repr(obj)
     if isinstance(obj, (bytes, bytearray)):
         return repr(obj[: get_attribute_max_len()])
+    if (summary := _summarize_large_array(obj)) is not None:
+        return summary
     for method_name in ("model_dump", "dict", "tolist"):  # Pydantic 2, Pydantic 1 and similar, NumPy
         method = getattr(obj, method_name, None)
         if callable(method):
@@ -124,12 +145,12 @@ class _JsonConverter:
 
     Never raises: a value that can't be read is recorded as its type name, and so is a value
     inside itself. The work is bounded by the attribute length limit: each item takes at
-    least one character, so later items would be cut from the attribute anyway.
+    least one character besides its key, so later items would be cut from the attribute anyway.
     """
 
     def __init__(self) -> None:
         self._sensitive = _get_sensitive_argument_names()
-        self._items_left = get_attribute_max_len()
+        self._characters_left = get_attribute_max_len()
         self._open_ids: Set[int] = set()  # the containers around the current value
 
     def convert(self, value: Any) -> Any:
@@ -151,41 +172,51 @@ class _JsonConverter:
             return value
         if isinstance(value, int):
             return value if value.bit_length() <= _MAX_INT_BITS else _type_name(value)
-        if self._items_left <= 0:
+        if self._characters_left <= 0:
             return _type_name(value)
         if is_dspy_language_model(value):
             return describe_language_model(value)
         if isinstance(value, tuple) and hasattr(value, "_asdict"):  # a namedtuple, whose field names JSON would lose
             value = value._asdict()
         if isinstance(value, Mapping):
-            return self._convert_mapping(value)
-        if isinstance(value, (list, tuple, set, frozenset)):
+            return dict(self._convert_pairs(value.items()))
+        if isinstance(value, ItemsView):
+            return list(self._convert_pairs(value))
+        if isinstance(value, ValuesView) and hasattr(value, "mapping"):  # read with the names, to find credentials
+            return [converted for _, converted in self._convert_pairs(value.mapping.items())]
+        if isinstance(value, (list, tuple, set, frozenset, deque, KeysView, ValuesView)):
             return self._convert_items(value)
         return self.convert(_read_object(value))
 
-    def _convert_mapping(self, mapping: Mapping[Any, Any]) -> Dict[Any, Any]:
-        converted: Dict[Any, Any] = {}
-        for key, value in mapping.items():
-            self._items_left -= 1
-            is_sensitive = isinstance(key, str) and _is_sensitive_argument_name(key, self._sensitive)
-            converted[self._convert_key(key)] = REDACTED if is_sensitive else self.convert(value)
-        return converted
+    def _convert_pairs(self, pairs: Iterable[Tuple[Any, Any]]) -> Iterator[Tuple[Any, Any]]:
+        for key, value in pairs:
+            if self._characters_left <= 0:
+                break
+            self._characters_left -= 1 + (len(key) if isinstance(key, (str, bytes)) else 0)
+            name = key.decode(errors="replace") if isinstance(key, bytes) else key
+            is_sensitive = isinstance(name, str) and _is_sensitive_argument_name(name, self._sensitive)
+            yield self._convert_key(key), REDACTED if is_sensitive else self.convert(value)
 
     def _convert_items(self, items: Iterable[Any]) -> List[Any]:
         converted: List[Any] = []
         for item in items:
-            if self._items_left <= 0:
+            if self._characters_left <= 0:
                 break
-            self._items_left -= 1
+            self._characters_left -= 1
             converted.append(self.convert(item))
         return converted
 
     @staticmethod
     def _convert_key(key: Any) -> Union[str, int, float, None]:
+        if isinstance(key, int) and key.bit_length() > _MAX_INT_BITS:
+            return _type_name(key)
         if key is None or isinstance(key, (str, int, float)):
             return key
         if isinstance(key, tuple) and all(part is None or isinstance(part, (str, int, float)) for part in key):
-            return repr(key)
+            try:
+                return repr(key)
+            except ValueError:  # it holds such an integer
+                return _type_name(key)
         return _type_name(key)
 
 
@@ -251,12 +282,29 @@ def convert_to_dict(obj: Any) -> Any:
     """
     Recursively converts objects to dicts if they have conversion methods.
     Handles nested lists and dictionaries. Never raises: a value that can't be
-    converted, or that contains itself, becomes its type name.
+    converted, or that contains itself, becomes its type name. Items of a dict or list
+    beyond the attribute length limit are left out, because they are never recorded.
     """
-    return _convert_to_dict(obj, frozenset())
+    return _convert_to_dict(obj, frozenset(), {})
 
 
-def _convert_to_dict(obj: Any, parent_ids: FrozenSet[int]) -> Any:
+def _limited(items: Iterable[Any]) -> Iterator[Any]:
+    """Return the first items, as many as an attribute could hold at one character each."""
+    return islice(items, get_attribute_max_len())
+
+
+def _convert_to_dict(obj: Any, parent_ids: FrozenSet[int], converted: Dict[int, Tuple[Any, Any]]) -> Any:
+    """See ``convert_to_dict``.
+
+    Args:
+        obj: The value to convert.
+        parent_ids: The ids of the containers around it.
+        converted: The containers converted so far with their results, by id. One that is
+            referred to many times is converted once. Holding it keeps its id from being reused.
+
+    Returns:
+        The converted value.
+    """
     if obj is None or type(obj) in (str, int, float, bool):
         return obj
     if id(obj) in parent_ids or len(parent_ids) >= _MAX_DEPTH:
@@ -266,6 +314,8 @@ def _convert_to_dict(obj: Any, parent_ids: FrozenSet[int]) -> Any:
             return obj
         if is_dspy_language_model(obj):
             return describe_language_model(obj)
+        if (summary := _summarize_large_array(obj)) is not None:
+            return summary
         if hasattr(obj, "model_dump") and callable(obj.model_dump):
             return obj.model_dump()
         elif hasattr(obj, "to_dict") and callable(obj.to_dict):
@@ -274,17 +324,21 @@ def _convert_to_dict(obj: Any, parent_ids: FrozenSet[int]) -> Any:
             return obj.dict()
         elif hasattr(obj, "__dict__"):
             return obj.__dict__
+        if id(obj) in converted:
+            return converted[id(obj)][1]
         parent_ids = parent_ids | {id(obj)}
+        result = obj
         if isinstance(obj, dict):
-            return {key: _convert_to_dict(value, parent_ids) for key, value in obj.items()}
+            result = {key: _convert_to_dict(value, parent_ids, converted) for key, value in _limited(obj.items())}
         elif isinstance(obj, tuple) and hasattr(obj, "_asdict"):  # keep field names, so credentials are found by name
-            return _convert_to_dict(obj._asdict(), parent_ids)
+            result = _convert_to_dict(obj._asdict(), parent_ids, converted)
         elif isinstance(obj, (list, tuple)):
-            return [_convert_to_dict(item, parent_ids) for item in obj]
+            result = [_convert_to_dict(item, parent_ids, converted) for item in _limited(obj)]
+        converted[id(obj)] = (obj, result)
+        return result
     except Exception:
         logger.debug("DSPy: could not convert a value of type %s", type(obj).__name__, exc_info=True)
         return _type_name(obj)
-    return obj
 
 
 def get_llm_model_name(lm: Any) -> Optional[str]:
@@ -321,8 +375,27 @@ ALLOWED_INVOCATION_PARAMETERS = frozenset(
 # Redacted on top of the rule for headers and query parameters. They hold endpoints.
 _SENSITIVE_ARGUMENT_NAMES = frozenset({"api-base", "apibase", "base-url", "baseurl"})
 
-# Secrets as query parameters, or by the ``-key`` rule, but ordinary data in a DSPy program.
-_NON_SENSITIVE_ARGUMENT_NAMES = frozenset({"code", "pass", "assertion", "primary-key", "answer-key"})
+# Secrets as query parameters, or by the rules for names, but ordinary data in a DSPy program.
+_NON_SENSITIVE_ARGUMENT_NAMES = frozenset(
+    {
+        "code",
+        "pass",
+        "assertion",
+        "primary-key",
+        "foreign-key",
+        "foreignkey",
+        "object-key",
+        "row-key",
+        "answer-key",
+        "password-hint",
+        "table-headers",
+        "column-headers",
+    }
+)
+
+# Mark a credential in an HTTP header or query parameter, but not as part of an argument name:
+# ``function_signature``, ``prior_authorization``. ``authorization`` alone is still redacted.
+_NON_SENSITIVE_ARGUMENT_SEGMENTS = frozenset({"signature", "authorization"})
 
 
 def _get_sensitive_argument_names() -> FrozenSet[str]:
@@ -337,9 +410,16 @@ def _is_sensitive_argument_name(name: str, sensitive: FrozenSet[str]) -> bool:
     ``sensitive`` comes from ``_get_sensitive_argument_names``, looked up once per recorded value.
     """
     normalized = normalize_header_name(name)
-    if normalized in sensitive or normalized.endswith("headers"):  # ``extra_headers``, ``defaultHeaders``
+    if normalized in sensitive:
         return True
-    return normalized not in _NON_SENSITIVE_ARGUMENT_NAMES and is_sensitive_header(name, sensitive)
+    if normalized in _NON_SENSITIVE_ARGUMENT_NAMES:
+        return False
+    if normalized.endswith("headers"):  # ``extra_headers``, ``defaultHeaders``
+        return True
+    if not normalized.startswith("x-"):  # else it is a header, such as ``x-amz-signature``
+        segments = normalized.removeprefix("key-").split("-")  # ``key_points``
+        normalized = "-".join(segment for segment in segments if segment not in _NON_SENSITIVE_ARGUMENT_SEGMENTS)
+    return is_sensitive_header(normalized, sensitive)
 
 
 def get_llm_invocation_parameters(lm: Any, call_kwargs: Mapping[str, Any]) -> Dict[str, Any]:

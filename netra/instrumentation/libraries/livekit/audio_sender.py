@@ -23,6 +23,7 @@ span headers, so it can be laid out on the call timeline but belongs to no turn.
 from __future__ import annotations
 
 import asyncio
+import math
 import random
 import time
 from dataclasses import dataclass, field
@@ -87,7 +88,9 @@ _MAX_CONSECUTIVE_FAILURES = 5
 
 # Dynamic drain budget: scales with the actual work remaining in the queue rather
 # than imposing a fixed wall-clock timeout. Each expected HTTP POST gets
-# ``_DRAIN_SECONDS_PER_POST`` of budget, clamped between the floor and ceiling.
+# ``_DRAIN_SECONDS_PER_POST`` of budget on top of the minimum, up to the ceiling. The
+# minimum pays for the requests that wait for an answer to an earlier one: the second
+# while the credential is unproven, and the last.
 _MIN_DRAIN_TIMEOUT_SECONDS = 2.0
 _MAX_DRAIN_TIMEOUT_SECONDS = 30.0
 _DRAIN_SECONDS_PER_POST = 1.0
@@ -357,7 +360,8 @@ class AudioChunkSender:
     to the sender's event loop.
 
     Uploads stay serial until the endpoint accepts one: a rejected credential
-    then costs exactly one request, rather than one per inflight slot.
+    then costs one request, rather than one per inflight slot, unless teardown
+    can't wait for the answer any longer (see below).
 
     Teardown prefers to wait for every answer, but has a deadline. Halfway to the
     session-end request it stops holding audio back for the first answer, and
@@ -552,18 +556,17 @@ class AudioChunkSender:
         """Compute a drain budget proportional to the work still outstanding.
 
         Estimates the number of HTTP POSTs still to be answered — those already
-        in flight, one per ``flush_at_bytes`` worth of queued audio, plus one
-        terminator per open span and one for the session — and budgets each at
-        ``_DRAIN_SECONDS_PER_POST``.  The result is clamped to
-        ``[_MIN_DRAIN_TIMEOUT_SECONDS, _MAX_DRAIN_TIMEOUT_SECONDS]``.
+        in flight, one per full batch of queued audio, plus one terminator per
+        open span and one for the session — and budgets each at
+        ``_DRAIN_SECONDS_PER_POST`` on top of ``_MIN_DRAIN_TIMEOUT_SECONDS``.  The
+        result never exceeds ``_MAX_DRAIN_TIMEOUT_SECONDS``.
         """
-        pending = self._queue.qsize()
-        estimated_bytes = pending * _ESTIMATED_FRAME_BYTES
-        estimated_flushes = max(1, estimated_bytes // self._flush_at_bytes)
+        frames_per_post = max(1, min(self._max_batch_frames, self._flush_at_bytes // _ESTIMATED_FRAME_BYTES))
+        estimated_flushes = max(1, math.ceil(self._queue.qsize() / frames_per_post))
         open_spans = sum(1 for s in self._span_states.values() if not s.is_finalized)
         total_posts = len(self._inflight_posts) + estimated_flushes + open_spans + 1
-        budget = total_posts * _DRAIN_SECONDS_PER_POST
-        return max(_MIN_DRAIN_TIMEOUT_SECONDS, min(budget, _MAX_DRAIN_TIMEOUT_SECONDS))
+        budget = _MIN_DRAIN_TIMEOUT_SECONDS + total_posts * _DRAIN_SECONDS_PER_POST
+        return min(budget, _MAX_DRAIN_TIMEOUT_SECONDS)
 
     # -- producer side (agent event loop) -----------------------------------
 
@@ -1191,11 +1194,6 @@ class AudioChunkSender:
             self.stats.frames_dropped += frame_count
             self._mark_drain_aborted()
             return
-        if self._circuit_tripped:
-            # A concurrent POST may have tripped the circuit while we waited for
-            # a slot; do not put another request on the wire.
-            semaphore.release()
-            return
         task = self._start_post(
             pcm=pcm,
             headers=headers,
@@ -1384,7 +1382,12 @@ class AudioChunkSender:
         for attempt in range(_POST_ATTEMPTS):
             if self._circuit_tripped:
                 # Another POST tripped the circuit while this one was waiting
-                # to retry.
+                # for a slot or to retry.
+                return False
+            is_session_end = HEADER_SESSION_LAST in headers
+            if attempt > 0 and not is_session_end and self._stop_waiting_for_uploads.is_set():
+                # The session-end request has been sent, and nothing may follow it.
+                self._mark_drain_aborted()
                 return False
             accepted, is_fatal = await self._post_once(client, pcm, headers, attempt)
             if accepted or is_fatal:

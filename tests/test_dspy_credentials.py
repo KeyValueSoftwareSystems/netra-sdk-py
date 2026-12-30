@@ -7,10 +7,13 @@ LM wrappers used to dump the merged ``lm.kwargs`` + call kwargs into
 
 import asyncio
 import json
+import math
+from array import array
+from collections import deque
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType, SimpleNamespace
-from typing import Any, Dict, NamedTuple, Optional
+from typing import Any, Dict, List, NamedTuple, Optional
 
 import pytest
 from opentelemetry.sdk.trace import TracerProvider
@@ -21,6 +24,7 @@ from opentelemetry.semconv_ai import SpanAttributes
 from netra.config import get_attribute_max_len
 from netra.instrumentation.http import headers as headers_module
 from netra.instrumentation.libraries.dspy.utils import (
+    convert_to_dict,
     get_llm_invocation_parameters,
     redact_sensitive_arguments,
     safe_json_dumps,
@@ -247,8 +251,8 @@ def _record(value: Any) -> Any:
     "name",
     [
         *("api_key", "apiKey", "openaiApiKey", "api_key_1", "accessToken", "clientSecret", "auth", "credential"),
-        *("credentials", "signature", "pwd", "password", "secrets", "authorization", "api_base", "base_url"),
-        *("headers", "extra_headers", "defaultHeaders", "baseUrl"),
+        *("credentials", "proxy_authorization", "pwd", "password", "secrets", "authorization", "api_base", "base_url"),
+        *("headers", "extra_headers", "defaultHeaders", "baseUrl", "x_amz_signature", "secret_key", "token"),
     ],
 )
 def test_an_argument_named_like_a_credential_keeps_its_name_only(name: str) -> None:
@@ -260,7 +264,8 @@ def test_an_argument_named_like_a_credential_keeps_its_name_only(name: str) -> N
     "name",
     [
         *("sort_key", "page_token", "pageToken", "cache_key", "primary_key", "answer_key", "max_tokens", "author"),
-        *("code", "pass", "assertion"),
+        *("code", "pass", "assertion", "signature", "function_signature", "prior_authorization", "foreign_key"),
+        *("key_id", "key_points", "password_hint", "table_headers", "column_headers"),
     ],
 )
 def test_an_argument_that_only_resembles_a_credential_is_recorded(name: str) -> None:
@@ -422,6 +427,144 @@ def test_a_large_or_self_referencing_value_is_read_only_up_to_the_attribute_limi
     for index in range(12):  # 12 references to itself would otherwise be 12! paths
         node[str(index)] = [node, {"parent": node}]
     assert json.loads(safe_json_dumps(node))["0"] == ["<dict>", {"parent": "<dict>"}]
+
+
+class _Array:
+    """Like a NumPy array or PyTorch tensor: small to hold, slow to copy out."""
+
+    __slots__ = ("shape",)
+    dtype = "float64"
+
+    def __init__(self, *shape: int) -> None:
+        self.shape = shape
+
+    def tolist(self) -> Any:
+        assert math.prod(self.shape) < 100, "a large array was copied out"
+        return [0.5] * self.shape[0]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("make", "recorded"),
+    [
+        (lambda: _Array(3), [0.5, 0.5, 0.5]),
+        (lambda: _Array(2000, 1536), "<_Array shape=(2000, 1536) dtype=float64>"),
+        (lambda: array("d", [0.5, 0.5]), [0.5, 0.5]),
+        (lambda: array("d", bytes(8 * 100_000)), "<array shape=(100000,) dtype=None>"),
+    ],
+    ids=["small", "large", "small-array", "large-array"],
+)
+def test_a_large_array_is_described_instead_of_copied_out(make: Any, recorded: Any) -> None:
+    assert _record(make()) == {"question": "q", "value": recorded}
+    assert json.loads(safe_json_dumps(convert_to_dict({"value": make()}))) == {"value": recorded}
+
+
+@pytest.mark.unit
+def test_a_large_dict_is_read_only_up_to_the_attribute_limit() -> None:
+    reads = 0
+
+    class Documents(Dict[str, int]):
+        def items(self) -> Any:
+            nonlocal reads
+            for item in super().items():
+                reads += 1
+                yield item
+
+    limit = get_attribute_max_len()
+    documents = Documents({f"doc_{index}": index for index in range(limit * 3)})
+
+    dumped = safe_json_dumps(documents)
+
+    # Each entry takes at least its key and one more character.
+    assert reads <= limit / len("doc_") + 1
+    assert len(dumped) >= limit
+
+
+@pytest.mark.unit
+def test_an_integer_key_too_long_for_text_does_not_raise() -> None:
+    assert _record({10**5000: "a", ("k", 10**5000): "b"}) == {"question": "q", "value": {"<int>": "a", "<tuple>": "b"}}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("key", [b"api_key", b"openaiApiKey"])
+def test_a_credential_under_a_bytes_name_is_redacted(key: bytes) -> None:
+    assert _record({key: SECRET}) == {"question": "q", "value": {"<bytes>": "[REDACTED]"}}
+    assert _record({b"region": "eu"}) == {"question": "q", "value": {"<bytes>": "eu"}}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("value", "recorded"),
+    [
+        (deque(["a", {"api_key": SECRET}]), ["a", {"api_key": "[REDACTED]"}]),
+        ({"api_key": SECRET, "region": "eu"}.items(), [["api_key", "[REDACTED]"], ["region", "eu"]]),
+        ({"api_key": SECRET, "region": "eu"}.values(), ["[REDACTED]", "eu"]),
+        ({"api_key": SECRET, "region": "eu"}.keys(), ["api_key", "region"]),
+    ],
+    ids=["deque", "items", "values", "keys"],
+)
+def test_a_deque_or_dict_view_is_recorded_as_a_list(value: Any, recorded: Any) -> None:
+    assert _record(value) == {"question": "q", "value": recorded}
+
+
+@pytest.mark.unit
+def test_a_dict_that_is_referred_to_many_times_is_converted_once() -> None:
+    reads = 0
+
+    class Leaf(dict):  # type: ignore[type-arg]
+        __slots__ = ()
+
+        def items(self) -> Any:
+            nonlocal reads
+            reads += 1
+            return super().items()
+
+    node: Dict[str, Any] = {"leaf": Leaf(v=1)}
+    for _ in range(12):  # 2**12 paths to the leaf
+        node = {"left": node, "right": node}
+
+    converted = convert_to_dict(node)
+
+    assert reads == 1
+    for _ in range(12):
+        assert converted["left"] == converted["right"]
+        converted = converted["left"]
+    assert converted == {"leaf": {"v": 1}}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("record", [redact_sensitive_arguments, convert_to_dict])
+def test_a_value_nested_too_deep_is_recorded_down_to_50_levels(record: Any) -> None:
+    value: Any = "innermost"
+    for _ in range(60):
+        value = [value]
+
+    recorded = record(value)
+
+    depth = 0
+    while isinstance(recorded, list):
+        depth, recorded = depth + 1, recorded[0]
+    assert (depth, recorded) == (50, "<list>")
+
+
+@pytest.mark.unit
+def test_unreadable_messages_do_not_stop_the_users_lm_call(tracer: Any, exporter: InMemorySpanExporter) -> None:
+    class BrokenMessage(Dict[str, Any]):
+        def get(self, *args: Any) -> Any:
+            raise ValueError("not ready")
+
+    lm = FakeLM()
+    calls: List[Any] = []
+
+    def call(prompt: Any = None, messages: Any = None, **kwargs: Any) -> List[str]:
+        calls.append(messages)
+        return ["42"]
+
+    messages = [BrokenMessage(role="user", content="q")]
+
+    assert LMCallWrapper(tracer)(call, lm, (), {"messages": messages}) == ["42"]
+    assert calls == [messages]
+    assert len(exporter.get_finished_spans()) == 1
 
 
 @pytest.mark.unit
