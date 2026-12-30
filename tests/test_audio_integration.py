@@ -15,11 +15,16 @@ import time
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Awaitable, Callable, Dict, List, Optional
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from netra.config import Config
+from netra.instrumentation.libraries.livekit import audio_sender as audio_sender_module
 from netra.instrumentation.libraries.livekit.audio_capture import (
     AudioCoordinatorRegistry,
     SessionAudioCoordinator,
@@ -55,6 +60,8 @@ from netra.instrumentation.libraries.livekit.audio_types import (
     SpeakerRole,
     pcm_byte_offset_at,
 )
+from netra.instrumentation.libraries.livekit.trace_processor import SpanMappingProcessor
+from netra.instrumentation.libraries.livekit.utils import LIVEKIT_SCOPE_NAME
 
 # 24kHz mono 16-bit — what livekit-agents delivers by default.
 SAMPLE_RATE_HZ = 24000
@@ -106,6 +113,8 @@ class RecordedRequest:
 
     headers: Dict[str, str]
     body: bytes
+    # How many earlier requests had already been answered when this one arrived.
+    answered_before: int = 0
 
     @property
     def span_id(self) -> Optional[str]:
@@ -125,11 +134,17 @@ class IngestRecorder:
     # degraded backend would. Only the teardown-budget tests set it.
     delay_seconds: float = 0.0
     requests: List[RecordedRequest] = field(default_factory=list)
+    answered: int = 0
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
     def record(self, request: RecordedRequest) -> None:
         with self._lock:
+            request.answered_before = self.answered
             self.requests.append(request)
+
+    def mark_answered(self) -> None:
+        with self._lock:
+            self.answered += 1
 
     def snapshot(self) -> List[RecordedRequest]:
         with self._lock:
@@ -158,6 +173,8 @@ class _IngestHandler(BaseHTTPRequestHandler):
         )
         if self.recorder.delay_seconds:
             time.sleep(self.recorder.delay_seconds)
+        # Before the response goes out: the client may react to it before this thread runs again.
+        self.recorder.mark_answered()
         self.send_response(self.recorder.status_code)
         self.send_header("Content-Length", "0")
         self.end_headers()
@@ -324,8 +341,10 @@ class TestAudioChunkSenderWireContract:
 
         for span_id, expected_chunks in ((USER_SPAN_ID, 3), (AGENT_SPAN_ID, 2)):
             sequences = [int(r.headers[HEADER_SEQUENCE]) for r in recorder.chunks_for(span_id)]
-            # Each span sends its data chunks plus one terminator.
-            assert sequences == list(range(expected_chunks + 1)), span_id
+            # Each span sends its data chunks plus one terminator. Uploads run in
+            # parallel, so arrival order is not guaranteed; the endpoint stores
+            # chunks by sequence number and only needs 0..N with no gaps.
+            assert sorted(sequences) == list(range(expected_chunks + 1)), span_id
 
     def test_a_span_is_terminated_exactly_once(self, ingest_server) -> None:
         url, recorder = ingest_server
@@ -552,11 +571,65 @@ class TestAudioChunkSenderFailures:
         assert sender.stats.circuit_tripped is True
         assert sender.stats.chunks_sent == 0
         assert sender.stats.delivery_complete is False
-        # Up to ``_MAX_INFLIGHT_POSTS`` may already be on the wire when the first
-        # 401 trips the circuit; nothing further is accepted after that.
-        assert 1 <= len(recorder.snapshot()) <= 4
+        # Uploads stay serial until one is accepted, so the rejected credential
+        # costs exactly one request.
+        assert len(recorder.snapshot()) == 1
         assert "circuit_tripped" in sender.stats.incomplete_reasons()
         assert "session_last_missing" in sender.stats.incomplete_reasons()
+
+    def test_uploads_run_in_parallel_once_one_is_accepted(self, ingest_server) -> None:
+        url, recorder = ingest_server
+        recorder.delay_seconds = 0.1
+
+        async def scenario(sender: AudioChunkSender) -> None:
+            enqueue_frames(sender, 6, role=SpeakerRole.USER, span_id=USER_SPAN_ID)
+
+        run_call(url, scenario, max_batch_frames=1)
+
+        requests = recorder.snapshot()
+        assert requests[1].answered_before == 1
+        # Requests still unanswered when a later chunk arrived.
+        assert max(index - request.answered_before for index, request in enumerate(requests)) >= 1
+
+    def test_a_retry_does_not_go_out_once_another_post_tripped_the_circuit(self, monkeypatch) -> None:
+        attempts: List[httpx.Request] = []
+
+        async def drive() -> bool:
+            sender = build_sender("http://ingest.invalid/telemetry/v1/audio/chunk")
+            real_sleep = asyncio.sleep
+
+            async def sleep_then_trip(delay: float) -> None:
+                # A concurrent POST is rejected while this one waits to retry.
+                sender._trip_circuit("HTTP 401")
+                await real_sleep(0)
+
+            monkeypatch.setattr(audio_sender_module.asyncio, "sleep", sleep_then_trip)
+            sender._client = httpx.AsyncClient(
+                transport=httpx.MockTransport(lambda request: attempts.append(request) or httpx.Response(500))
+            )
+            try:
+                return await sender._post(b"pcm", {})
+            finally:
+                await sender._client.aclose()
+
+        assert asyncio.run(drive()) is False
+        assert len(attempts) == 1
+
+    def test_the_session_terminator_waits_for_every_chunk_to_be_answered(self, ingest_server) -> None:
+        url, recorder = ingest_server
+        recorder.delay_seconds = 0.1
+
+        async def scenario(sender: AudioChunkSender) -> None:
+            enqueue_frames(sender, 6, role=SpeakerRole.USER, span_id=USER_SPAN_ID)
+
+        run_call(url, scenario, max_batch_frames=1)
+
+        requests = recorder.snapshot()
+        session_end = [r for r in requests if r.headers.get(HEADER_SESSION_LAST) == "true"]
+        assert len(session_end) == 1
+        # The endpoint renders the session on receipt, so every chunk must have
+        # been answered before the terminator arrives.
+        assert session_end[0].answered_before == len(requests) - 1
 
     def test_a_server_error_is_retried_then_given_up_on(self, ingest_server) -> None:
         url, recorder = ingest_server
@@ -717,6 +790,207 @@ class TestAudioChunkSenderFailures:
 # ---------------------------------------------------------------------------
 # Coordinator
 # ---------------------------------------------------------------------------
+
+
+class _VirtualTimeLoop(asyncio.SelectorEventLoop):
+    """An event loop whose clock jumps to the next timer, so seconds of latency take no real time."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._now = 0.0
+        self._real_select = self._selector.select
+        self._selector.select = self._jump  # type: ignore[method-assign]
+
+    def _jump(self, timeout: Optional[float] = None) -> Any:
+        self._now += timeout or 0.0
+        return self._real_select(0)
+
+    def time(self) -> float:
+        return self._now
+
+
+class TestTeardownWithSlowUploads:
+    """The recording is rendered only when the session-end request arrives, so slow uploads must not lose it."""
+
+    @staticmethod
+    def _run(
+        monkeypatch: pytest.MonkeyPatch,
+        latency: Callable[[int], float],
+        frames_before_the_end: int,
+        seconds_before_the_end: float = 1.0,
+        **overrides: Any,
+    ) -> tuple[AudioChunkSender, List[tuple[float, float, httpx.Request]]]:
+        """Run a call whose request number *n* takes ``latency(n)`` seconds.
+
+        Returns the sender and, per request, its start and planned answer time counted from the
+        moment the call ended.
+        """
+        requests: List[tuple[float, float, httpx.Request]] = []
+        loop = _VirtualTimeLoop()
+        monkeypatch.setattr(audio_sender_module.time, "monotonic", loop.time)
+
+        async def answer(request: httpx.Request) -> httpx.Response:
+            seconds = latency(len(requests))
+            requests.append((loop.time(), loop.time() + seconds, request))
+            await asyncio.sleep(seconds)
+            return httpx.Response(200)
+
+        async def drive() -> tuple[AudioChunkSender, float]:
+            sender = build_sender("http://ingest.invalid/telemetry/v1/audio/chunk", **overrides)
+            await sender.start()
+            await sender._client.aclose()
+            sender._client = httpx.AsyncClient(transport=httpx.MockTransport(answer))
+            enqueue_frames(sender, frames_before_the_end, role=SpeakerRole.USER, span_id=USER_SPAN_ID)
+            await asyncio.sleep(seconds_before_the_end)  # the call goes on while the first uploads run
+            ended_at = loop.time()
+            await sender.end_session()
+            return sender, ended_at
+
+        try:
+            sender, ended_at = loop.run_until_complete(drive())
+        finally:
+            loop.close()
+        return sender, [(start - ended_at, answered - ended_at, request) for start, answered, request in requests]
+
+    @staticmethod
+    def _is_session_end(request: httpx.Request) -> bool:
+        return request.headers.get(HEADER_SESSION_LAST) == "true"
+
+    @pytest.mark.parametrize("late_seconds", [4.0, 3600.0], ids=["late", "hangs"])
+    def test_one_late_chunk_does_not_stop_the_session_end_request(
+        self, monkeypatch: pytest.MonkeyPatch, late_seconds: float
+    ) -> None:
+        # Request 0 is accepted at once; request 1, the last chunk of the call, is still open at the end.
+        sender, requests = self._run(
+            monkeypatch, lambda n: late_seconds if n == 1 else 0.1, frames_before_the_end=2, max_batch_frames=1
+        )
+
+        assert [self._is_session_end(request) for _, _, request in requests] == [False, False, False, True]
+        assert sender.stats.session_last_sent is True
+        # It waited for the late chunk as long as the budget allowed.
+        assert requests[-1][0] >= 2.0
+
+    def test_a_slow_first_request_drops_no_audio(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        sender, requests = self._run(
+            monkeypatch, lambda n: 5.0 if n == 0 else 0.2, frames_before_the_end=6, max_batch_frames=1
+        )
+
+        chunks = [request for _, _, request in requests if request.content]
+        assert [request.headers[HEADER_SEQUENCE] for request in chunks] == ["0", "1", "2", "3", "4", "5"]
+        assert self._is_session_end(requests[-1][2])
+        assert sender.stats.frames_dropped == 0
+        assert sender.stats.session_last_sent is True
+
+    def test_a_steady_slow_endpoint_gets_everything_in_order(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        sender, requests = self._run(
+            monkeypatch, lambda n: 1.2, frames_before_the_end=2, seconds_before_the_end=0.01, max_batch_frames=1
+        )
+
+        assert sender.stats.drain_status == AUDIO_DRAIN_STATUS_COMPLETE
+        assert sender.stats.session_last_sent is True
+        session_end = requests[-1]
+        assert self._is_session_end(session_end[2])
+        assert all(answered <= session_end[0] for _, answered, _ in requests[:-1])
+
+    @pytest.mark.parametrize(
+        ("frame_count", "seconds"), [(1, 1.8), (12, 1.0)], ids=["one-chunk-1.8s", "twelve-chunks-1.0s"]
+    )
+    def test_the_budget_covers_a_slow_endpoint(
+        self, monkeypatch: pytest.MonkeyPatch, frame_count: int, seconds: float
+    ) -> None:
+        sender, requests = self._run(
+            monkeypatch,
+            lambda n: seconds,
+            frames_before_the_end=frame_count,
+            seconds_before_the_end=0.0,
+            max_batch_frames=1,
+        )
+
+        chunks = [request for _, _, request in requests if request.content]
+        assert [request.headers[HEADER_SEQUENCE] for request in chunks] == [str(n) for n in range(frame_count)]
+        assert self._is_session_end(requests[-1][2])
+        assert sender.stats.session_last_sent is True
+        assert sender.stats.frames_dropped == 0
+        assert sender.stats.drain_status == AUDIO_DRAIN_STATUS_COMPLETE
+
+    def test_the_budget_never_exceeds_the_maximum(self) -> None:
+        sender = build_sender("http://ingest.invalid/telemetry/v1/audio/chunk", max_batch_frames=1)
+        enqueue_frames(sender, 100, role=SpeakerRole.USER, span_id=USER_SPAN_ID)
+
+        assert sender._estimate_drain_timeout() == 30.0
+
+    def test_no_chunk_is_retried_after_the_session_end_request(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        requests: List[httpx.Request] = []
+        loop = _VirtualTimeLoop()
+        monkeypatch.setattr(audio_sender_module.time, "monotonic", loop.time)
+
+        async def answer(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            if not self._is_session_end(request):
+                await asyncio.sleep(5.0)
+                raise httpx.ReadTimeout("no answer", request=request)
+            return httpx.Response(200)
+
+        async def drive() -> AudioChunkSender:
+            sender = build_sender("http://ingest.invalid/telemetry/v1/audio/chunk", max_batch_frames=1)
+            await sender.start()
+            await sender._client.aclose()
+            sender._client = httpx.AsyncClient(transport=httpx.MockTransport(answer))
+            enqueue_frames(sender, 6, role=SpeakerRole.USER, span_id=USER_SPAN_ID)
+            await asyncio.sleep(0)
+            await sender.end_session()
+            return sender
+
+        try:
+            sender = loop.run_until_complete(drive())
+        finally:
+            loop.close()
+
+        assert [self._is_session_end(request) for request in requests].index(True) == len(requests) - 1
+        assert sender.stats.session_last_sent is True
+        assert sender.stats.drain_status == AUDIO_DRAIN_STATUS_ABORTED
+
+    def test_uploads_holding_every_slot_do_not_stop_the_session_end_request(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sender, requests = self._run(
+            monkeypatch, lambda n: 0.1 if n == 0 or n > 4 else 3600.0, frames_before_the_end=8, max_batch_frames=1
+        )
+
+        assert self._is_session_end(requests[-1][2])
+        assert sender.stats.session_last_sent is True
+        # Three chunks and the span's terminator never got a slot, and that is reported.
+        assert sender.stats.frames_dropped == 3
+        assert sender.stats.drain_status == AUDIO_DRAIN_STATUS_ABORTED
+
+    def test_a_chunk_waiting_for_a_slot_is_not_sent_once_the_circuit_tripped(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sent: List[int] = []
+
+        async def drive() -> None:
+            sender = build_sender("http://ingest.invalid/telemetry/v1/audio/chunk", max_batch_frames=1)
+            await sender.start()
+            await sender._client.aclose()
+            is_rejecting = asyncio.Event()
+
+            async def answer(request: httpx.Request) -> httpx.Response:
+                sent.append(len(sent))
+                if len(sent) == 1:
+                    return httpx.Response(200)
+                await is_rejecting.wait()
+                return httpx.Response(401)
+
+            sender._client = httpx.AsyncClient(transport=httpx.MockTransport(answer))
+            enqueue_frames(sender, 8, role=SpeakerRole.USER, span_id=USER_SPAN_ID)
+            while len(sent) < 5:  # one accepted, then four that hold every slot
+                await asyncio.sleep(0)
+            is_rejecting.set()
+            await sender.end_session()
+
+        asyncio.run(drive())
+
+        assert len(sent) == 5
 
 
 class TestSessionAudioCoordinator:
@@ -1437,3 +1711,125 @@ class TestAudioConfigResolution:
 
         assert config.audio_capture_enabled is True
         assert not hasattr(config, "audio_roles")
+
+
+class TestAudioCaptureSwitches:
+    """Call audio is content: it follows ``trace_content`` and has its own off switch."""
+
+    @staticmethod
+    def _authenticated_env(monkeypatch: pytest.MonkeyPatch) -> None:
+        for name in list(os.environ):
+            if name.startswith(("NETRA_", "OTEL_")):
+                monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "https://collector.getnetra.com")
+        monkeypatch.setenv("NETRA_API_KEY", "key")
+
+    def test_on_by_default_with_an_authenticated_endpoint(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._authenticated_env(monkeypatch)
+        config = Config()
+        assert config.audio_capture_enabled is True
+        assert config.audio_off_reason is None
+
+    @pytest.mark.parametrize("via_env", [True, False])
+    def test_trace_content_off_turns_audio_off(self, monkeypatch: pytest.MonkeyPatch, via_env: bool) -> None:
+        self._authenticated_env(monkeypatch)
+        if via_env:
+            monkeypatch.setenv("NETRA_TRACE_CONTENT", "false")
+            config = Config()
+        else:
+            config = Config(trace_content=False)
+
+        assert config.audio_endpoint() is None
+        assert config.audio_capture_enabled is False
+        assert config.audio_off_reason == "trace_content is off"
+        assert build_audio_sender(config, session_id="s") is None
+
+    def test_audio_capture_false_turns_only_audio_off(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._authenticated_env(monkeypatch)
+        monkeypatch.setenv("NETRA_AUDIO_CAPTURE", "false")
+        monkeypatch.setenv("NETRA_AUDIO_ENDPOINT", "https://ingest.example/v1/audio/chunk")
+
+        config = Config()
+
+        assert config.trace_content is True
+        assert config.audio_endpoint() is None
+        assert config.audio_capture_enabled is False
+        assert config.audio_off_reason == "NETRA_AUDIO_CAPTURE is false"
+        assert build_audio_sender(config, session_id="s") is None
+
+    def test_a_disabled_capture_does_not_warn_about_a_missing_credential(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        self._authenticated_env(monkeypatch)
+        monkeypatch.delenv("NETRA_API_KEY")
+        monkeypatch.setenv("NETRA_AUDIO_CAPTURE", "false")
+
+        with caplog.at_level("WARNING"):
+            Config()
+
+        assert not [r for r in caplog.records if "no credential is configured" in r.getMessage()]
+
+    def test_startup_log_names_why_capture_is_off(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from netra.instrumentation.libraries import livekit as livekit_module
+
+        self._authenticated_env(monkeypatch)
+        monkeypatch.setenv("NETRA_AUDIO_CAPTURE", "false")
+        config = Config()
+        fake_logger = MagicMock()
+        monkeypatch.setattr(livekit_module, "logger", fake_logger)
+
+        livekit_module.NetraLiveKitInstrumentor._log_audio_decision(config)
+
+        message, *args = fake_logger.info.call_args.args
+        assert "OFF" in message
+        assert "NETRA_AUDIO_CAPTURE is false" in args
+
+    def test_trace_content_is_named_when_both_switches_are_off(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._authenticated_env(monkeypatch)
+        monkeypatch.setenv("NETRA_AUDIO_CAPTURE", "false")
+
+        assert Config(trace_content=False).audio_off_reason == "trace_content is off"
+
+    def test_audio_capture_true_does_not_bring_audio_back(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._authenticated_env(monkeypatch)
+        monkeypatch.setenv("NETRA_AUDIO_CAPTURE", "true")
+
+        config = Config(trace_content=False)
+
+        assert config.audio_endpoint() is None
+        assert config.audio_off_reason == "trace_content is off"
+
+    @pytest.mark.parametrize("audio_capture, starts", [("false", 0), (None, 1)])
+    def test_session_start_captures_audio_only_when_it_is_on(
+        self, monkeypatch: pytest.MonkeyPatch, audio_capture: Optional[str], starts: int
+    ) -> None:
+        from netra import config as config_module
+        from netra.instrumentation.libraries.livekit import wrappers
+
+        self._authenticated_env(monkeypatch)
+        if audio_capture is not None:
+            monkeypatch.setenv("NETRA_AUDIO_CAPTURE", audio_capture)
+        monkeypatch.setattr(config_module, "_active_config", Config())
+        started = AsyncMock()
+        monkeypatch.setattr(wrappers, "start_audio_capture", started)
+        monkeypatch.setattr(wrappers, "_trace_id_of", lambda span: 1)
+
+        asyncio.run(wrappers._after_start(MagicMock(), "session"))
+
+        assert started.await_count == starts
+
+    def test_transcripts_are_kept_with_only_audio_off(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._authenticated_env(monkeypatch)
+        monkeypatch.setenv("NETRA_AUDIO_CAPTURE", "false")
+        Config()
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        provider.add_span_processor(SpanMappingProcessor())
+
+        with provider.get_tracer(LIVEKIT_SCOPE_NAME).start_as_current_span("user_turn") as span:
+            span.set_attribute("lk.user_transcript", "book a table")
+
+        attributes = exporter.get_finished_spans()[0].attributes
+        assert attributes["lk.user_transcript"] == "book a table"
+        assert "book a table" in attributes["output"]

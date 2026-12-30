@@ -166,7 +166,8 @@ class _CallSpanRegistry:
     def __init__(self) -> None:
         """Start with no calls registered."""
         self._by_span_id: "OrderedDict[int, Span]" = OrderedDict()
-        self._lock = threading.Lock()
+        # Re-entrant, because garbage collection can end a span while the lock is held.
+        self._lock = threading.RLock()
 
     def register(self, span_id: int, span: Span) -> List[Span]:
         """Record a call span under its own span id, evicting the oldest if full.
@@ -180,9 +181,8 @@ class _CallSpanRegistry:
             end. Returned rather than ended here because ``Span.end()`` runs the
             whole span-processor chain synchronously, and that chain reaches back
             into this registry (``SpanMappingProcessor.on_end`` →
-            :func:`end_call_span_parenting` → :meth:`unregister`). Ending under
-            ``self._lock`` would make that re-entrant, which a plain
-            ``threading.Lock`` does not survive.
+            :func:`end_call_span_parenting` → :meth:`unregister`), which would
+            change it in the middle of the eviction.
         """
         with self._lock:
             self._by_span_id[span_id] = span

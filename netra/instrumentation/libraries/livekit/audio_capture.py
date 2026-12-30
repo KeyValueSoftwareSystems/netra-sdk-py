@@ -1106,7 +1106,8 @@ class AudioCoordinatorRegistry:
     def __init__(self) -> None:
         """Start with no calls registered."""
         self._by_trace_id: Dict[int, SessionAudioCoordinator] = {}
-        self._lock = threading.Lock()
+        # Re-entrant, because garbage collection can end a span while the lock is held.
+        self._lock = threading.RLock()
 
     def register(self, trace_id: int, coordinator: SessionAudioCoordinator) -> None:
         """Record the coordinator capturing audio for a call.

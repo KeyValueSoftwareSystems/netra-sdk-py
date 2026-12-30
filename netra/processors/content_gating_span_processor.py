@@ -676,7 +676,8 @@ class ContentGatingSpanProcessor(SpanProcessor):  # type: ignore[misc]
     def __init__(self) -> None:
         # Used as an ordered set, so the oldest entry can be dropped at the limit.
         self._override_span_ids: Dict[Tuple[int, int], None] = {}
-        self._lock = threading.Lock()
+        # Re-entrant, because garbage collection can end a span while the lock is held.
+        self._lock = threading.RLock()
 
     def on_start(self, span: Span, parent_context: Optional[otel_context.Context] = None) -> None:
         """Remember spans started while content capture was force-enabled for their context.
@@ -688,9 +689,9 @@ class ContentGatingSpanProcessor(SpanProcessor):  # type: ignore[misc]
             if is_content_override_active(parent_context) or is_content_override_active():
                 span_context = span.get_span_context()
                 with self._lock:
-                    if len(self._override_span_ids) >= _MAX_OVERRIDE_SPANS:
-                        del self._override_span_ids[next(iter(self._override_span_ids))]
                     self._override_span_ids[(span_context.trace_id, span_context.span_id)] = None
+                    if len(self._override_span_ids) > _MAX_OVERRIDE_SPANS:
+                        self._override_span_ids.pop(next(iter(self._override_span_ids)), None)
         except Exception:
             logger.debug("ContentGatingSpanProcessor: failed to inspect content override", exc_info=True)
 
@@ -701,9 +702,10 @@ class ContentGatingSpanProcessor(SpanProcessor):  # type: ignore[misc]
             if span_context is not None:
                 key = (span_context.trace_id, span_context.span_id)
                 with self._lock:
-                    if key in self._override_span_ids:
-                        del self._override_span_ids[key]
-                        return
+                    is_overridden = key in self._override_span_ids
+                    self._override_span_ids.pop(key, None)
+                if is_overridden:
+                    return
 
             _strip_span_name(span)
             _strip_span_attributes(span)

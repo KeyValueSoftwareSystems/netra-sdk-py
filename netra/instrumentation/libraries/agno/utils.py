@@ -8,6 +8,7 @@ from opentelemetry.semconv_ai import SpanAttributes
 from opentelemetry.trace import Span
 
 from netra.instrumentation.http.headers import sanitize_asgi_headers
+from netra.instrumentation.http.url import redact_query_secrets
 from netra.instrumentation.message_builder import build_messages, content_text, tool_call_entries
 from netra.instrumentation.span_utils import should_send_prompts
 from netra.netra_logger import get_logger
@@ -943,7 +944,8 @@ def build_scope_url(scope: Dict[str, Any]) -> str:
         scope: ASGI connection scope dict.
 
     Returns:
-        Full URL string including scheme, host, port, path, and query string.
+        Full URL string including scheme, host, port, path, and query string, with
+        secret query parameters redacted.
     """
     scheme = scope.get("scheme", "http")
     server = scope.get("server")
@@ -960,7 +962,7 @@ def build_scope_url(scope: Dict[str, Any]) -> str:
         url = path
 
     if query_string:
-        url = f"{url}?{query_string.decode('latin-1')}"
+        url = f"{url}?{redact_query_secrets(query_string.decode('latin-1'))}"
     return url
 
 

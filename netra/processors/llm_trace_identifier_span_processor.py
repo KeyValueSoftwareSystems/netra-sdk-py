@@ -7,6 +7,7 @@ from opentelemetry.trace import Span, SpanContext
 
 from netra.netra_logger import get_logger
 from netra.processors.root_span_processor import RootSpanProcessor
+from netra.processors.utils import replace_span_attributes
 
 logger = get_logger(__name__)
 
@@ -57,8 +58,9 @@ class LlmTraceIdentifierSpanProcessor(SpanProcessor):  # type: ignore[misc]
         self._response_model_key = response_model_attribute_key
         self._root_marker_key = root_marker_attribute_key
 
-        # Thread synchronization
-        self._lock = threading.Lock()
+        # Thread synchronization. Re-entrant, because garbage collection can end a span
+        # while the lock is held (see ``RootSpanProcessor``).
+        self._lock = threading.RLock()
 
         # Trace state tracking
         self._marked_traces: Set[int] = set()
@@ -93,16 +95,12 @@ class LlmTraceIdentifierSpanProcessor(SpanProcessor):  # type: ignore[misc]
             trace_id = span_context.trace_id
 
             if self._is_root_span_ending(trace_id, span_context.span_id):
-                self._cleanup_trace(trace_id)
+                if self._pop_marked_trace(trace_id):
+                    self._mark_ending_root_span(span)
                 return
 
-            if self._is_trace_marked(trace_id):
-                return
-
-            if not self._is_llm_span(span):
-                return
-
-            self._mark_root_span(trace_id)
+            if self._is_llm_span(span):
+                self._mark_trace(trace_id)
 
         except Exception as e:
             logger.warning("Error processing span end: %s", e, exc_info=True)
@@ -160,19 +158,6 @@ class LlmTraceIdentifierSpanProcessor(SpanProcessor):  # type: ignore[misc]
         """
         return RootSpanProcessor.is_root_span_for_trace(trace_id, span_id)
 
-    def _is_trace_marked(self, trace_id: int) -> bool:
-        """
-        Check if a trace has already been marked.
-
-        Args:
-            trace_id: The trace ID to check.
-
-        Returns:
-            True if the trace is marked, False otherwise.
-        """
-        with self._lock:
-            return trace_id in self._marked_traces
-
     def _is_llm_span(self, span: ReadableSpan) -> bool:
         """
         Determine if a span represents an LLM call.
@@ -192,41 +177,55 @@ class LlmTraceIdentifierSpanProcessor(SpanProcessor):  # type: ignore[misc]
 
         return has_request_model or has_response_model
 
-    def _mark_root_span(self, trace_id: int) -> None:
+    def _mark_trace(self, trace_id: int) -> None:
         """
-        Mark the root span of a trace as containing an LLM call.
+        Mark the root span of a trace as containing an LLM call, if it is still recording.
 
         Args:
             trace_id: The trace ID whose root span should be marked.
         """
+        with self._lock:
+            if trace_id in self._marked_traces:
+                return
+
         root_span = RootSpanProcessor.get_root_span_by_trace_id(trace_id)
-        if root_span is None:
+        if root_span is None or not root_span.is_recording():
             return
-
-        is_recording = getattr(root_span, "is_recording", lambda: False)()
-        if not is_recording:
-            logger.debug("Root span not recording for trace_id=%s", trace_id)
-            return
-
-        try:
-            root_span.set_attribute(self._root_marker_key, True)
-        except Exception as e:
-            logger.warning(
-                "Failed to mark root span for trace_id=%s: %s",
-                trace_id,
-                e,
-                exc_info=True,
-            )
 
         with self._lock:
             self._marked_traces.add(trace_id)
 
-    def _cleanup_trace(self, trace_id: int) -> None:
+        # ``set_attribute`` waits for the root span's own lock, which isn't re-entrant. When
+        # garbage collection ended this span, the interrupted code on this thread may hold
+        # it, so the root span is then marked only when it ends (``_mark_ending_root_span``).
+        root_lock = getattr(root_span, "_lock", None)
+        if root_lock is None or not root_lock.acquire(blocking=False):
+            return
+        root_lock.release()
+        root_span.set_attribute(self._root_marker_key, True)
+
+    def _pop_marked_trace(self, trace_id: int) -> bool:
         """
-        Clean up state for a completed trace.
+        Forget a completed trace.
 
         Args:
-            trace_id: The trace ID to clean up.
+            trace_id: The trace ID to forget.
+
+        Returns:
+            True if the trace contained an LLM call, False otherwise.
         """
         with self._lock:
+            is_marked = trace_id in self._marked_traces
             self._marked_traces.discard(trace_id)
+        return is_marked
+
+    def _mark_ending_root_span(self, span: ReadableSpan) -> None:
+        """
+        Mark an ending root span that couldn't be marked while it was recording.
+
+        Args:
+            span: The root span, as it will be handed to the exporter.
+        """
+        attributes = span.attributes or {}
+        if self._root_marker_key not in attributes:
+            replace_span_attributes(span, {**attributes, self._root_marker_key: True})

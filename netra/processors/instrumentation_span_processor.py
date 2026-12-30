@@ -1,13 +1,19 @@
 """Span processor for instrumentation name recording, attribute truncation, header redaction, and usage stripping."""
 
 import os
-from typing import Any, Callable, Dict, FrozenSet, Mapping, Optional, Set, Union
+from typing import Any, Callable, FrozenSet, Mapping, Optional, Set, Union
 
 from opentelemetry import context as otel_context
 from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor
 
 from netra.config import Config, get_attribute_max_len
-from netra.instrumentation.http.headers import REDACTED, get_sensitive_headers
+from netra.instrumentation.http.headers import (
+    REDACTED,
+    get_sensitive_headers,
+    is_sensitive_header,
+    redact_header_value,
+)
+from netra.instrumentation.http.url import redact_query_secrets, redact_url_secrets
 from netra.instrumentation.instruments import InstrumentSet, instrumentation_name_for_scope
 from netra.netra_logger import get_logger
 from netra.processors.utils import replace_span_attributes
@@ -21,6 +27,18 @@ SetAttributeFunc = Callable[[str, Any], None]
 # Constants
 _HTTPX_INSTRUMENTATION = "httpx"
 _URL_ATTRIBUTE_KEYS = frozenset({"http.url", "url.full"})
+# Attributes holding a URL, or only its query string; the secrets in them are redacted on end.
+_REDACTED_URL_ATTRIBUTE_KEYS = frozenset(
+    {
+        "http.url",
+        "url.full",
+        "http.target",
+        "gen_ai.request.url",  # deepgram
+        "gen_ai.request.callback",  # deepgram, elevenlabs
+        "gen_ai.request.file_type",  # elevenlabs puts the cloud storage URL here
+    }
+)
+_REDACTED_QUERY_ATTRIBUTE_KEYS = frozenset({"url.query"})
 _DEFAULT_BLOCKED_URL_PATTERNS = frozenset({"getnetra", "githubusercontent"})
 
 # Usage attributes core prices a span from.  Spans from a cost-excluded
@@ -46,22 +64,38 @@ def _is_usage_attribute(key: str) -> bool:
 _HEADER_ATTRIBUTE_PREFIXES = ("http.request.header.", "http.response.header.")
 
 
-def _normalised_sensitive_headers() -> FrozenSet[str]:
-    """Return the sensitive header names in attribute-key form.
-
-    The upstream instrumentations lower-case header names and replace ``-``
-    with ``_`` when building the attribute key, so ``x-api-key`` is recorded
-    as ``http.request.header.x_api_key``.
-    """
-    return frozenset(name.replace("-", "_") for name in get_sensitive_headers())
-
-
 def _header_name(key: str) -> Optional[str]:
     """Return the header part of a header attribute key, or ``None`` for any other key."""
     for prefix in _HEADER_ATTRIBUTE_PREFIXES:
         if key.startswith(prefix):
             return key.removeprefix(prefix)
     return None
+
+
+def _redact_text(value: Any, redact: Callable[[str], str]) -> Any:
+    """Apply *redact* to a string attribute value, or to each item of a sequence value."""
+    if isinstance(value, str):
+        return redact(value)
+    if isinstance(value, bytes):
+        # latin-1 maps every byte to one character and back, so other bytes are unchanged.
+        return redact(value.decode("latin-1")).encode("latin-1")
+    if isinstance(value, (list, tuple)):
+        return tuple(_redact_text(item, redact) for item in value)
+    return value
+
+
+def _redact_attribute(key: str, value: Any, sensitive_headers: FrozenSet[str]) -> Any:
+    """Return *value* with credentials removed; an equal value when there is nothing to redact."""
+    header = _header_name(key)
+    if header is not None:
+        if is_sensitive_header(header, sensitive_headers):
+            return (REDACTED,)
+        return _redact_text(value, lambda text: redact_header_value(header, text, sensitive_headers))
+    if key in _REDACTED_URL_ATTRIBUTE_KEYS:
+        return _redact_text(value, redact_url_secrets)
+    if key in _REDACTED_QUERY_ATTRIBUTE_KEYS:
+        return _redact_text(value, redact_query_secrets)
+    return value
 
 
 def _load_blocked_url_patterns() -> frozenset[str]:
@@ -119,7 +153,7 @@ class InstrumentationSpanProcessor(SpanProcessor):  # type: ignore[misc]
                 values) whose spans have their usage attributes removed before
                 export.  Empty by default, which removes nothing.
         """
-        self._sensitive_headers = _normalised_sensitive_headers()
+        self._sensitive_headers = get_sensitive_headers()
         self._cost_excluded_instrument_names = cost_excluded_instrument_names
 
     def on_start(
@@ -148,8 +182,8 @@ class InstrumentationSpanProcessor(SpanProcessor):  # type: ignore[misc]
 
     def on_end(self, span: ReadableSpan) -> None:
         """Redact sensitive ``http.{request,response}.header.*`` attributes recorded by
-        upstream OTel instrumentations, replacing their values with ``[REDACTED]``, and
-        remove the usage attributes of spans from cost-excluded instrumentations.
+        upstream OTel instrumentations, replacing their values with ``[REDACTED]``,
+        redact secrets in URL attributes, and remove the usage attributes of spans from cost-excluded instrumentations.
 
         Must run before the exporting span processor: every processor's ``on_end``
         receives the same span, so replacing its attributes here (``replace_span_attributes``;
@@ -166,27 +200,27 @@ class InstrumentationSpanProcessor(SpanProcessor):  # type: ignore[misc]
             attributes = getattr(span, "_attributes", None)
             if not attributes:
                 return
-            new_attributes: Optional[Dict[str, Any]] = None
-            sensitive_keys = [key for key in attributes if _header_name(key) in self._sensitive_headers]
-            if sensitive_keys:
-                new_attributes = dict(attributes)
-                for key in sensitive_keys:
-                    new_attributes[key] = (REDACTED,)
+            old_attributes = dict(attributes)
         except Exception:
-            logger.exception("Error redacting header attributes on span")
+            logger.exception("Error reading attributes of ended span")
             return
+        new_attributes = dict(old_attributes)
+        # One attribute at a time, so a failure on one can't stop the others being redacted.
+        for key, value in old_attributes.items():
+            try:
+                new_attributes[key] = _redact_attribute(key, value, self._sensitive_headers)
+            except Exception:
+                logger.exception("Error redacting attribute '%s' on span", key)
+                new_attributes[key] = REDACTED
 
-        # Separate from redaction so a failure here can't stop the redacted headers being applied.
+        # Separate from redaction so a failure here can't stop the redacted attributes being applied.
         try:
             if self._is_cost_excluded(span):
-                source = new_attributes if new_attributes is not None else attributes
-                usage_keys = [key for key in source if _is_usage_attribute(key)]
-                if usage_keys:
-                    new_attributes = {key: value for key, value in source.items() if key not in usage_keys}
+                new_attributes = {key: value for key, value in new_attributes.items() if not _is_usage_attribute(key)}
         except Exception:
             logger.exception("Error stripping usage attributes from cost-excluded span")
 
-        if new_attributes is None:
+        if new_attributes == old_attributes:
             return
         try:
             replace_span_attributes(span, new_attributes)

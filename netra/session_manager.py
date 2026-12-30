@@ -4,7 +4,7 @@ import weakref
 from contextlib import contextmanager
 from datetime import datetime
 from enum import Enum
-from typing import Any, Dict, Iterator, List, Optional, Tuple, Union, cast
+from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Tuple, Union, cast
 
 from opentelemetry import baggage
 from opentelemetry import context as otel_context
@@ -52,6 +52,9 @@ _ENTITY_STACK_KEYS: Dict[str, str] = {
     "agent": "netra.agent_stack",
     "span": "netra.span_stack",
 }
+
+# Kept in the OTel context, but owned by the code that opened the entity.
+ENTITY_CONTEXT_KEYS = frozenset(_ENTITY_STACK_KEYS.values())
 
 
 class _EntityFrame:
@@ -105,7 +108,9 @@ _active_spans_var: "contextvars.ContextVar[Tuple[trace.Span, ...]]" = contextvar
 # garbage-collected, so spans ended on deferred paths (generators, streams)
 # cannot leak it.
 _span_entity_frames: "weakref.WeakKeyDictionary[trace.Span, Tuple[str, object]]" = weakref.WeakKeyDictionary()
-_span_entity_frames_lock = threading.Lock()
+# Re-entrant, because garbage collection can run while it is held and close a generator
+# whose cleanup starts or renames a span.
+_span_entity_frames_lock = threading.RLock()
 
 
 def _read_entity_frames(entity_type: str) -> Tuple[_EntityFrame, ...]:
@@ -188,6 +193,14 @@ def _build_session_context(
             ctx = baggage.set_baggage(key, value, ctx)
             changed = True
     return ctx if changed else None
+
+
+class SpanRegistry(NamedTuple):
+    """The span bookkeeping of one thread or task, from ``SessionManager.get_span_registry``."""
+
+    current_span: Optional[trace.Span]
+    spans_by_name: Dict[str, Tuple[trace.Span, ...]]
+    active_spans: Tuple[trace.Span, ...]
 
 
 class ConversationType(str, Enum):
@@ -277,6 +290,28 @@ class SessionManager:
                     break
         except Exception:
             logger.exception("Failed to unregister span '%s'", name)
+
+    @classmethod
+    def get_span_registry(cls) -> SpanRegistry:
+        """
+        Return this thread's or task's registered and current spans.
+
+        The values are never mutated in place, so the result is a snapshot. Lets a
+        decorated generator keep its own registry apart from its reader's.
+        """
+        return SpanRegistry(_current_span_var.get(), _spans_by_name_var.get(), _active_spans_var.get())
+
+    @classmethod
+    def set_span_registry(cls, registry: SpanRegistry) -> None:
+        """
+        Replace this thread's or task's registered and current spans.
+
+        Args:
+            registry: A snapshot from :meth:`get_span_registry`.
+        """
+        _current_span_var.set(registry.current_span)
+        _spans_by_name_var.set(registry.spans_by_name)
+        _active_spans_var.set(registry.active_spans)
 
     @classmethod
     def bind_span_to_entity(cls, span: trace.Span, entity_type: str, token: Optional[object]) -> None:

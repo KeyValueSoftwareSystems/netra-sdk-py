@@ -475,9 +475,11 @@ Netra SDK can be configured using the following environment variables:
 | `NETRA_APP_NAME` | Logical name for your service | Falls back to `OTEL_SERVICE_NAME` or `llm_tracing_service` |
 | `NETRA_OTLP_ENDPOINT` | URL for OTLP collector. Required to send traces to Netra: `https://api.getnetra.ai/telemetry` (US) or `https://api.eu.getnetra.ai/telemetry` (EU) | Falls back to `OTEL_EXPORTER_OTLP_ENDPOINT`; if neither is set, spans are printed to the console |
 | `NETRA_API_KEY` | API key for authentication | `None` |
-| `NETRA_HEADERS` | Additional headers in W3C Correlation-Context format | `None` |
+| `NETRA_HEADERS` | Additional headers in W3C Correlation-Context format, `name=value,name=value`. URL-encode special characters in values, for example `authorization=Bearer%20<token>`; other entries are ignored with a message | `None` |
 | `NETRA_DISABLE_BATCH` | Disable batch span processor (`true`/`false`) | `false` |
 | `NETRA_TRACE_CONTENT` | Whether to record content such as prompts, replies, function inputs and outputs, HTTP bodies, SQL and call audio (`true`/`false`). See [Turning Content Capture Off](#turning-content-capture-off) | `true` |
+| `NETRA_AUDIO_CAPTURE` | Send LiveKit call audio to Netra (`true`/`false`). `false` turns off only the audio and keeps transcripts. `true` does not bring audio back when `NETRA_TRACE_CONTENT` is `false` | `true` |
+| `NETRA_REDACT_HEADERS` | Comma-separated extra names to redact in HTTP headers and URL query parameters, on top of the built-in rules. See [Secrets Are Always Redacted](#secrets-are-always-redacted) | `None` |
 | `NETRA_ENV` | Deployment environment (e.g., `prod`, `staging`, `dev`) | `local` |
 | `NETRA_RESOURCE_ATTRS` | JSON string of custom resource attributes | `{}` |
 | `NETRA_PROPAGATE_BAGGAGE_HOSTS` | Comma-separated hosts (subdomains included) that may receive session, user and tenant ids and custom attributes in the `baggage` header of outgoing requests. Other hosts get no `baggage` header at all | Empty (sent to no host) |
@@ -522,6 +524,20 @@ Because CrewAI task spans are named `crewai.task` while the setting is off, `blo
 If your application registers its own span exporter on a `TracerProvider` before calling `Netra.init()`, that exporter receives spans before the content is removed.
 
 The setting covers traces and call audio, not metrics. If you turn metrics on, the Bedrock guardrail metric still includes the words a guardrail matched.
+
+### Secrets Are Always Redacted
+
+Whatever `trace_content` is set to, Netra removes credentials before spans leave your process:
+
+- **HTTP headers**: `Authorization`, `Cookie`, `Set-Cookie`, `X-API-Key` and any header whose name contains a credential word such as `key`, `token`, `secret`, `password`, `signature` or `credential` (`X-Goog-Api-Key`, `X-Session-Token`) are recorded as `[REDACTED]`.
+- **URLs**: `user:password@` is replaced with `REDACTED:REDACTED@`, and the values of query parameters whose names look like credentials (`api_key`, `access_token`, `code`, `sig`) are recorded as `REDACTED`. This includes URLs in headers such as `Location` and `Referer`.
+- **DSPy**: language model objects are recorded as their model name only, and the values of arguments such as `api_key`, `api_base` and `headers` are recorded as `[REDACTED]`.
+
+Names that only look like credentials, such as `Idempotency-Key`, `X-RateLimit-Remaining-Tokens`, `Cache-Key` and `page_token`, are kept. To redact more headers and query parameters, or one of these, list the names in `NETRA_REDACT_HEADERS`.
+
+The rules go by name, so a secret under another name, in a request body or in a URL path is still recorded.
+
+If `NETRA_API_KEY` has surrounding whitespace or a trailing newline (common with Kubernetes secrets and `.env` files), it is trimmed. A key that contains other control characters is ignored with a message, and spans are sent unauthenticated.
 
 ### Configuration Precedence
 
