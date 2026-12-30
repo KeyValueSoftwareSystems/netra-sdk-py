@@ -1,7 +1,7 @@
 """How the spans of LLM calls and streams start and end, with fake SDK objects.
 
-Covers audit findings H-15 (unset request values), H-16 (LiteLLM Responses streams), H-21 (Cohere and
-Mistral spans left current) and H-22 (stream spans lost or wrongly OK). ``test_llm_sdk_integration.py``
+Covers audit findings H-15 (unset request values), H-16 (LiteLLM Responses streams), H-21 (stream
+spans left current) and H-22 (stream spans lost or wrongly OK). ``test_llm_sdk_integration.py``
 runs the same against the real SDKs.
 """
 
@@ -23,7 +23,11 @@ from netra.content_capture import CONTENT_OVERRIDE_CONTEXT_KEY
 from netra.instrumentation.capture.stream_utils import wrap_stream_for_root_output
 from netra.instrumentation.libraries import cohere as cohere_instrumentation
 from netra.instrumentation.libraries import mistralai as mistral_instrumentation
+from netra.instrumentation.libraries.agno import wrappers as agno_wrappers
+from netra.instrumentation.libraries.cartesia import wrappers as cartesia_wrappers
 from netra.instrumentation.libraries.cerebras import wrappers as cerebras_wrappers
+from netra.instrumentation.libraries.deepgram import wrappers as deepgram_wrappers
+from netra.instrumentation.libraries.elevenlabs import wrappers as elevenlabs_wrappers
 from netra.instrumentation.libraries.google_genai import wrappers as genai_wrappers
 from netra.instrumentation.libraries.groq import wrappers as groq_wrappers
 from netra.instrumentation.libraries.litellm import wrappers as litellm_wrappers
@@ -120,6 +124,7 @@ class Provider(NamedTuple):
     kwargs: Dict[str, Any]
     chunks: Callable[[], List[Any]]  # says "Hel", then "lo", then that the reply is complete
     async_returns_stream: bool = False  # the async method returns its stream without being awaited
+    has_text: bool = True  # speech streams carry audio, which isn't recorded, and don't say when they are complete
 
 
 def _chat_chunks() -> List[Dict[str, Any]]:
@@ -261,7 +266,64 @@ COHERE = Provider(
     _cohere_events,
     async_returns_stream=True,
 )
-PROVIDERS = [OPENAI, OPENAI_RESPONSES, LITELLM, LITELLM_RESPONSES, GROQ, CEREBRAS, GEMINI, MISTRAL, COHERE]
+
+
+def _audio_chunks() -> List[Any]:
+    return [b"audio 1", b"audio 2", b"audio 3"]
+
+
+def _speech(name: str, sync_wrapper: Any, async_wrapper: Any, span_name: str, is_awaited: bool = False) -> Provider:
+    kwargs = {"text": "hi"}
+    return Provider(name, sync_wrapper, async_wrapper, span_name, kwargs, _audio_chunks, not is_awaited, False)
+
+
+ELEVENLABS = _speech(
+    "elevenlabs",
+    elevenlabs_wrappers.create_speech_stream_wrapper,
+    elevenlabs_wrappers.create_speech_stream_async_wrapper,
+    "elevenlabs.create_speech_stream",
+)
+ELEVENLABS_CONVERT = _speech(
+    "elevenlabs-convert",
+    elevenlabs_wrappers.create_speech_wrapper,
+    elevenlabs_wrappers.create_speech_async_wrapper,
+    "elevenlabs.create_speech",
+)
+DEEPGRAM = _speech(
+    "deepgram",
+    lambda tracer: deepgram_wrappers.wrap_sync(tracer, "deepgram.generate"),
+    deepgram_wrappers.wrap_async_generator,
+    "deepgram.generate",
+)
+CARTESIA = _speech(
+    "cartesia",
+    cartesia_wrappers.tts_bytes_wrapper,
+    cartesia_wrappers.async_tts_wrapper,
+    "cartesia.tts",
+    is_awaited=True,
+)
+
+
+def _agno_events() -> List[Any]:
+    done = SimpleNamespace(event="RunCompleted", content="Hello", metrics={"input_tokens": 3, "output_tokens": 2})
+    return [SimpleNamespace(event="RunContent", content=text) for text in ("Hel", "lo")] + [done]
+
+
+def _agno_chunks() -> List[Any]:
+    return [SimpleNamespace(event="AssistantResponse", content=t, tool_calls=None) for t in ("Hel", "lo", None)]
+
+
+AGNO = Provider(
+    "agno",
+    agno_wrappers.agent_run_wrapper,
+    agno_wrappers.agent_arun_wrapper,
+    "agno.agent.run.unknown",
+    {"stream": True},
+    _agno_events,
+    True,
+)
+TEXT_PROVIDERS = [OPENAI, OPENAI_RESPONSES, LITELLM, LITELLM_RESPONSES, GROQ, CEREBRAS, GEMINI, MISTRAL, COHERE, AGNO]
+PROVIDERS = [*TEXT_PROVIDERS, ELEVENLABS, ELEVENLABS_CONVERT, DEEPGRAM, CARTESIA]
 INSTRUMENTATION_MODULES = [
     openai_wrappers,
     litellm_wrappers,
@@ -270,9 +332,14 @@ INSTRUMENTATION_MODULES = [
     genai_wrappers,
     mistral_instrumentation,
     cohere_instrumentation,
+    elevenlabs_wrappers,
+    deepgram_wrappers,
+    cartesia_wrappers,
+    agno_wrappers,
 ]
 
 every_provider = pytest.mark.parametrize("provider", PROVIDERS, ids=lambda provider: provider.name)
+every_text_provider = pytest.mark.parametrize("provider", TEXT_PROVIDERS, ids=lambda provider: provider.name)
 sync_and_async = pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 
 
@@ -318,7 +385,11 @@ class Reader:
 
         kwargs = {**self._provider.kwargs, **kwargs}
         if self._is_async and self._provider.async_returns_stream:
-            return self._provider.async_wrapper(self._tracer)(answer, None, (), kwargs)
+            is_awaited = self._provider is AGNO and not kwargs["stream"]
+            result = self._provider.async_wrapper(self._tracer)(
+                answer_async if is_awaited else answer, None, (), kwargs
+            )
+            return self._run(result) if is_awaited else result
         if self._is_async:
             return self._run(self._provider.async_wrapper(self._tracer)(answer_async, None, (), kwargs))
         return self._provider.sync_wrapper(self._tracer)(answer, None, (), kwargs)
@@ -401,7 +472,28 @@ def _assert_cancelled(span: Any) -> None:
 
 
 def _output_text(span: Any) -> str:
-    return "".join(entry["content"] for entry in json.loads(span.attributes.get("output", "[]")))
+    output = span.attributes.get("output", "[]")
+    if not output.startswith("["):  # Agno records the text of a run as it is
+        return str(output)
+    return "".join(entry["content"] for entry in json.loads(output))
+
+
+def _assert_text(span: Any, provider: Provider, *expected: str) -> None:
+    if provider.has_text:
+        assert _output_text(span) in expected
+    else:
+        assert "output" not in span.attributes
+
+
+@every_text_provider
+@sync_and_async
+def test_closed_after_the_reply_is_complete(reader: Reader, provider: Provider, exporter: Any) -> None:
+    stream, inner = reader.open(provider.chunks())
+    reader.read(stream, limit=4 if provider.kwargs is RESPONSE else 3)
+    reader.close(stream)
+
+    _assert_ok(_only_span(exporter, provider))
+    assert inner.closed
 
 
 @every_provider
@@ -416,17 +508,11 @@ class TestOutcome:
 
         span = _only_span(exporter, provider)
         _assert_ok(span)
-        assert _output_text(span) == "Hello"
-        assert span.attributes["gen_ai.usage.prompt_tokens"] == 3
-        assert stream._netra_output == "Hello"
-
-    def test_closed_after_the_reply_is_complete(self, reader: Reader, provider: Provider, exporter: Any) -> None:
-        stream, inner = reader.open(provider.chunks())
-        reader.read(stream, limit=4 if provider.kwargs is RESPONSE else 3)
-        reader.close(stream)
-
-        _assert_ok(_only_span(exporter, provider))
-        assert inner.closed
+        _assert_text(span, provider, "Hello")
+        # Agno's tokens are on the spans of the model provider.
+        expected_tokens = 3 if provider.has_text and provider is not AGNO else None
+        assert span.attributes.get("gen_ai.usage.prompt_tokens") == expected_tokens
+        assert stream._netra_output == ("Hello" if provider.has_text else "")
 
     def test_closed_early(self, reader: Reader, provider: Provider, exporter: Any) -> None:
         stream, inner = reader.open(provider.chunks())
@@ -437,7 +523,7 @@ class TestOutcome:
 
         span = _only_span(exporter, provider)
         _assert_cancelled(span)
-        assert _output_text(span) in ("Hel", "Hello")  # the first Responses API event has no text
+        _assert_text(span, provider, "Hel", "Hello")  # the first Responses API event has no text
         assert inner.closed
 
     def test_dropped_early(self, reader: Reader, provider: Provider, exporter: Any) -> None:
@@ -463,7 +549,7 @@ class TestOutcome:
 
         span = _only_span(exporter, provider)
         _assert_failed(span, "dropped")
-        assert _output_text(span) in ("Hel", "Hello")
+        _assert_text(span, provider, "Hel", "Hello")
 
     def test_provider_fails_before_the_stream_starts(self, reader: Reader, provider: Provider, exporter: Any) -> None:
         with pytest.raises(RuntimeError, match="rate limited"):
@@ -510,7 +596,7 @@ class TestOutcome:
         gc.collect()
 
         _assert_cancelled(_only_span(exporter, provider))
-        assert committed in (["Hel"], ["Hello"])
+        assert committed in ((["Hel"], ["Hello"]) if provider.has_text else ([""],))
 
 
 def _malformed_chunks() -> List[Any]:
@@ -583,7 +669,7 @@ class TestCurrentSpan:
         assert spans["fetch"].parent.span_id == _only_span(exporter, provider).context.span_id
 
 
-@every_provider
+@every_text_provider
 @sync_and_async
 def test_reply_is_recorded_under_the_content_override_of_the_call(
     reader: Reader, provider: Provider, exporter: Any, monkeypatch: pytest.MonkeyPatch

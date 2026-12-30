@@ -55,8 +55,12 @@ _RESPONSE_ARGUMENT_DELTA_EVENTS = {
 _RESPONSE_ITEM_EVENTS = ("response.output_item.added", "response.output_item.done")
 
 
-class ProviderStreamError(Exception):
-    """A failure the provider reported inside a stream, instead of by raising."""
+class ProviderError(Exception):
+    """A failure the provider reported in its answer, instead of by raising."""
+
+
+class ProviderCancelled(ProviderError):
+    """The provider reported in its answer that the call was cancelled."""
 
 
 # Request values
@@ -89,7 +93,7 @@ def _is_early_stop(exc: BaseException) -> bool:
     """Return True for an exception that stops a call without it having failed."""
     if isinstance(exc, SystemExit):
         return exc.code in (0, None)
-    return isinstance(exc, (asyncio.CancelledError, GeneratorExit))
+    return isinstance(exc, (asyncio.CancelledError, GeneratorExit, ProviderCancelled))
 
 
 def record_failure(span: Span, exc: BaseException) -> None:
@@ -111,12 +115,24 @@ def record_failure(span: Span, exc: BaseException) -> None:
         logger.debug("Failed to record an exception on a span", exc_info=True)
 
 
-def record_safely(record: Callable[..., None], *args: Any) -> None:
+def record_safely(record: Callable[..., object], *args: Any) -> None:
     """Run code that only records telemetry, logging its failures instead of raising them."""
     try:
         record(*args)
     except Exception:
         logger.debug("Failed to record span attributes", exc_info=True)
+
+
+def _record_success(span: Span, response: Any, record_response: Callable[[Span, Any], None]) -> None:
+    """Record a returned response. ``record_response`` raises ``ProviderError`` when it reports a failure."""
+    try:
+        record_response(span, response)
+    except ProviderError as e:
+        record_failure(span, e)
+        return
+    except Exception:
+        logger.debug("Failed to record span attributes", exc_info=True)
+    span.set_status(Status(StatusCode.OK))
 
 
 def trace_call(
@@ -137,8 +153,7 @@ def trace_call(
         except BaseException as e:
             record_failure(span, e)
             raise
-        record_safely(record_response, span, response)
-        span.set_status(Status(StatusCode.OK))
+        _record_success(span, response, record_response)
         return response
 
 
@@ -160,8 +175,7 @@ async def atrace_call(
         except BaseException as e:
             record_failure(span, e)
             raise
-        record_safely(record_response, span, response)
-        span.set_status(Status(StatusCode.OK))
+        _record_success(span, response, record_response)
         return response
 
 
@@ -239,9 +253,9 @@ def _wrap_stream(
             return wrap(span, response)
         except Exception:
             logger.debug("Failed to wrap a stream; returning it as it is", exc_info=True)
+            span.set_status(Status(StatusCode.OK))
     else:
-        record_safely(record_response, span, response)
-    span.set_status(Status(StatusCode.OK))
+        _record_success(span, response, record_response)
     span.end()
     return response
 
@@ -275,6 +289,10 @@ class BaseLLMStream(ObjectProxy):  # type: ignore[misc]
 
     _netra_stream_wrapper = True
 
+    # Overridden by the providers that record their duration elsewhere, and no event for each chunk.
+    _duration_attribute: Optional[str] = LLM_RESPONSE_DURATION
+    _chunk_event: Optional[str] = "llm.content.completion.chunk"
+
     def __init__(self, span: Span, response: Any, request_kwargs: Optional[Dict[str, Any]] = None) -> None:
         super().__init__(response)
         self._self_span = span
@@ -283,7 +301,7 @@ class BaseLLMStream(ObjectProxy):  # type: ignore[misc]
         self._self_complete_response: Dict[str, Any] = {"choices": [], "model": ""}
         self._self_response_items: Dict[int, Dict[str, Any]] = {}
         self._self_reply_complete = False
-        self._self_provider_error: Optional[ProviderStreamError] = None
+        self._self_provider_error: Optional[ProviderError] = None
         self._self_first_content_recorded = False
         self._self_netra_output: Optional[str] = None
         # Emptied by whoever ends the span: ``pop`` is atomic, so two threads can't both end it.
@@ -410,14 +428,15 @@ class BaseLLMStream(ObjectProxy):  # type: ignore[misc]
     def _fail(self, error: Dict[str, Any]) -> None:
         """Remember a failure the provider reported in the stream."""
         details = [str(error[key]) for key in ("code", "message") if error.get(key)]
-        self._self_provider_error = ProviderStreamError(": ".join(details) or "The provider reported an error")
+        self._self_provider_error = ProviderError(": ".join(details) or "The provider reported an error")
 
     # Ending the span
 
     def _handle_chunk(self, chunk: Any) -> None:
         try:
             self._process_chunk(chunk)
-            self._self_span.add_event("llm.content.completion.chunk")
+            if self._chunk_event is not None:
+                self._self_span.add_event(self._chunk_event)
         except Exception:
             logger.debug("Failed to process a stream chunk", exc_info=True)
 
@@ -444,7 +463,8 @@ class BaseLLMStream(ObjectProxy):  # type: ignore[misc]
     def _record_reply(self) -> None:
         """Record what was received."""
         self._self_netra_output = ""
-        record_span_timing(self._self_span, LLM_RESPONSE_DURATION)
+        if self._duration_attribute is not None:
+            record_span_timing(self._self_span, self._duration_attribute)
         reply = self._self_complete_response
         order_tool_calls(reply["choices"])
         if self._self_response_items and not reply["choices"] and not reply.get("output"):
@@ -460,7 +480,7 @@ class BaseLLMStream(ObjectProxy):  # type: ignore[misc]
             exc = self._self_provider_error
         if exc is not None and not _is_early_stop(exc):
             record_failure(span, exc)
-        elif read_to_end or self._self_reply_complete:
+        elif (read_to_end and exc is None) or self._self_reply_complete:
             span.set_status(Status(StatusCode.OK))
         else:
             span.set_attribute(CANCELLED_ATTRIBUTE, True)

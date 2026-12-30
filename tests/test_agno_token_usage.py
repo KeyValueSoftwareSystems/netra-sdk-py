@@ -89,7 +89,7 @@ def test_streaming_llm_span_omits_token_usage(tracer: Any, exporter: InMemorySpa
     span = tracer.start_span("gemini-3.1-pro-preview")
     chunks: List[FakeAgnoResponse] = [FakeAgnoResponse(METRICS)]
 
-    stream = LlmSpanStreamingWrapper(span=span, response=iter(chunks), ctx_token=None)
+    stream = LlmSpanStreamingWrapper(span=span, response=iter(chunks))
     consumed: List[Any] = list(stream)
 
     assert consumed == chunks

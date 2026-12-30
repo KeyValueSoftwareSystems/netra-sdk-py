@@ -1,12 +1,12 @@
 import json
 import time
 from contextlib import contextmanager
-from typing import Any, AsyncIterator, Callable, Dict, Generator, List, Tuple, cast
+from functools import partial
+from typing import Any, AsyncIterator, Awaitable, Callable, Dict, Generator, List, Optional, Tuple, cast
 
-from opentelemetry import context as opentelemetry_context
 from opentelemetry import trace as opentelemetry_api_trace
 from opentelemetry.semconv_ai import SpanAttributes
-from opentelemetry.trace import Span, SpanKind, StatusCode, Tracer
+from opentelemetry.trace import Span, SpanKind, Tracer
 
 from netra.config import Config
 from netra.instrumentation.libraries.google_adk.utils import (
@@ -16,8 +16,10 @@ from netra.instrumentation.libraries.google_adk.utils import (
     extract_llm_request_attributes,
     extract_llm_response_attributes,
 )
+from netra.instrumentation.llm_common import record_failure, record_safely
 from netra.instrumentation.span_utils import record_span_timing, should_send_prompts
 from netra.netra_logger import get_logger
+from netra.span_lifecycle import IterationContext, exception_message
 from netra.span_wrapper import SpanType
 
 TIME_TO_FIRST_TOKEN = "gen_ai.performance.time_to_first_token"
@@ -101,10 +103,10 @@ class NoOpTracer:
 
 
 class _SpanScope:
-    """Manages span lifecycle for async generators (start, attach context, record errors, detach, end)."""
+    """One span and its outcome. The span is current only while the wrapped code runs."""
 
     def __init__(self, tracer: Tracer, name: str, kind: SpanKind = SpanKind.CLIENT) -> None:
-        """Start a span and attach it as the current context.
+        """Start a span.
 
         Args:
             tracer: The OpenTelemetry tracer used to start the span.
@@ -112,28 +114,35 @@ class _SpanScope:
             kind: The span kind; defaults to SpanKind.CLIENT.
         """
         self.span = tracer.start_span(name, kind=kind)
-        ctx = opentelemetry_api_trace.set_span_in_context(self.span)
-        self._token = opentelemetry_context.attach(ctx)
+        self._context = IterationContext(opentelemetry_api_trace.set_span_in_context(self.span))
 
-    def record_error(self, exc: Exception) -> None:
-        """Record an exception on the span and set its status to ERROR.
+    async def run(self, call: Callable[[], Awaitable[Any]]) -> Any:
+        """Await ``call()`` with the span current.
+
+        A generator runs in its reader's context. A span left current across a ``yield`` would
+        become the parent of the reader's own spans, and stay current when it stops early.
+        """
+        with self._context.active():
+            return await call()
+
+    async def close(self, iterator: Any) -> None:
+        """Close a wrapped async generator, so that the spans inside it end before this one."""
+        aclose = getattr(iterator, "aclose", None)
+        if callable(aclose):
+            await self.run(aclose)
+
+    def record_error(self, exc: BaseException) -> None:
+        """Record the exception that ended the call on the span.
 
         Args:
             exc: The exception to record.
         """
-        try:
-            self.span.set_attribute(f"{Config.LIBRARY_NAME}.entity.error", str(exc))
-            self.span.record_exception(exc)
-            self.span.set_status(StatusCode.ERROR, str(exc))
-        except Exception as e:
-            logger.warning("Failed to record error on span: %s", e)
+        record_failure(self.span, exc)
+        if isinstance(exc, Exception):
+            self.span.set_attribute(f"{Config.LIBRARY_NAME}.entity.error", exception_message(exc))
 
     def end(self) -> None:
-        """Detach the span from the active context and end it."""
-        try:
-            opentelemetry_context.detach(self._token)
-        except Exception as e:
-            logger.warning("Failed to detach span context: %s", e)
+        """End the span."""
         try:
             self.span.end()
         except Exception as e:
@@ -198,8 +207,14 @@ def base_agent_run_async_wrapper(tracer: Tracer) -> Callable[..., AsyncIterator[
                 logger.warning("Failed to set agent span attributes: %s", e)
 
             last_text_output: List[str] = []
+            events: Any = None
             try:
-                async for event in wrapped(*args, **kwargs):
+                events = wrapped(*args, **kwargs)
+                while True:
+                    try:
+                        event = await scope.run(events.__anext__)
+                    except StopAsyncIteration:
+                        break
                     try:
                         parts = event.content.parts if event.content and event.content.parts else []
                         texts = [str(getattr(p, "text", "")) for p in parts if getattr(p, "text", None) is not None]
@@ -208,7 +223,7 @@ def base_agent_run_async_wrapper(tracer: Tracer) -> Callable[..., AsyncIterator[
                     except Exception as e:
                         logger.warning("Failed to extract agent event text: %s", e)
                     yield event
-            except Exception as e:
+            except BaseException as e:
                 scope.record_error(e)
                 raise
             finally:
@@ -217,11 +232,20 @@ def base_agent_run_async_wrapper(tracer: Tracer) -> Callable[..., AsyncIterator[
                         span.set_attribute("output", "\n".join(last_text_output))
                     except Exception as e:
                         logger.warning("Failed to set agent output attribute: %s", e)
-                scope.end()
+                try:
+                    await scope.close(events)
+                finally:
+                    scope.end()
 
         return new_function()
 
     return cast(Callable[..., Any], wrapper)
+
+
+def _record_llm_response(span: Span, last_response: Any, texts: List[str]) -> None:
+    """Record what was received of a reply, given its last event and all of its text."""
+    if last_response is not None:
+        span.set_attributes(extract_llm_response_attributes(last_response, texts))
 
 
 def run_and_handle_error_wrapper(tracer: Tracer) -> Callable[..., AsyncIterator[Any]]:
@@ -293,6 +317,8 @@ def run_and_handle_error_wrapper(tracer: Tracer) -> Callable[..., AsyncIterator[
             prev_item = None
             span_ended = False
             first_token_recorded = False
+            items: Any = None
+            failure: Optional[Exception] = None
 
             try:
                 # Capture timestamp right before the LLM call to measure TIME_TO_FIRST_TOKEN accurately.
@@ -300,17 +326,29 @@ def run_and_handle_error_wrapper(tracer: Tracer) -> Callable[..., AsyncIterator[
                 # GenAI uses span start time since delay to actual call is negligible.
                 # Keeps latency metrics reasonably aligned across both.
                 llm_call_start = time.time()
-                async for item in wrapped(*args, **kwargs):
+                items = wrapped(*args, **kwargs)
+                while True:
+                    try:
+                        item = await scope.run(items.__anext__)
+                    except StopAsyncIteration:
+                        break
+                    except Exception as e:
+                        failure = e
+                        break
                     if not first_token_recorded:
                         first_token_time = time.time()
-                        record_span_timing(
+                        record_safely(
+                            partial(record_span_timing, reference_time=llm_call_start, record_event_timestamp=True),
                             span,
                             TIME_TO_FIRST_TOKEN,
                             first_token_time,
-                            reference_time=llm_call_start,
-                            record_event_timestamp=True,
                         )
-                        record_span_timing(span, RELATIVE_TIME_TO_FIRST_TOKEN, first_token_time, use_root_span=True)
+                        record_safely(
+                            partial(record_span_timing, use_root_span=True),
+                            span,
+                            RELATIVE_TIME_TO_FIRST_TOKEN,
+                            first_token_time,
+                        )
                         first_token_recorded = True
                     last_response = item
                     try:
@@ -324,27 +362,31 @@ def run_and_handle_error_wrapper(tracer: Tracer) -> Callable[..., AsyncIterator[
                         yield prev_item
                     prev_item = item
 
-                # Inner generator is exhausted.  Close the span now, before
-                # handing the last item to the caller.
-                if last_response is not None:
-                    try:
-                        response_attrs = extract_llm_response_attributes(last_response, accumulated_text)
-                        span.set_attributes(response_attrs)
-                    except Exception as e:
-                        logger.warning("Failed to set LLM response attributes: %s", e)
-
+                # Inner generator is exhausted or failed.  Close the span now,
+                # before handing the last item to the caller.
+                if failure is not None:
+                    scope.record_error(failure)
+                record_safely(_record_llm_response, span, last_response, accumulated_text)
                 scope.end()
                 span_ended = True
 
                 # Yield the last item after ending the span
                 if prev_item is not None:
                     yield prev_item
+                if failure is not None:
+                    raise failure
 
-            except Exception as e:
+            except BaseException as e:
                 if not span_ended:
                     scope.record_error(e)
-                    scope.end()
+                    record_safely(_record_llm_response, span, last_response, accumulated_text)
                 raise
+            finally:
+                try:
+                    await scope.close(items)
+                finally:
+                    if not span_ended:
+                        scope.end()
 
         return new_function()
 
@@ -416,7 +458,7 @@ def call_tool_async_wrapper(tracer: Tracer) -> Callable[..., Any]:
                 logger.warning("Failed to set tool span attributes: %s", e)
 
             try:
-                result = await wrapped(*args, **kwargs)
+                result = await scope.run(partial(wrapped, *args, **kwargs))
 
                 if result is not None and should_send_prompts():
                     try:
@@ -425,7 +467,7 @@ def call_tool_async_wrapper(tracer: Tracer) -> Callable[..., Any]:
                         span.set_attribute("output", str(result))
 
                 return result
-            except Exception as e:
+            except BaseException as e:
                 scope.record_error(e)
                 raise
             finally:

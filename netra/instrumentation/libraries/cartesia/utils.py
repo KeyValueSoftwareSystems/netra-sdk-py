@@ -73,9 +73,11 @@ def set_response_attributes(span: Span, response: Any) -> None:
             if hasattr(response, "duration") and response.duration:
                 span.set_attribute("gen_ai.audio.duration", (response.duration) / 60)
 
-            if hasattr(response, "text") and response.text and should_send_prompts():
-                span.set_attribute("gen_ai.response.text", response.text)
-                span.set_attribute("output", build_messages([{"role": "Output", "content": response.text}]))
+            # ``text`` is a method on the audio responses of newer releases
+            text = getattr(response, "text", None)
+            if isinstance(text, str) and text and should_send_prompts():
+                span.set_attribute("gen_ai.response.text", text)
+                span.set_attribute("output", build_messages([{"role": "Output", "content": text}]))
 
             return
 

@@ -1,19 +1,15 @@
-import time
-from typing import Any, AsyncIterator, Callable, Dict, Iterator, Tuple
+from functools import partial
+from typing import Any, Callable, Dict, Tuple
 
-from opentelemetry import context as context_api
-from opentelemetry.trace import Span, SpanKind, Tracer, set_span_in_context
-from opentelemetry.trace.status import Status, StatusCode
+from opentelemetry.trace import Span, Tracer
 
 from netra.instrumentation.libraries.elevenlabs.utils import (
     set_request_attributes,
     set_response_attributes,
     should_suppress_instrumentation,
 )
+from netra.instrumentation.llm_common import AsyncLLMStream, BaseLLMStream, LLMStream, atrace_call, trace_stream
 from netra.instrumentation.span_utils import record_span_timing
-from netra.netra_logger import get_logger
-
-logger = get_logger(__name__)
 
 CREATE_SPEECH_SPAN_NAME = "elevenlabs.create_speech"
 CREATE_SPEECH_WITH_TIMESTAMPS_SPAN_NAME = "elevenlabs.create_speech_with_timestamp"
@@ -32,73 +28,64 @@ CREATE_SOUND_EFFECT_SPAN_NAME = "elevenlabs.create_sound_effect"
 DESIGN_VOICE_SPAN_NAME = "elevenlabs.design_voice"
 
 
-def _wrap_speech(tracer: Tracer, span_name: str, request_type: str) -> Callable[..., Any]:
+class _ElevenLabsStream(BaseLLMStream):
+    """Chunk handling for ElevenLabs audio streams."""
+
+    _duration_attribute = "gen_ai.response.duration"
+    _chunk_event = None
+
+    def _process_chunk(self, chunk: Any) -> None:
+        if alignment := getattr(chunk, "alignment", None):
+            self._self_span.add_event("elevenlabs.stream.alignment")
+            if end_times := getattr(alignment, "character_end_times_seconds", None):
+                self._self_span.set_attribute("gen_ai.audio.duration", end_times[-1] / 60)
+        if getattr(chunk, "voice_segments", None):
+            self._self_span.add_event("elevenlabs.stream.voice_segments")
+
+
+class ElevenLabsStreamingWrapper(_ElevenLabsStream, LLMStream):
+    """Wrapper for a sync audio stream."""
+
+
+class ElevenLabsAsyncStreamingWrapper(_ElevenLabsStream, AsyncLLMStream):
+    """Wrapper for an async audio stream."""
+
+
+def _record_response(span: Span, response: Any) -> None:
+    record_span_timing(span, "elevenlabs.response.duration")
+    set_response_attributes(span, response)
+
+
+def _wrap_method(
+    tracer: Tracer, span_name: str, request_type: str, system: str, wrap: Callable[[Span, Any], Any]
+) -> Callable[..., Any]:
+    """Return a wrapper for a method that is called without ``await``.
+
+    Most of them return a generator, which sends the request when its first chunk is read.
+    """
+
     def wrapper(wrapped: Callable[..., Any], instance: Any, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> Any:
         if should_suppress_instrumentation():
             return wrapped(*args, **kwargs)
-
-        with tracer.start_as_current_span(
+        return trace_stream(
+            tracer,
             span_name,
-            kind=SpanKind.CLIENT,
-            attributes={"gen_ai.system": "Elevenlabs", "gen_ai.request.type": request_type},
-        ) as span:
-            try:
-                set_request_attributes(span, kwargs)
-                start_time = time.time()
-                response = wrapped(*args, **kwargs)
-                end_time = time.time()
-                set_response_attributes(span, response)
-                span.set_attribute("elevenlabs.response.duration", end_time - start_time)
-                status_code = getattr(response, "status_code", None)
-                if status_code and status_code != 200:
-                    error_message = getattr(response, "body", "Unknown error")
-                    raise Exception(f"ElevenLabs API Error: {error_message}")
-                else:
-                    span.set_status(Status(StatusCode.OK))
-                return response
-            except Exception as e:
-                logger.error("netra.instrumentation.libraries.elevenlabs: %s", e)
-                span.set_status(Status(StatusCode.ERROR, str(e)))
-                span.record_exception(e)
-                raise
+            {"gen_ai.system": system, "gen_ai.request.type": request_type},
+            partial(wrapped, *args, **kwargs),
+            lambda span: set_request_attributes(span, kwargs),
+            _record_response,
+            wrap,
+        )
 
     return wrapper
+
+
+def _wrap_speech(tracer: Tracer, span_name: str, request_type: str) -> Callable[..., Any]:
+    return _wrap_method(tracer, span_name, request_type, "Elevenlabs", ElevenLabsStreamingWrapper)
 
 
 def stream_dialogue_wrapper(tracer: Tracer, span_name: str, request_type: str) -> Callable[..., Any]:
-    def wrapper(wrapped: Callable[..., Any], instance: Any, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> Any:
-        if should_suppress_instrumentation():
-            return wrapped(*args, **kwargs)
-
-        span = tracer.start_span(
-            span_name,
-            kind=SpanKind.CLIENT,
-            attributes={
-                "gen_ai.system": "ElevenLabs",
-                "gen_ai.request.type": request_type,
-            },
-        )
-
-        context = context_api.attach(set_span_in_context(span))
-
-        try:
-            set_request_attributes(span, kwargs)
-            response = wrapped(*args, **kwargs)  # generator
-            return ElevenLabsStreamingWrapper(
-                span=span,
-                response=response,
-                context=context,
-            )
-
-        except Exception as e:
-            logger.error("netra.instrumentation.libraries.elevenlabs: %s", e)
-            span.set_status(Status(StatusCode.ERROR, str(e)))
-            span.record_exception(e)
-            span.end()
-            context_api.detach(context)
-            raise
-
-    return wrapper
+    return _wrap_method(tracer, span_name, request_type, "ElevenLabs", ElevenLabsStreamingWrapper)
 
 
 def create_speech_wrapper(tracer: Tracer) -> Callable[..., Any]:
@@ -229,71 +216,21 @@ def _wrap_speech_async(tracer: Tracer, span_name: str, request_type: str) -> Cal
     ) -> Any:
         if should_suppress_instrumentation():
             return await wrapped(*args, **kwargs)
-
-        with tracer.start_as_current_span(
+        return await atrace_call(
+            tracer,
             span_name,
-            kind=SpanKind.CLIENT,
-            attributes={"gen_ai.system": "Elevenlabs", "gen_ai.request.type": request_type},
-        ) as span:
-            try:
-                set_request_attributes(span, kwargs)
-                start_time = time.time()
-                response = await wrapped(*args, **kwargs)
-                end_time = time.time()
-                set_response_attributes(span, response)
-                span.set_attribute("elevenlabs.response.duration", end_time - start_time)
-                status_code = getattr(response, "status_code", None)
-                if status_code and status_code != 200:
-                    error_message = getattr(response, "body", "Unknown error")
-                    raise Exception(f"ElevenLabs API Error: {error_message}")
-                else:
-                    span.set_status(Status(StatusCode.OK))
-                return response
-            except Exception as e:
-                logger.error("netra.instrumentation.libraries.elevenlabs: %s", e)
-                span.set_status(Status(StatusCode.ERROR, str(e)))
-                span.record_exception(e)
-                raise
+            {"gen_ai.system": "Elevenlabs", "gen_ai.request.type": request_type},
+            partial(wrapped, *args, **kwargs),
+            lambda span: set_request_attributes(span, kwargs),
+            _record_response,
+        )
 
     return async_wrapper
 
 
 def async_generator_wrapper(tracer: Tracer, span_name: str, request_type: str) -> Callable[..., Any]:
     """Wrapper for methods that return async generators directly (not async context managers)."""
-
-    def wrapper(wrapped: Callable[..., Any], instance: Any, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> Any:
-        if should_suppress_instrumentation():
-            return wrapped(*args, **kwargs)
-
-        span = tracer.start_span(
-            span_name,
-            kind=SpanKind.CLIENT,
-            attributes={"gen_ai.system": "ElevenLabs", "gen_ai.request.type": request_type},
-        )
-
-        context = context_api.attach(set_span_in_context(span))
-
-        try:
-            set_request_attributes(span, kwargs)
-            response = wrapped(*args, **kwargs)  # Returns async generator - NO await!
-            return ElevenLabsAsyncStreamingWrapper(
-                span=span,
-                response=response,
-                context=context,
-            )
-        except Exception as e:
-            logger.error("netra.instrumentation.libraries.elevenlabs: %s", e)
-            span.set_status(Status(StatusCode.ERROR, str(e)))
-            span.record_exception(e)
-            span.end()
-            if context is not None:
-                try:
-                    context_api.detach(context)
-                except ValueError:
-                    pass
-            raise
-
-    return wrapper
+    return _wrap_method(tracer, span_name, request_type, "ElevenLabs", ElevenLabsAsyncStreamingWrapper)
 
 
 def create_speech_async_wrapper(tracer: Tracer) -> Callable[..., Any]:
@@ -354,139 +291,3 @@ def voice_changer_stream_async_wrapper(tracer: Tracer) -> Callable[..., Any]:
 def create_sound_effect_async_wrapper(tracer: Tracer) -> Callable[..., Any]:
     """Async wrapper for sound_effect method."""
     return async_generator_wrapper(tracer, CREATE_SOUND_EFFECT_SPAN_NAME, "sound_effect")
-
-
-class ElevenLabsStreamingWrapper:
-    def __init__(
-        self,
-        span: Span,
-        response: Iterator[Any],
-        context: Any,
-    ) -> None:
-        self._span = span
-        self._response = response
-        self._context = context
-
-        self._buffer: Dict[str, Any] = {
-            "chunks": [],
-            "duration": 0.0,
-            "alignment": [],
-            "voice_segments": [],
-        }
-
-    def __iter__(self) -> "ElevenLabsStreamingWrapper":
-        return self
-
-    def __next__(self) -> Any:
-        try:
-            chunk = next(self._response)
-            self._process_chunk(chunk)
-            return chunk
-        except StopIteration:
-            self._finalize_span()
-            context_api.detach(self._context)
-            raise
-
-        except Exception as e:
-            self._span.set_status(Status(StatusCode.ERROR, str(e)))
-            self._span.record_exception(e)
-            self._span.end()
-            context_api.detach(self._context)
-            raise
-
-    def _process_chunk(self, chunk: Any) -> None:
-        if hasattr(chunk, "alignment") and chunk.alignment:
-            self._span.add_event("elevenlabs.stream.alignment")
-            self._buffer["alignment"].append(chunk.alignment)
-
-        if hasattr(chunk, "voice_segments") and chunk.voice_segments:
-            self._span.add_event("elevenlabs.stream.voice_segments")
-            self._buffer["voice_segments"].extend(chunk.voice_segments)
-
-        if hasattr(chunk, "alignment") and getattr(chunk.alignment, "character_end_times_seconds", None):
-            self._buffer["duration"] = (chunk.alignment.character_end_times_seconds[-1]) / 60
-
-        self._buffer["chunks"].append(chunk)
-
-    def _finalize_span(self) -> None:
-        record_span_timing(self._span, "gen_ai.response.duration")
-
-        if self._buffer["duration"]:
-            self._span.set_attribute("gen_ai.audio.duration", self._buffer["duration"])
-
-        set_response_attributes(self._span, self._buffer)
-        self._span.set_status(Status(StatusCode.OK))
-        self._span.end()
-
-
-class ElevenLabsAsyncStreamingWrapper:
-    """Async wrapper for streaming responses (async generators)."""
-
-    def __init__(self, span: Span, response: AsyncIterator[Any], context: Any) -> None:
-        """Initialize async streaming wrapper.
-
-        Args:
-            span: OpenTelemetry span for this operation
-            response: Async generator/iterator from the wrapped method
-            context: OpenTelemetry context token from context_api.attach()
-        """
-        self._span: Span = span
-        self._response: AsyncIterator[Any] = response
-        self._context: Any = context
-        self._buffer: Dict[str, Any] = {"chunks": [], "duration": 0.0, "alignment": [], "voice_segments": []}
-
-    def __aiter__(self) -> "ElevenLabsAsyncStreamingWrapper":
-        """Support async iteration protocol."""
-        return self
-
-    async def __anext__(self) -> Any:
-        """Iterate over async response chunks."""
-        try:
-            chunk = await self._response.__anext__()
-            self._process_chunk(chunk)
-            return chunk
-        except StopAsyncIteration:
-            self._finalize_span()
-            if self._context is not None:
-                try:
-                    context_api.detach(self._context)
-                except ValueError:
-                    pass
-            raise
-        except Exception as e:
-            logger.error("netra.instrumentation.libraries.elevenlabs: %s", e)
-            self._span.set_status(Status(StatusCode.ERROR, str(e)))
-            self._span.record_exception(e)
-            self._span.end()
-            if self._context is not None:
-                try:
-                    context_api.detach(self._context)
-                except ValueError:
-                    pass
-            raise
-
-    def _process_chunk(self, chunk: Any) -> None:
-        """Process a chunk from the stream."""
-        if hasattr(chunk, "alignment") and chunk.alignment:
-            self._span.add_event("elevenlabs.stream.alignment")
-            self._buffer["alignment"].append(chunk.alignment)
-
-        if hasattr(chunk, "voice_segments") and chunk.voice_segments:
-            self._span.add_event("elevenlabs.stream.voice_segments")
-            self._buffer["voice_segments"].extend(chunk.voice_segments)
-
-        if hasattr(chunk, "alignment") and getattr(chunk.alignment, "character_end_times_seconds", None):
-            self._buffer["duration"] = (chunk.alignment.character_end_times_seconds[-1]) / 60
-
-        self._buffer["chunks"].append(chunk)
-
-    def _finalize_span(self) -> None:
-        """Finalize span after streaming completes."""
-        record_span_timing(self._span, "gen_ai.response.duration")
-
-        if self._buffer["duration"]:
-            self._span.set_attribute("gen_ai.audio.duration", self._buffer["duration"])
-
-        set_response_attributes(self._span, self._buffer)
-        self._span.set_status(Status(StatusCode.OK))
-        self._span.end()

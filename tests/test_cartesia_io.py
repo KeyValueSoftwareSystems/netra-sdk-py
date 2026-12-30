@@ -9,7 +9,7 @@ from netra.instrumentation.libraries.cartesia.wrappers import SttWebsocketProxy
 
 
 def _span():
-    span = Mock()
+    span = Mock(start_time=None)
     span.attributes = {}
     span.set_attribute.side_effect = span.attributes.__setitem__
     return span
@@ -52,7 +52,7 @@ def test_content_off_records_no_transcript_text(monkeypatch):
 def _receive_stt_transcript(span):
     websocket = Mock()
     websocket.receive.return_value = iter([{"type": "transcript", "text": "Hi"}, {"type": "done"}])
-    list(SttWebsocketProxy(websocket, span, 0.0).receive())
+    list(SttWebsocketProxy(websocket, span).receive())
 
 
 def test_stt_websocket_transcript_becomes_output_entry():

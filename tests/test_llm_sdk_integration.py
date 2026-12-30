@@ -1,10 +1,11 @@
-"""The LLM instrumentations against the real provider SDKs, answered by a server on this machine.
+"""The LLM and speech instrumentations against the real provider SDKs, answered by a server on this machine.
 
 Each test is skipped unless its SDK is installed.
 """
 
 import asyncio
 import gc
+import inspect
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -46,10 +47,11 @@ def _output(span: Any) -> List[Dict[str, Any]]:
 
 
 class Reply(NamedTuple):
-    """What the fake provider answers: a JSON body, or server-sent events."""
+    """What the fake provider answers: a JSON body, server-sent events or audio."""
 
     body: Optional[Dict[str, Any]] = None
     events: List[Dict[str, Any]] = []
+    audio: List[str] = []
     is_dropped: bool = False  # close the connection in the middle of the stream
     end: str = "data: [DONE]\n\n"
 
@@ -69,9 +71,11 @@ class _Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
-        self.send_header("content-type", "text/event-stream")
+        self.send_header("content-type", "audio/mpeg" if reply.audio else "text/event-stream")
         self.send_header("transfer-encoding", "chunked")
         self.end_headers()
+        for chunk in reply.audio:
+            self._write_chunk(chunk)
         for event in reply.events:
             name = f"event: {event['type']}\n" if "type" in event else ""
             self._write_chunk(f"{name}data: {json.dumps(event)}\n\n")
@@ -541,3 +545,139 @@ def test_litellm_responses_stream_with_reasoning_and_tool_call(is_async: bool, b
     span = _only_span(exporter, "litellm.responses")
     assert span.status.status_code == StatusCode.OK
     assert _output(span) == RESPONSE_OUTPUT
+
+
+AUDIO = ["audio 1" * 1000, "audio 2" * 1000]
+
+
+# Each entry makes the streaming text-to-speech call of one SDK.
+def _elevenlabs_client(is_async: bool, base_url: str) -> Any:
+    client = pytest.importorskip("elevenlabs.client")
+    from netra.instrumentation.libraries.elevenlabs import NetraElevenlabsInstrumentor
+
+    NetraElevenlabsInstrumentor().instrument(tracer_provider=_PROVIDER)
+    return (client.AsyncElevenLabs if is_async else client.ElevenLabs)(api_key="fake", base_url=base_url)
+
+
+def _elevenlabs_convert(is_async: bool, base_url: str) -> Any:
+    return _elevenlabs_client(is_async, base_url).text_to_speech.convert("voice", text="hi")
+
+
+def _elevenlabs_stream(is_async: bool, base_url: str) -> Any:
+    return _elevenlabs_client(is_async, base_url).text_to_speech.stream("voice", text="hi")
+
+
+def _deepgram_generate(is_async: bool, base_url: str) -> Any:
+    deepgram = pytest.importorskip("deepgram")
+    from deepgram.environment import DeepgramClientEnvironment
+
+    from netra.instrumentation.libraries.deepgram import NetraDeepgramInstrumentor
+
+    NetraDeepgramInstrumentor().instrument(tracer_provider=_PROVIDER)
+    urls = {name: base_url for name in inspect.signature(DeepgramClientEnvironment).parameters}
+    client_class = deepgram.AsyncDeepgramClient if is_async else deepgram.DeepgramClient
+    client = client_class(api_key="fake", environment=DeepgramClientEnvironment(**urls))
+    return client.speak.v1.audio.generate(text="hi")
+
+
+SPEECH_CALLS = [
+    pytest.param(_elevenlabs_convert, "elevenlabs.create_speech", id="elevenlabs-convert"),
+    pytest.param(_elevenlabs_stream, "elevenlabs.create_speech_stream", id="elevenlabs-stream"),
+    pytest.param(_deepgram_generate, "deepgram.generate", id="deepgram"),
+]
+
+
+@pytest.mark.parametrize("call,span_name", SPEECH_CALLS)
+@sync_and_async
+class TestSpeechStreams:
+    def test_read_to_the_end(
+        self, call: Any, span_name: str, is_async: bool, base_url: str, exporter: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _set_reply(monkeypatch, Reply(audio=AUDIO, end=""))
+
+        assert b"".join(_read(is_async, call(is_async, base_url))).decode() == "".join(AUDIO)
+        assert _only_span(exporter, span_name).status.status_code == StatusCode.OK
+
+    def test_stopped_early(
+        self, call: Any, span_name: str, is_async: bool, base_url: str, exporter: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _set_reply(monkeypatch, Reply(audio=AUDIO, end=""))
+        _read(is_async, call(is_async, base_url), limit=1)
+        gc.collect()
+
+        span = _only_span(exporter, span_name)
+        assert span.status.status_code == StatusCode.UNSET
+        assert span.attributes["netra.entity.cancelled"] is True
+
+    def test_connection_dropped(
+        self, call: Any, span_name: str, is_async: bool, base_url: str, exporter: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _set_reply(monkeypatch, Reply(audio=AUDIO[:1], is_dropped=True))
+
+        with pytest.raises(Exception, match="peer closed connection|not completed"):
+            _read(is_async, call(is_async, base_url))
+
+        span = _only_span(exporter, span_name)
+        assert span.status.status_code == StatusCode.ERROR
+        assert _has_exception(span)
+
+
+@sync_and_async
+class TestCartesia:
+    SPEECH = {
+        "model_id": "sonic-3",
+        "transcript": "hi",
+        "voice": {"mode": "id", "id": "v-1"},
+        "output_format": {"container": "wav", "encoding": "pcm_s16le", "sample_rate": 8000},
+    }
+
+    @pytest.fixture(autouse=True)
+    def instrumentor(self) -> Iterator[Any]:
+        pytest.importorskip("cartesia")
+        from netra.instrumentation.libraries.cartesia import NetraCartesiaInstrumentor
+
+        instrumentor = NetraCartesiaInstrumentor()
+        instrumentor.instrument(tracer_provider=_PROVIDER)
+        yield instrumentor
+        instrumentor.uninstrument()
+
+    @pytest.fixture
+    def client(self, is_async: bool, base_url: str) -> Any:
+        import cartesia
+
+        return (cartesia.AsyncCartesia if is_async else cartesia.Cartesia)(api_key="fake", base_url=base_url)
+
+    def _run(self, is_async: bool, result: Any) -> Any:
+        return asyncio.run(_await(result)) if is_async else result
+
+    @pytest.mark.parametrize("method", ["generate", "bytes"])
+    def test_speech(
+        self, client: Any, method: str, is_async: bool, exporter: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The deprecated ``bytes`` calls ``generate``, and must not give a second span."""
+        _set_reply(monkeypatch, Reply(audio=AUDIO, end=""))
+        self._run(is_async, getattr(client.tts, method)(**self.SPEECH))
+
+        span = _only_span(exporter, "cartesia.tts")
+        assert span.status.status_code == StatusCode.OK
+        assert span.attributes["gen_ai.request.model"] == "sonic-3"
+        assert "output" not in span.attributes
+
+    @pytest.mark.parametrize("method", ["generate_sse", "sse"])
+    def test_event_stream(
+        self, client: Any, method: str, is_async: bool, exporter: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        chunk = {"type": "chunk", "data": "aGk=", "done": False, "status_code": 206, "step_time": 1.0}
+        _set_reply(monkeypatch, Reply(events=[chunk, chunk], end=""))
+
+        assert len(_read(is_async, getattr(client.tts, method)(**self.SPEECH))) == 2
+        assert _only_span(exporter, "cartesia.tts").status.status_code == StatusCode.OK
+
+    def test_uninstrument(
+        self, instrumentor: Any, client: Any, is_async: bool, exporter: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _set_reply(monkeypatch, Reply(audio=AUDIO, end=""))
+        instrumentor.uninstrument()
+        self._run(is_async, client.tts.generate(**self.SPEECH))
+
+        assert exporter.get_finished_spans() == ()
