@@ -1,7 +1,8 @@
 """How the spans of LLM calls and streams start and end, with fake SDK objects.
 
-Covers audit findings H-15 (unset request values), H-16 (LiteLLM Responses streams) and H-22 (stream
-spans lost or wrongly OK). ``test_llm_sdk_integration.py`` runs the same against the real SDKs.
+Covers audit findings H-15 (unset request values), H-16 (LiteLLM Responses streams), H-21 (Cohere and
+Mistral spans left current) and H-22 (stream spans lost or wrongly OK). ``test_llm_sdk_integration.py``
+runs the same against the real SDKs.
 """
 
 import asyncio
@@ -20,7 +21,10 @@ from pydantic import BaseModel
 
 from netra.content_capture import CONTENT_OVERRIDE_CONTEXT_KEY
 from netra.instrumentation.capture.stream_utils import wrap_stream_for_root_output
+from netra.instrumentation.libraries import cohere as cohere_instrumentation
+from netra.instrumentation.libraries import mistralai as mistral_instrumentation
 from netra.instrumentation.libraries.cerebras import wrappers as cerebras_wrappers
+from netra.instrumentation.libraries.google_genai import wrappers as genai_wrappers
 from netra.instrumentation.libraries.groq import wrappers as groq_wrappers
 from netra.instrumentation.libraries.litellm import wrappers as litellm_wrappers
 from netra.instrumentation.libraries.openai import wrappers as openai_wrappers
@@ -115,6 +119,7 @@ class Provider(NamedTuple):
     span_name: str
     kwargs: Dict[str, Any]
     chunks: Callable[[], List[Any]]  # says "Hel", then "lo", then that the reply is complete
+    async_returns_stream: bool = False  # the async method returns its stream without being awaited
 
 
 def _chat_chunks() -> List[Dict[str, Any]]:
@@ -184,7 +189,88 @@ CEREBRAS = Provider(
     CHAT,
     _chat_chunks,
 )
-PROVIDERS = [OPENAI, OPENAI_RESPONSES, LITELLM, LITELLM_RESPONSES, GROQ, CEREBRAS]
+
+
+def _gemini_chunks() -> List[Any]:
+    def chunk(text: Optional[str], finish_reason: Optional[str] = None, usage: Any = None) -> Any:
+        candidate = SimpleNamespace(content=None, finish_reason=finish_reason)
+        return SimpleNamespace(text=text, function_calls=None, candidates=[candidate], usage_metadata=usage)
+
+    usage = SimpleNamespace(prompt_token_count=3, candidates_token_count=2, total_token_count=5)
+    return [chunk("Hel"), chunk("lo"), chunk(None, "STOP", usage)]
+
+
+def _mistral_event(delta: Dict[str, Any], finish_reason: Optional[str] = None, usage: Any = None) -> Any:
+    delta = SimpleNamespace(**{"role": None, "content": None, "tool_calls": None, **delta})
+    choice = SimpleNamespace(index=0, delta=delta, finish_reason=finish_reason)
+    return SimpleNamespace(data=SimpleNamespace(id="r-1", model="m-1", usage=usage, choices=[choice]))
+
+
+def _mistral_events() -> List[Any]:
+    usage = SimpleNamespace(prompt_tokens=3, completion_tokens=2, total_tokens=5)
+    return [
+        _mistral_event({"role": "assistant", "content": "Hel"}),
+        _mistral_event({"content": "lo"}),
+        _mistral_event({"content": ""}, "stop", usage),
+    ]
+
+
+def _cohere_end(**fields: Any) -> Any:
+    usage = SimpleNamespace(billed_units=SimpleNamespace(input_tokens=3.0, output_tokens=2.0))
+    delta = SimpleNamespace(**{"finish_reason": "COMPLETE", "error": None, "usage": usage, **fields})
+    return SimpleNamespace(type="message-end", delta=delta)
+
+
+def _cohere_events() -> List[Any]:
+    def text(value: str) -> Any:
+        message = SimpleNamespace(content=SimpleNamespace(text=value))
+        return SimpleNamespace(type="content-delta", delta=SimpleNamespace(message=message))
+
+    return [text("Hel"), text("lo"), _cohere_end()]
+
+
+def _wrap_method(module: Any, object_name: str, method: str) -> Callable[..., Any]:
+    """Return a factory of the wrapper that an instrumentation puts on ``object_name.method``."""
+    (entry,) = [e for e in module.WRAPPED_METHODS if (e["object"], e["method"]) == (object_name, method)]
+    factory = module._awrap if entry.get("is_async") else module._wrap
+    return lambda tracer: factory(tracer, entry)
+
+
+GEMINI = Provider(
+    "google-genai",
+    genai_wrappers.content_stream_wrapper,
+    genai_wrappers.acontent_stream_wrapper,
+    "genai.generate_content_stream",
+    {"model": "m-1", "contents": "hi"},
+    _gemini_chunks,
+)
+MISTRAL = Provider(
+    "mistral",
+    _wrap_method(mistral_instrumentation, "Chat", "stream"),
+    _wrap_method(mistral_instrumentation, "Chat", "stream_async"),
+    "mistralai.chat.stream",
+    {"model": "m-1", "messages": CHAT["messages"]},
+    _mistral_events,
+)
+COHERE = Provider(
+    "cohere",
+    _wrap_method(cohere_instrumentation, "ClientV2", "chat_stream"),
+    _wrap_method(cohere_instrumentation, "AsyncClientV2", "chat_stream"),
+    "cohere.chat_stream",
+    {"model": "m-1", "messages": CHAT["messages"]},
+    _cohere_events,
+    async_returns_stream=True,
+)
+PROVIDERS = [OPENAI, OPENAI_RESPONSES, LITELLM, LITELLM_RESPONSES, GROQ, CEREBRAS, GEMINI, MISTRAL, COHERE]
+INSTRUMENTATION_MODULES = [
+    openai_wrappers,
+    litellm_wrappers,
+    groq_wrappers,
+    cerebras_wrappers,
+    genai_wrappers,
+    mistral_instrumentation,
+    cohere_instrumentation,
+]
 
 every_provider = pytest.mark.parametrize("provider", PROVIDERS, ids=lambda provider: provider.name)
 sync_and_async = pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
@@ -231,6 +317,8 @@ class Reader:
             return answer()
 
         kwargs = {**self._provider.kwargs, **kwargs}
+        if self._is_async and self._provider.async_returns_stream:
+            return self._provider.async_wrapper(self._tracer)(answer, None, (), kwargs)
         if self._is_async:
             return self._run(self._provider.async_wrapper(self._tracer)(answer_async, None, (), kwargs))
         return self._provider.sync_wrapper(self._tracer)(answer, None, (), kwargs)
@@ -279,8 +367,13 @@ def reader(tracer: Any, provider: Provider, is_async: bool) -> Reader:
     return Reader(tracer, provider, is_async)
 
 
+def _is_of(span: Any, provider: Provider) -> bool:
+    """Cohere and Mistral name the spans of their async methods differently."""
+    return str(span.name).replace(".async.", ".").removesuffix("_async") == provider.span_name
+
+
 def _only_span(exporter: InMemorySpanExporter, provider: Provider) -> Any:
-    spans = [span for span in exporter.get_finished_spans() if span.name == provider.span_name]
+    spans = [span for span in exporter.get_finished_spans() if _is_of(span, provider)]
     assert len(spans) == 1
     return spans[0]
 
@@ -449,9 +542,9 @@ class TestTransparency:
         def fail(*args: Any, **kwargs: Any) -> None:
             raise TypeError("telemetry bug")
 
-        module = __import__(provider.sync_wrapper.__module__, fromlist=["_"])
-        for name in ("model_as_dict", "set_request_attributes", "set_response_attributes"):
-            monkeypatch.setattr(module, name, fail)
+        for module in INSTRUMENTATION_MODULES:
+            for name in ("model_as_dict", "set_request_attributes", "set_response_attributes", "build_messages"):
+                monkeypatch.setattr(module, name, fail, raising=False)
         stream, _ = reader.open(provider.chunks())
         assert reader.read(stream) == provider.chunks()
         assert reader.call({"choices": []}, stream=False) == {"choices": []}
@@ -487,7 +580,7 @@ class TestCurrentSpan:
         spans = {span.name: span for span in exporter.get_finished_spans()}
 
         assert spans["between"].parent.span_id == app.get_span_context().span_id
-        assert spans["fetch"].parent.span_id == spans[provider.span_name].context.span_id
+        assert spans["fetch"].parent.span_id == _only_span(exporter, provider).context.span_id
 
 
 @every_provider
@@ -554,6 +647,25 @@ def test_text_and_two_tool_calls_are_recorded(reader: Reader, provider: Provider
         },
     ]
     assert span.attributes["gen_ai.response.finish_reason"] == "tool_calls"
+
+
+@pytest.mark.parametrize("provider", [COHERE], ids=lambda provider: provider.name)
+@pytest.mark.parametrize(
+    "fields,message",
+    [({"finish_reason": "ERROR"}, "ERROR"), ({"finish_reason": None, "error": "overloaded"}, "overloaded")],
+    ids=["finish-reason", "error-text"],
+)
+@sync_and_async
+def test_cohere_reports_a_failure_in_its_last_event(
+    reader: Reader, provider: Provider, exporter: Any, fields: Dict[str, Any], message: str
+) -> None:
+    events = [*_cohere_events()[:2], _cohere_end(**fields)]
+    stream, _ = reader.open(events)
+
+    assert reader.read(stream) == events
+    span = _only_span(exporter, provider)
+    _assert_failed(span, message)
+    assert _output_text(span) == "Hello"
 
 
 FUNCTION_CALL = {"type": "function_call", "name": "get", "arguments": '{"a": 1}', "call_id": "call_a"}

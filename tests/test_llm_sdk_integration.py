@@ -4,9 +4,11 @@ Each test is skipped unless its SDK is installed.
 """
 
 import asyncio
+import gc
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib.metadata import version
 from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional
 
 import pytest
@@ -49,6 +51,7 @@ class Reply(NamedTuple):
     body: Optional[Dict[str, Any]] = None
     events: List[Dict[str, Any]] = []
     is_dropped: bool = False  # close the connection in the middle of the stream
+    end: str = "data: [DONE]\n\n"
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -75,7 +78,8 @@ class _Handler(BaseHTTPRequestHandler):
         if reply.is_dropped:
             self.close_connection = True
             return
-        self._write_chunk("data: [DONE]\n\n")
+        if reply.end:
+            self._write_chunk(reply.end)
         self._write_chunk("")
 
     def _write_chunk(self, text: str) -> None:
@@ -100,8 +104,7 @@ def base_url(server: Any, monkeypatch: pytest.MonkeyPatch) -> str:
     return f"http://127.0.0.1:{server.server_port}"
 
 
-def _drop_connection(monkeypatch: pytest.MonkeyPatch) -> None:
-    reply = Reply(events=CHAT_CHUNKS[:1], is_dropped=True)
+def _set_reply(monkeypatch: pytest.MonkeyPatch, reply: Reply) -> None:
     monkeypatch.setattr(_Handler, "answer", staticmethod(lambda request: reply))
 
 
@@ -177,11 +180,119 @@ def _litellm_chat(is_async: bool, base_url: str) -> Any:
     return complete(model="openai/m-1", messages=MESSAGES, stream=True, api_base=base_url, api_key="fake")
 
 
+_GEMINI_CLIENTS: List[Any] = []  # a client that is dropped closes the streams it opened
+
+
+def _gemini_chat(is_async: bool, base_url: str) -> Any:
+    genai = pytest.importorskip("google.genai")
+    from netra.instrumentation.libraries.google_genai import NetraGoogleGenAiInstrumentor
+
+    NetraGoogleGenAiInstrumentor().instrument(tracer_provider=_PROVIDER)
+    client = genai.Client(api_key="fake", http_options={"base_url": base_url})
+    _GEMINI_CLIENTS.append(client)
+    models = client.aio.models if is_async else client.models
+    return models.generate_content_stream(model="m-1", contents="hi")
+
+
+def _mistral_client(base_url: str) -> Any:
+    pytest.importorskip("mistralai")
+    try:
+        from mistralai.client import Mistral  # type: ignore[attr-defined, unused-ignore]
+    except ImportError:
+        from mistralai import Mistral  # type: ignore[attr-defined, no-redef, unused-ignore]
+    from netra.instrumentation.libraries.mistralai import MistralAiInstrumentor
+
+    MistralAiInstrumentor().instrument(tracer_provider=_PROVIDER)
+    return Mistral(api_key="fake", server_url=base_url)
+
+
+def _mistral_chat(is_async: bool, base_url: str) -> Any:
+    chat = _mistral_client(base_url).chat
+    return (chat.stream_async if is_async else chat.stream)(model="m-1", messages=MESSAGES)
+
+
+def _cohere_client(is_async: bool, base_url: str) -> Any:
+    cohere = pytest.importorskip("cohere")
+    if not hasattr(cohere, "ClientV2"):
+        pytest.skip("this version has only the v1 client, which is not traced")
+    from netra.instrumentation.libraries.cohere import CohereInstrumentor
+
+    CohereInstrumentor().instrument(tracer_provider=_PROVIDER)
+    return (cohere.AsyncClientV2 if is_async else cohere.ClientV2)(api_key="fake", base_url=base_url)
+
+
+def _cohere_chat(is_async: bool, base_url: str) -> Any:
+    return _cohere_client(is_async, base_url).chat_stream(model="m-1", messages=MESSAGES)
+
+
+MISTRAL_CHUNKS = [*CHAT_CHUNKS[:2], _chat_chunk({"content": ""}, finish_reason="stop")]
+
+
+def _gemini_chunk(part: Dict[str, Any], **candidate: Any) -> Dict[str, Any]:
+    return {"candidates": [{"index": 0, "content": {"role": "model", "parts": [part]}, **candidate}]}
+
+
+GEMINI_CHUNKS = [
+    _gemini_chunk({"text": "Hel"}),
+    _gemini_chunk({"text": "lo"}),
+    _gemini_chunk({"functionCall": {"name": "get", "args": {"a": 1}}}, finishReason="STOP"),
+]
+GEMINI_OUTPUT = [
+    {"role": "assistant", "content": "Hello"},
+    {"role": "assistant", "content": json.dumps({"name": "get", "arguments": {"a": 1}})},
+]
+
+
+def _cohere_text(text: str) -> Dict[str, Any]:
+    return {"type": "content-delta", "index": 0, "delta": {"message": {"content": {"text": text}}}}
+
+
+COHERE_USAGE = {"billed_units": {"input_tokens": 3, "output_tokens": 2}}
+COHERE_EVENTS = [
+    {"type": "message-start", "id": "c1", "delta": {"message": {"role": "assistant"}}},
+    _cohere_text("Hel"),
+    _cohere_text("lo"),
+    {"type": "message-end", "delta": {"finish_reason": "COMPLETE", "usage": COHERE_USAGE}},
+]
+
+
+class Chat(NamedTuple):
+    """The streaming chat call of one SDK, what the server answers and what is recorded."""
+
+    call: Callable[[bool, str], Any]
+    span_names: List[str]  # of the sync and of the async call
+    events: List[Dict[str, Any]] = CHAT_CHUNKS
+    output: List[Dict[str, Any]] = CHAT_OUTPUT
+    end: str = Reply().end
+
+
 CHATS = [
-    pytest.param(_openai_chat, "openai.chat", id="openai"),
-    pytest.param(_groq_chat, "groq.chat", id="groq"),
-    pytest.param(_cerebras_chat, "cerebras.chat.completions", id="cerebras"),
-    pytest.param(_litellm_chat, "litellm.completion", id="litellm"),
+    pytest.param(Chat(_openai_chat, ["openai.chat"] * 2), id="openai"),
+    pytest.param(Chat(_groq_chat, ["groq.chat"] * 2), id="groq"),
+    pytest.param(Chat(_cerebras_chat, ["cerebras.chat.completions"] * 2), id="cerebras"),
+    pytest.param(Chat(_litellm_chat, ["litellm.completion"] * 2), id="litellm"),
+    pytest.param(
+        Chat(_gemini_chat, ["genai.generate_content_stream"] * 2, GEMINI_CHUNKS, GEMINI_OUTPUT, end=""),
+        id="google-genai",
+    ),
+    pytest.param(
+        Chat(
+            _mistral_chat,
+            ["mistralai.chat.stream", "mistralai.chat.stream_async"],
+            MISTRAL_CHUNKS,
+            [{"role": "assistant", "content": "Hello", "finish_reason": "stop"}],
+        ),
+        id="mistral",
+    ),
+    pytest.param(
+        Chat(
+            _cohere_chat,
+            ["cohere.chat_stream", "cohere.async.chat_stream"],
+            COHERE_EVENTS,
+            [{"role": "assistant", "content": "Hello"}],
+        ),
+        id="cohere",
+    ),
 ]
 sync_and_async = pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 
@@ -190,7 +301,9 @@ def _read(is_async: bool, opened: Any, limit: Optional[int] = None) -> List[Any]
     """Read ``limit`` chunks of a stream, or all, and drop it."""
 
     async def run() -> List[Any]:
+        nonlocal opened
         stream = await opened if hasattr(opened, "__await__") else opened
+        opened = None  # the frame may outlive this call, in the traceback of an error that asyncio logs
         chunks: List[Any] = []
         async for chunk in stream:
             chunks.append(chunk)
@@ -208,34 +321,96 @@ def _read(is_async: bool, opened: Any, limit: Optional[int] = None) -> List[Any]
     return chunks
 
 
-@pytest.mark.parametrize("chat,span_name", CHATS)
+@pytest.mark.parametrize("chat", CHATS)
 @sync_and_async
 class TestChatStreams:
-    def test_read_to_the_end(self, chat: Any, span_name: str, is_async: bool, base_url: str, exporter: Any) -> None:
-        _read(is_async, chat(is_async, base_url))
+    @pytest.fixture(autouse=True)
+    def reply(self, chat: Chat, base_url: str, monkeypatch: pytest.MonkeyPatch) -> None:
+        _set_reply(monkeypatch, Reply(events=chat.events, end=chat.end))
 
-        span = _only_span(exporter, span_name)
+    def test_read_to_the_end(self, chat: Chat, is_async: bool, base_url: str, exporter: Any) -> None:
+        _read(is_async, chat.call(is_async, base_url))
+
+        span = _only_span(exporter, chat.span_names[is_async])
         assert span.status.status_code == StatusCode.OK
-        assert _output(span) == CHAT_OUTPUT
+        assert _output(span) == chat.output
 
-    def test_stopped_early(self, chat: Any, span_name: str, is_async: bool, base_url: str, exporter: Any) -> None:
-        _read(is_async, chat(is_async, base_url), limit=1)
+    def test_stopped_early(self, chat: Chat, is_async: bool, base_url: str, exporter: Any) -> None:
+        _read(is_async, chat.call(is_async, base_url), limit=1)
+        gc.collect()
 
-        span = _only_span(exporter, span_name)
+        span = _only_span(exporter, chat.span_names[is_async])
         assert span.status.status_code == StatusCode.UNSET
         assert span.attributes["netra.entity.cancelled"] is True
 
     def test_connection_dropped(
-        self, chat: Any, span_name: str, is_async: bool, base_url: str, exporter: Any, monkeypatch: pytest.MonkeyPatch
+        self, chat: Chat, is_async: bool, base_url: str, exporter: Any, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        _drop_connection(monkeypatch)
+        _set_reply(monkeypatch, Reply(events=chat.events[:1], is_dropped=True))
 
         with pytest.raises(Exception, match="peer closed connection|not completed"):
-            _read(is_async, chat(is_async, base_url))
+            _read(is_async, chat.call(is_async, base_url))
 
-        span = _only_span(exporter, span_name)
+        span = _only_span(exporter, chat.span_names[is_async])
         assert span.status.status_code == StatusCode.ERROR
         assert _has_exception(span)
+
+
+@sync_and_async
+def test_mistral_tool_calls_with_the_same_index(
+    is_async: bool, base_url: str, exporter: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = _mistral_client(base_url)
+    if version("mistralai") == "1.0.0":
+        pytest.skip("mistralai 1.0.0 cannot parse streamed tool calls")
+    tool_calls = [_tool_delta(0, call_id, name)["tool_calls"][0] for call_id, name in (("a", "get"), ("b", "put"))]
+    chunks = [CHAT_CHUNKS[0], CHAT_CHUNKS[1], _chat_chunk({"tool_calls": tool_calls}, finish_reason="tool_calls")]
+    _set_reply(monkeypatch, Reply(events=chunks))
+    call = client.chat.stream_async if is_async else client.chat.stream
+    _read(is_async, call(model="m-1", messages=MESSAGES))
+
+    span = _only_span(exporter, "mistralai.chat.stream_async" if is_async else "mistralai.chat.stream")
+    text, *calls = _output(span)
+    assert text == {"role": "assistant", "content": "Hello"}
+    assert [(json.loads(entry["content"])["name"], entry["tool_call_id"]) for entry in calls] == [
+        ("get", "a"),
+        ("put", "b"),
+    ]
+    assert calls[-1]["finish_reason"] == "tool_calls"
+
+
+@sync_and_async
+class TestChatWithoutStream:
+    """Calls to SDKs whose client moved, or whose supported versions changed."""
+
+    def _run(self, is_async: bool, result: Any) -> None:
+        if is_async:
+            asyncio.run(_await(result))
+
+    def test_mistral(self, is_async: bool, base_url: str, exporter: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+        choice = {"index": 0, "message": {"role": "assistant", "content": "Hello"}, "finish_reason": "stop"}
+        usage = {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
+        body = {"id": "c1", "object": "chat", "created": 0, "model": "m-1", "choices": [choice], "usage": usage}
+        chat = _mistral_client(base_url).chat
+        _set_reply(monkeypatch, Reply(body=body))
+        self._run(is_async, (chat.complete_async if is_async else chat.complete)(model="m-1", messages=MESSAGES))
+
+        span = _only_span(exporter, "mistralai.chat.complete_async" if is_async else "mistralai.chat.complete")
+        assert span.status.status_code == StatusCode.OK
+        assert _output(span) == [{"role": "assistant", "content": "Hello", "finish_reason": "stop"}]
+        assert span.attributes["gen_ai.usage.prompt_tokens"] == 3
+
+    def test_cohere(self, is_async: bool, base_url: str, exporter: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+        message = {"role": "assistant", "content": [{"type": "text", "text": "Hello"}]}
+        body = {"id": "c1", "finish_reason": "COMPLETE", "message": message, "usage": COHERE_USAGE}
+        client = _cohere_client(is_async, base_url)
+        _set_reply(monkeypatch, Reply(body=body))
+        self._run(is_async, client.chat(model="m-1", messages=MESSAGES))
+
+        span = _only_span(exporter, "cohere.async.chat" if is_async else "cohere.chat")
+        assert span.status.status_code == StatusCode.OK
+        assert _output(span) == [{"role": "assistant", "content": "Hello"}]
+        assert span.attributes["gen_ai.usage.prompt_tokens"] == 3
 
 
 RESPONSE = {
