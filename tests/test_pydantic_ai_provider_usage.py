@@ -15,7 +15,7 @@ import threading
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import import_module
-from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
+from typing import AbstractSet, Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 import pytest
 from opentelemetry.sdk.trace import TracerProvider
@@ -25,11 +25,13 @@ from wrapt import FunctionWrapper
 
 from netra.config import Config, set_active_config
 from netra.exporters.filtering_span_exporter import FilteringSpanExporter
+from netra.instrumentation.instruments import InstrumentSet
 from netra.instrumentation.libraries.pydantic_ai import NetraPydanticAIInstrumentor
 from netra.processors.instrumentation_span_processor import InstrumentationSpanProcessor
 from netra.processors.local_filtering_span_processor import LocalFilteringSpanProcessor
 from netra.processors.span_io_processor import SpanIOProcessor
 from netra.span_wrapper import SpanWrapper
+from netra.utils import resolve_cost_excluded_instruments
 
 pydantic_ai = pytest.importorskip("pydantic_ai", exc_type=ImportError)
 
@@ -304,14 +306,16 @@ class _Trace:
         self.exporter = InMemorySpanExporter()
         self._instrumentors: List[Any] = []
 
-    def start(self, *providers: str, cost_excluded: Tuple[str, ...] = (), blocked: Tuple[str, ...] = ()) -> None:
+    def start(
+        self, *providers: str, cost_excluded: AbstractSet[InstrumentSet] = frozenset(), blocked: Tuple[str, ...] = ()
+    ) -> None:
         set_active_config(Config(app_name="test", blocked_spans=list(blocked)))
         provider = TracerProvider()
         provider.add_span_processor(LocalFilteringSpanProcessor())
-        provider.add_span_processor(InstrumentationSpanProcessor(frozenset(cost_excluded)))
+        provider.add_span_processor(InstrumentationSpanProcessor(resolve_cost_excluded_instruments(cost_excluded)))
         provider.add_span_processor(SpanIOProcessor())
         provider.add_span_processor(SimpleSpanProcessor(FilteringSpanExporter(self.exporter, blocked)))
-        self.tracer = provider.get_tracer("app")
+        self.tracer = provider.get_tracer("netra.instrumentation.openai")
         instrumentors: List[Any] = [NetraPydanticAIInstrumentor()]
         try:
             for name in providers:
@@ -585,21 +589,26 @@ def test_runs_at_the_same_time(server: _Server, trace: _Trace) -> None:
     assert len(server.served) == 10
 
 
-@pytest.mark.parametrize("entry_point", ["run_sync", "run_stream"])
-def test_provider_excluded_from_cost(server: _Server, trace: _Trace, entry_point: str) -> None:
-    trace.start("openai", cost_excluded=("openai",))
+EXCLUSIONS = {
+    "nothing": (frozenset(), "provider"),
+    "provider": (frozenset({InstrumentSet.OPENAI}), "reply"),
+    "pydantic_ai": (frozenset({InstrumentSet.PYDANTIC_AI}), "provider"),
+    "both": (frozenset({InstrumentSet.OPENAI, InstrumentSet.PYDANTIC_AI}), None),
+    "all": (frozenset({InstrumentSet.ALL}), None),
+}
+
+
+@pytest.mark.parametrize("excluded", EXCLUSIONS)
+@pytest.mark.parametrize("entry_point", ["run", "run_sync", "iter", "run_stream"])
+def test_only_the_excluded_instrumentations_lose_the_tokens(
+    server: _Server, trace: _Trace, entry_point: str, excluded: str
+) -> None:
+    instruments, owner = EXCLUSIONS[excluded]
+    trace.start("openai", cost_excluded=instruments)
     ENTRY_POINTS[entry_point](_agent(_model("openai", server)))
 
     assert len(server.served) == 1
-    assert trace.tokens() == []
-
-
-@pytest.mark.parametrize("entry_point", ["run_sync", "run_stream"])
-def test_pydantic_ai_excluded_from_cost(server: _Server, trace: _Trace, entry_point: str) -> None:
-    trace.start("openai", cost_excluded=("pydantic_ai",))
-    ENTRY_POINTS[entry_point](_agent(_model("openai", server)))
-
-    assert trace.tokens() == [(False, server.served[0])]
+    assert trace.tokens() == ([] if owner is None else [(owner == "reply", server.served[0])])
 
 
 def test_provider_span_that_is_not_exported(server: _Server, trace: _Trace) -> None:
@@ -652,12 +661,19 @@ def test_reply_given_by_the_application_after_one_of_a_provider(server: _Server,
 
 
 @pytest.mark.parametrize(
-    "excluded, expected", [((), (True, 1000)), (("pydantic_ai",), (False, 100))], ids=["priced", "excluded"]
+    "excluded, expected",
+    [
+        ("nothing", [(True, 1000)]),
+        ("provider", [(True, 1000)]),
+        ("pydantic_ai", [(False, 100)]),
+        ("both", []),
+        ("all", []),
+    ],
 )
 def test_provider_span_that_ends_after_the_reply(
-    trace: _Trace, excluded: Tuple[str, ...], expected: Tuple[bool, int]
+    trace: _Trace, excluded: str, expected: List[Tuple[bool, int]]
 ) -> None:
-    trace.start(cost_excluded=excluded)
+    trace.start(cost_excluded=EXCLUSIONS[excluded][0])
     spans = []
 
     def reply(*args: Any) -> ModelResponse:
@@ -668,7 +684,44 @@ def test_provider_span_that_ends_after_the_reply(
     spans[0].set_attribute("gen_ai.usage.prompt_tokens", 100)
     spans[0].end()
 
-    assert trace.tokens() == [expected]
+    assert trace.tokens() == expected
+
+
+@pytest.mark.parametrize("is_failing", [False, True], ids=["returns", "raises"])
+def test_worker_started_during_a_model_call_keeps_the_tokens_of_its_later_calls(
+    server: _Server, trace: _Trace, is_failing: bool
+) -> None:
+    trace.start("openai")
+    client = _model("openai", server).client
+
+    async def run() -> None:
+        jobs: asyncio.Queue[int] = asyncio.Queue()
+        workers = []
+
+        async def work() -> None:
+            for _ in range(3):
+                await jobs.get()
+                await client.chat.completions.create(model="m-1", messages=[{"role": "user", "content": "hi"}])
+
+        async def reply(*args: Any) -> ModelResponse:
+            workers.append(asyncio.create_task(work()))
+            if is_failing:
+                raise ConnectionError("model is down")
+            return ModelResponse(parts=[TextPart("Hello")], usage=RequestUsage(input_tokens=1000, output_tokens=1))
+
+        try:
+            await _run(pydantic_ai.Agent(FunctionModel(reply)))
+        except ConnectionError:
+            assert is_failing
+        for job in range(3):
+            jobs.put_nowait(job)
+        await workers[0]
+
+    asyncio.run(run())
+
+    assert len(server.served) == 3
+    expected = [(False, count) for count in server.served]
+    assert trace.tokens() == (expected if is_failing else [*expected, (True, 1000)])
 
 
 def test_reply_without_tokens_leaves_them_to_a_provider_span_that_ends_later(trace: _Trace) -> None:

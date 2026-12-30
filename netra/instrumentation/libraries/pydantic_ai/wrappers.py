@@ -485,7 +485,10 @@ def model_request_run_wrapper(tracer: Tracer) -> Callable[..., Any]:
 
     async def wrapper(wrapped: Callable, instance: Any, args: tuple, kwargs: dict) -> Any:  # type: ignore[type-arg]
         with calling_model():
-            return await wrapped(*args, **kwargs)
+            try:
+                return await wrapped(*args, **kwargs)
+            finally:
+                model_called()
 
     return wrapper
 
@@ -518,7 +521,7 @@ def model_request_stream_wrapper(tracer: Tracer) -> Callable[..., Any]:
 
 
 def streamed_response_iter_wrapper(tracer: Tracer) -> Callable[..., Any]:
-    """Wrapper for the iteration of a streamed reply.
+    """Wrapper for the iteration of a streamed reply, by which time all calls for it were made.
 
     2.x gives the pieces to the application in the context in which it called the model.
     """

@@ -97,7 +97,7 @@ def request_prepared() -> None:
 
 
 def model_called() -> None:
-    """Tell that a streamed reply is about to be read, by which time all calls for it were made."""
+    """Tell that all calls for the reply were made. Work that the call started keeps the marked context."""
     reply: Any = context_api.get_value(_REPLY_KEY)
     if reply is not None:
         reply.is_calling = False

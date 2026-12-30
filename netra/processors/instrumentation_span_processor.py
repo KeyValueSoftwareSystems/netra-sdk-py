@@ -179,7 +179,8 @@ class InstrumentationSpanProcessor(SpanProcessor):  # type: ignore[misc]
             self._truncate_existing_attributes(span)
             self._set_instrumentation_name_attribute(span)
             reply = reply_called_for()
-            if reply is not None:
+            # An excluded provider's usage is removed anyway, so the span of the reply keeps the tokens
+            if reply is not None and not self._is_cost_excluded(span):
                 self._keep_tokens_of_reply_once(span, reply)
         except Exception:
             logger.exception("Error in on_start processing")
@@ -271,7 +272,7 @@ class InstrumentationSpanProcessor(SpanProcessor):  # type: ignore[misc]
         """Return whether ``span`` comes from a cost-excluded instrumentation.
 
         Args:
-            span: The ended span.
+            span: The span, started or ended.
         """
         if not self._cost_excluded_instrument_names:
             return False
