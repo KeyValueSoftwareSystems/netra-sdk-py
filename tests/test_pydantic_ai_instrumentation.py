@@ -273,6 +273,20 @@ def test_unreadable_result_does_not_fail_the_run(exporter: Any, monkeypatch: pyt
     assert {span.status.status_code for span in exporter.get_finished_spans()} == {StatusCode.OK}
 
 
+def test_content_off(exporter: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TRACELOOP_TRACE_CONTENT", "false")
+
+    _agent().run_sync("my question")
+    asyncio.run(_stream(_agent(), []))
+    with pytest.raises(ValueError, match="app bug"):
+        asyncio.run(_stream(_agent(), [], ValueError("app bug")))
+
+    recorded = str([dict(span.attributes) for span in exporter.get_finished_spans()])
+    assert PROMPT_TOKENS in recorded
+    for content in ("my question", "Hello", "Sunny"):
+        assert content not in recorded
+
+
 def test_uninstrument(instrumentor: Any, exporter: Any) -> None:
     instrumentor._uninstrument()
     agent = _agent()

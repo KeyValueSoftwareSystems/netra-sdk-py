@@ -204,6 +204,16 @@ async def async_span(data):
 - **LiteLLM** - LLM provider agnostic client
 - **OpenAI Codex** - Codex agent turns, model requests and tool calls via the `openai-codex` SDK
 
+### When a Library Can't Be Traced
+
+If a library is installed in a version that Netra doesn't support, or its instrumentation fails to start, your application keeps running and Netra logs one message per process through the `netra.notice` logger, for example:
+
+```text
+Netra does not trace COHEREAI: cohere 9.0.0 is installed, but Netra supports cohere >=4.2.7, <8
+```
+
+This covers the instrumentations that Netra implements itself, not the ones it takes from other packages. To stop the message for a library you don't want traced, leave it out with `Netra.init(block_instruments={InstrumentSet.COHEREAI})`.
+
 
 ## 📊 Context and Event Logging
 

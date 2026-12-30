@@ -16,6 +16,7 @@ The format is based on Keep a Changelog and this project adheres to Semantic Ver
   ```
 
 - **Turn off call audio on its own** - `NETRA_AUDIO_CAPTURE=false` turns off LiveKit call audio and keeps transcripts. It can't turn audio back on when `trace_content` is off. The startup log line says why audio capture is off.
+- **Cohere 6 and 7, and current Mistral and Cartesia versions, are now traced** - Their calls, tokens and cost start to appear. An installed library that Netra cannot trace gives one message when it is first imported.
 
 ### Removed
 
@@ -26,12 +27,16 @@ The format is based on Keep a Changelog and this project adheres to Semantic Ver
 - **Long conversations stay valid JSON** - When `input`/`output` exceed `NETRA_ATTRIBUTE_MAX_LEN`, long contents are shortened and marked `__truncated__`. When that isn't enough, the oldest messages are dropped.
 - **One shape for tool calls** - A tool call is recorded as an assistant entry whose `content` is `{"name", "arguments"}`, and a tool result as a `tool` entry; both carry the call id as `tool_call_id` when there is one. Exceptions: Cohere records no tool-call entries, only the response text; Pydantic AI records tool calls only in its own `pydantic_ai.*` attributes, not in `input`/`output`; Agno tool results have no `tool_call_id`.
 
+- **DSPy calls that fail now raise** - They used to return `None`. Code that checks for `None` must catch the exception instead.
+- **Failed streams are marked as errors, and streams stopped early as cancelled** - Both used to be recorded as successful or not at all, so error rates may rise.
 - **Decorated functions that raise are marked ERROR** - Netra already counted them as errors, so its error rate does not change because of this. Other tools that read the span status will show more errors. Functions stopped by Ctrl-C, `sys.exit` or cancellation used to lose their trace and now have one. Ctrl-C and a non-zero exit count as errors, except that Ctrl-C under `asyncio.run` cancels the running task and so counts as cancelled; cancelled ones, and generators whose reader stops early, carry `netra.entity.cancelled` and do not.
 - **Spans started between the items of a decorated generator are no longer its children** - The span of a decorated generator or streaming response is current only while the next item is produced. Before, stopping an async generator early left its span as the parent of everything traced afterwards. For the same reason, `Netra.set_input`, `Netra.set_output`, `Netra.set_custom_attributes` and custom events that the reader sends between items no longer reach the generator's span; call them inside the generator. Session, user and tenant ids, `Netra.prompts.use_prompt` and `suppress_instrumentation()` that the reader sets before or between items still apply to the spans that the generator starts afterwards. An id set after the first item is no longer recorded on the generator's own span.
 - **The span of a decorated generator function starts at its first item** - It used to start at the call. Its parent is still the span that was active at the call. A generator that is never read records no span; before, its span was never finished.
 
 ### Fixed
 
+- **Pydantic AI 2.x works** - `run_sync` uses the library's own event loop handling, `Agent.run` returns Pydantic AI's own result object, and the tokens of a run are counted once.
+- **OpenAI calls no longer fail when `reasoning` is unset**
 - **The process no longer freezes when a discarded generator still has a span open** - Python's garbage collector can end such a span while the same thread is inside a Netra span processor or exporter. That thread then waited for its own lock forever, and so did every other thread that ended a span.
 - **API keys and headers are trimmed** - A key with a trailing newline now works. One with other control characters is ignored, with a message that never shows the value. Entries in `NETRA_HEADERS` that OpenTelemetry can't parse were never sent, but were logged with their value; now the message leaves the value out.
 - **Decorated generators keep `send()`, `throw()`, `return` values and cleanup** - They reach the decorated generator, sync or async, so `contextlib.contextmanager` works over a `@task` generator. When the reader stops early, the generator is closed before its span ends.

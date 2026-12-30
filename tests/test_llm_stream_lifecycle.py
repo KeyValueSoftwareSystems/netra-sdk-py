@@ -669,6 +669,28 @@ class TestCurrentSpan:
         assert spans["fetch"].parent.span_id == _only_span(exporter, provider).context.span_id
 
 
+@every_provider
+@sync_and_async
+def test_content_off(reader: Reader, provider: Provider, exporter: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TRACELOOP_TRACE_CONTENT", "false")
+
+    stream, _ = reader.open(provider.chunks())
+    reader.read(stream)
+    stream, _ = reader.open(provider.chunks())
+    reader.read(stream, limit=2)
+    reader.close(stream)
+    stream, _ = reader.open(provider.chunks()[:2], error=ConnectionError("dropped"))
+    with pytest.raises(ConnectionError):
+        reader.read(stream)
+
+    spans = [span for span in exporter.get_finished_spans() if _is_of(span, provider)]
+    assert len(spans) == 3
+    for span in spans:
+        recorded = str([dict(span.attributes), [dict(event.attributes) for event in span.events]])
+        for content in ("Hel", "'hi'", '"hi"'):
+            assert content not in recorded
+
+
 @every_text_provider
 @sync_and_async
 def test_reply_is_recorded_under_the_content_override_of_the_call(

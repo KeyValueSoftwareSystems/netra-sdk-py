@@ -7,6 +7,7 @@ import asyncio
 import gc
 import inspect
 import json
+import os
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.metadata import version
@@ -171,6 +172,8 @@ def _cerebras_chat(is_async: bool, base_url: str) -> Any:
 
 
 def _litellm() -> Any:
+    # LiteLLM downloads its price list on import otherwise
+    os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
     litellm = pytest.importorskip("litellm")
     from netra.instrumentation.libraries.litellm import LiteLLMInstrumentor
 

@@ -131,6 +131,28 @@ def test_recording_failure_does_not_change_the_result(
     assert span.events == ()
 
 
+@pytest.mark.parametrize("wrapper_class", SYNC_WRAPPERS + ASYNC_WRAPPERS)
+def test_content_off(
+    provider: TracerProvider,
+    exporter: InMemorySpanExporter,
+    monkeypatch: pytest.MonkeyPatch,
+    wrapper_class: Type[Any],
+) -> None:
+    monkeypatch.setenv("TRACELOOP_TRACE_CONTENT", "false")
+
+    def fail() -> Any:
+        raise ConnectionError("service is down")
+
+    _call(wrapper_class(provider.get_tracer("test")), lambda: {"answer": "ZEBRA-7731"})
+    with pytest.raises(ConnectionError):
+        _call(wrapper_class(provider.get_tracer("test")), fail)
+
+    recorded = str([dict(span.attributes or {}) for span in exporter.get_finished_spans()])
+    assert "dspy" in recorded
+    assert "why" not in recorded
+    assert "ZEBRA-7731" not in recorded
+
+
 def test_module_is_traced_again_after_it_failed(provider: TracerProvider, exporter: InMemorySpanExporter) -> None:
     wrapper = wrappers.ModuleForwardWrapper(provider.get_tracer("test"))
     instance = _instance()
