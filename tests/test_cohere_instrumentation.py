@@ -8,7 +8,9 @@ from types import SimpleNamespace
 from typing import Collection
 from unittest.mock import Mock, patch
 
+import pytest
 from opentelemetry.semconv_ai import LLMRequestTypeValues
+from packaging.requirements import Requirement
 
 from netra.instrumentation.libraries.cohere import (
     CohereInstrumentor,
@@ -54,7 +56,16 @@ class TestCohereInstrumentor:
 
         # Assert
         assert isinstance(dependencies, Collection)
-        assert "cohere >=4.2.7, <6" in dependencies
+        assert "cohere >=5.8.0, <8" in dependencies
+
+    @pytest.mark.parametrize(
+        "version,is_supported", [("4.3.0", False), ("5.6.2", False), ("5.8.0", True), ("7.4.0", True), ("8.0.0", False)]
+    )
+    def test_only_versions_with_the_v2_client_are_supported(self, version: str, is_supported: bool) -> None:
+        """An older version gives a message with its version, instead of an ``AttributeError``."""
+        (dependency,) = CohereInstrumentor().instrumentation_dependencies()
+
+        assert Requirement(dependency).specifier.contains(version) is is_supported
 
     @patch("netra.instrumentation.libraries.cohere.get_tracer")
     @patch("netra.instrumentation.libraries.cohere.wrap_function_wrapper")
@@ -70,8 +81,8 @@ class TestCohereInstrumentor:
 
         # Assert
         mock_get_tracer.assert_called_once()
-        # Should wrap all methods defined in WRAPPED_METHODS (5 methods)
-        assert mock_wrap_function.call_count == 5
+        # Should wrap all methods defined in WRAPPED_METHODS (6 methods)
+        assert mock_wrap_function.call_count == 6
 
     @patch("netra.instrumentation.libraries.cohere.get_tracer")
     @patch("netra.instrumentation.libraries.cohere.wrap_function_wrapper")
@@ -90,7 +101,7 @@ class TestCohereInstrumentor:
         mock_get_tracer.assert_called_once_with(
             "netra.instrumentation.cohere", mock_get_tracer.call_args[0][1], mock_tracer_provider  # version
         )
-        assert mock_wrap_function.call_count == 5
+        assert mock_wrap_function.call_count == 6
 
     @patch("netra.instrumentation.libraries.cohere.unwrap")
     def test_uninstrument(self, mock_unwrap):
@@ -102,8 +113,8 @@ class TestCohereInstrumentor:
         instrumentor._uninstrument()
 
         # Assert
-        # Should unwrap all methods defined in WRAPPED_METHODS (5 methods)
-        assert mock_unwrap.call_count == 5
+        # Should unwrap all methods defined in WRAPPED_METHODS (6 methods)
+        assert mock_unwrap.call_count == 6
 
 
 class TestUtilityFunctions:

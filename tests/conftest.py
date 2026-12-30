@@ -7,6 +7,7 @@ that can be used across all test modules.
 
 import logging
 import os
+import socket
 import threading
 from typing import Any, Callable, Dict, Generator, List, Optional, Tuple
 from unittest.mock import MagicMock, patch
@@ -50,6 +51,41 @@ def content_tracing_on(monkeypatch: pytest.MonkeyPatch) -> None:
     ``Config(trace_content=False)`` would otherwise turn content capture off for every test after it.
     """
     monkeypatch.setenv("TRACELOOP_TRACE_CONTENT", "true")
+
+
+@pytest.fixture  # type: ignore
+def loopback_only(monkeypatch: pytest.MonkeyPatch) -> Generator[None, None, None]:
+    """Refuse every connection that leaves this machine, and fail the test that tried one.
+
+    For the tests that run real provider clients: a wrong base URL would send requests to the provider.
+    """
+    refused: List[str] = []
+
+    def check(host: Any) -> None:
+        host = host.decode() if isinstance(host, bytes) else host
+        if host not in (None, "", "127.0.0.1", "::1", "localhost"):
+            refused.append(str(host))
+            raise OSError(f"test tried to reach {host}")
+
+    def guarded(call: Callable[..., Any]) -> Callable[..., Any]:
+        def connect(self: socket.socket, address: Any) -> Any:
+            if isinstance(address, tuple):  # A Unix socket has a path
+                check(address[0])
+            return call(self, address)
+
+        return connect
+
+    resolve = socket.getaddrinfo
+
+    def resolve_loopback(host: Any, *args: Any, **kwargs: Any) -> Any:
+        check(host)
+        return resolve(host, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve_loopback)
+    monkeypatch.setattr(socket.socket, "connect", guarded(socket.socket.connect))
+    monkeypatch.setattr(socket.socket, "connect_ex", guarded(socket.socket.connect_ex))
+    yield
+    assert refused == []
 
 
 @pytest.fixture  # type: ignore

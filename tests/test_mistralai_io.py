@@ -3,9 +3,8 @@
 import asyncio
 import importlib
 import json
-import sys
-from types import ModuleType, SimpleNamespace
-from unittest.mock import Mock, patch
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from opentelemetry.semconv_ai import LLMRequestTypeValues
@@ -15,18 +14,12 @@ MODULE = "netra.instrumentation.libraries.mistralai"
 
 @pytest.fixture
 def mistral():
-    """Import the instrumentation with the ``mistralai`` types it needs stubbed out."""
-    sdk, models = ModuleType("mistralai"), ModuleType("mistralai.models")
-    sdk.AssistantMessage = sdk.ChatCompletionChoice = sdk.UsageInfo = SimpleNamespace
-    models.ChatCompletionResponse = SimpleNamespace
-    with patch.dict(sys.modules, {"mistralai": sdk, "mistralai.models": models}):
-        for name in [name for name in sys.modules if name.startswith(MODULE)]:
-            del sys.modules[name]
-        yield importlib.import_module(MODULE)
+    """The instrumentation, which imports without the ``mistralai`` package."""
+    return importlib.import_module(MODULE)
 
 
 def _span():
-    span = Mock()
+    span = Mock(start_time=None)
     span.attributes = {}
     span.set_attribute.side_effect = span.attributes.__setitem__
     return span
@@ -187,7 +180,7 @@ def test_stream_records_whole_tool_calls_that_share_an_index(mistral):
     """Mistral streams whole calls, each with index 0; every call is recorded on its own."""
     span = _span()
 
-    events = list(mistral._accumulate_streaming_response(span, LLMRequestTypeValues.CHAT, iter(STREAMED_TOOL_CALLS)))
+    events = list(mistral.StreamingWrapper(span, iter(STREAMED_TOOL_CALLS)))
 
     assert events == STREAMED_TOOL_CALLS
     assert json.loads(span.attributes["output"]) == STREAMED_OUTPUT
@@ -202,9 +195,7 @@ def test_async_stream_records_tool_calls(mistral):
             yield event
 
     async def consume():
-        return [
-            event async for event in mistral._aaccumulate_streaming_response(span, LLMRequestTypeValues.CHAT, events())
-        ]
+        return [event async for event in mistral.AsyncStreamingWrapper(span, events())]
 
     assert asyncio.run(consume()) == STREAMED_TOOL_CALLS
     assert json.loads(span.attributes["output"]) == STREAMED_OUTPUT
@@ -220,7 +211,7 @@ def test_stream_with_thinking_and_text_chunks_records_the_text(mistral):
         _stream_event(SimpleNamespace(role=None, content=" is 4.", tool_calls=None), "stop"),
     ]
 
-    assert list(mistral._accumulate_streaming_response(span, LLMRequestTypeValues.CHAT, iter(events))) == events
+    assert list(mistral.StreamingWrapper(span, iter(events))) == events
     assert json.loads(span.attributes["output"]) == [
         {"role": "assistant", "content": "The answer is 4.", "finish_reason": "stop"}
     ]

@@ -1,4 +1,5 @@
-from typing import Any, Collection, Dict, Generator, Iterator, List, Optional, Union
+from functools import partial
+from typing import Any, Collection, Dict, List, Optional
 
 from opentelemetry import context as context_api
 from opentelemetry.instrumentation.cohere.config import Config
@@ -15,17 +16,24 @@ from opentelemetry.semconv_ai import (
     LLMRequestTypeValues,
     SpanAttributes,
 )
-from opentelemetry.trace import Span, SpanKind, Tracer, get_tracer, set_span_in_context
-from opentelemetry.trace.status import Status, StatusCode
+from opentelemetry.trace import Span, Tracer, get_tracer
 from wrapt import wrap_function_wrapper
 
 from netra.content_capture import is_content_capture_enabled
+from netra.instrumentation.llm_common import (
+    AsyncLLMStream,
+    BaseLLMStream,
+    LLMStream,
+    atrace_call,
+    trace_call,
+    trace_stream,
+)
 from netra.instrumentation.message_builder import build_messages, content_text
 from netra.netra_logger import get_logger
 
 logger = get_logger(__name__)
 
-_instruments = ("cohere >=4.2.7, <6",)
+_instruments = ("cohere >=5.8.0, <8",)  # The first release with ``ClientV2``
 
 WRAPPED_METHODS = [
     {
@@ -47,6 +55,11 @@ WRAPPED_METHODS = [
         "object": "AsyncClientV2",
         "method": "chat",
         "span_name": "cohere.async.chat",
+    },
+    {
+        "object": "AsyncClientV2",
+        "method": "chat_stream",
+        "span_name": "cohere.async.chat_stream",
     },
     {
         "object": "AsyncClientV2",
@@ -116,9 +129,9 @@ def _set_input_attributes(span: Span, llm_request_type: LLMRequestTypeValues, kw
 def _set_span_chat_response(span: Span, response: Any) -> None:
     _set_span_attribute(span, GEN_AI_RESPONSE_ID, response.id)
 
-    if hasattr(response, "message") and hasattr(response.message, "content"):
+    if should_send_prompts() and hasattr(response, "message") and hasattr(response.message, "content"):
         text_content = []
-        for content_item in response.message.content:
+        for content_item in response.message.content or []:  # None when the reply only calls tools
             if hasattr(content_item, "text"):
                 text_content.append(content_item.text)
         if text_content:
@@ -169,6 +182,8 @@ def _set_span_chat_response(span: Span, response: Any) -> None:
 
 def _set_span_generations_response(span: Span, response: Any) -> None:
     _set_span_attribute(span, GEN_AI_RESPONSE_ID, response.id)
+    if not should_send_prompts():
+        return
     if hasattr(response, "generations"):
         generations = response.generations  # Cohere v5
     else:
@@ -187,14 +202,16 @@ def _set_span_generations_response(span: Span, response: Any) -> None:
 
 def _set_span_rerank_response(span: Span, response: Any) -> None:
     _set_span_attribute(span, GEN_AI_RESPONSE_ID, response.id)
+    if not should_send_prompts():
+        return
     entries = []
     for doc in response.results:
         content = f"Doc {doc.index}, Score: {doc.relevance_score}"
-        if doc.document:
-            if hasattr(doc.document, "text"):
-                content += f"\n{doc.document.text}"
+        if document := getattr(doc, "document", None):  # Missing from the results of the v2 API
+            if hasattr(document, "text"):
+                content += f"\n{document.text}"
             else:
-                content += f"\n{doc.document.get('text')}"
+                content += f"\n{document.get('text')}"
         entries.append({"role": "assistant", "content": content})
     if entries:
         span.set_attribute("output", build_messages(entries))
@@ -202,14 +219,12 @@ def _set_span_rerank_response(span: Span, response: Any) -> None:
 
 @dont_throw  # type: ignore[misc]
 def _set_response_attributes(span: Span, llm_request_type: LLMRequestTypeValues, response: Any) -> None:
-
-    if should_send_prompts():
-        if llm_request_type == LLMRequestTypeValues.CHAT:
-            _set_span_chat_response(span, response)
-        elif llm_request_type == LLMRequestTypeValues.COMPLETION:
-            _set_span_generations_response(span, response)
-        elif llm_request_type == LLMRequestTypeValues.RERANK:
-            _set_span_rerank_response(span, response)
+    if llm_request_type == LLMRequestTypeValues.CHAT:
+        _set_span_chat_response(span, response)
+    elif llm_request_type == LLMRequestTypeValues.COMPLETION:
+        _set_span_generations_response(span, response)
+    elif llm_request_type == LLMRequestTypeValues.RERANK:
+        _set_span_rerank_response(span, response)
 
 
 def _with_tracer_wrapper(func: Any) -> Any:
@@ -235,167 +250,111 @@ def _llm_request_type_by_method(method_name: Optional[str]) -> LLMRequestTypeVal
         return LLMRequestTypeValues.UNKNOWN
 
 
-def _build_from_streaming_response(
-    span: Span, response: Iterator[Any], llm_request_type: LLMRequestTypeValues, context_token: Any
-) -> Generator[Any, None, None]:
-    """Build response from streaming events and set span attributes."""
-    response_id = None
-    content_parts = []
-    usage_info = None
+class _CohereStream(BaseLLMStream):
+    """Event handling for Cohere chat streams."""
 
-    try:
-        for event in response:
-            if hasattr(event, "type"):
-                if event.type == "message-start" and hasattr(event, "id"):
-                    response_id = event.id
+    _chunk_event = None
 
-                elif event.type == "content-delta":
-                    if (
-                        hasattr(event, "delta")
-                        and hasattr(event.delta, "message")
-                        and hasattr(event.delta.message, "content")
-                        and hasattr(event.delta.message.content, "text")
-                    ):
-                        content_parts.append(event.delta.message.content.text)
+    def __init__(self, span: Span, response: Any) -> None:
+        super().__init__(span, response)
+        self._self_response_id: Optional[str] = None
+        self._self_content_parts: List[str] = []
+        self._self_usage: Any = None
 
-                elif event.type == "message-end":
-                    if hasattr(event, "delta") and hasattr(event.delta, "usage"):
-                        usage_info = event.delta.usage
+    def _process_chunk(self, chunk: Any) -> None:
+        event_type = getattr(chunk, "type", None)
+        delta = getattr(chunk, "delta", None)
+        if event_type == "message-start":
+            self._self_response_id = getattr(chunk, "id", None)
+        elif event_type == "content-delta":
+            content = getattr(getattr(delta, "message", None), "content", None)
+            if text := getattr(content, "text", None):
+                self._record_first_token()
+                self._self_content_parts.append(text)
+        elif event_type == "message-end":
+            self._self_reply_complete = True
+            self._self_usage = getattr(delta, "usage", None)
+            # Cohere reports a failed generation in its last event.
+            if error := getattr(delta, "error", None):
+                self._fail({"message": error})
+            elif getattr(delta, "finish_reason", None) == "ERROR":
+                self._fail({"code": "ERROR"})
 
-            yield event
+    def _apply_response_attributes(self) -> None:
+        span = self._self_span
+        _set_span_attribute(span, GEN_AI_RESPONSE_ID, self._self_response_id)
+        if should_send_prompts() and self._self_content_parts:
+            span.set_attribute("output", build_messages([{"role": "assistant", "content": self._output_text()}]))
 
-        if response_id:
-            _set_span_attribute(span, GEN_AI_RESPONSE_ID, response_id)
+        billed_units = getattr(self._self_usage, "billed_units", None)
+        input_tokens = getattr(billed_units, "input_tokens", None)
+        output_tokens = getattr(billed_units, "output_tokens", None)
+        if input_tokens is not None:
+            span.set_attribute(SpanAttributes.LLM_USAGE_PROMPT_TOKENS, int(input_tokens))
+        if output_tokens is not None:
+            span.set_attribute(SpanAttributes.LLM_USAGE_COMPLETION_TOKENS, int(output_tokens))
+        if input_tokens is not None and output_tokens is not None:
+            span.set_attribute(SpanAttributes.LLM_USAGE_TOTAL_TOKENS, int(input_tokens) + int(output_tokens))
 
-        if should_send_prompts() and content_parts:
-            full_content = "".join(content_parts)
-            span.set_attribute("output", build_messages([{"role": "assistant", "content": full_content}]))
+    def _output_text(self) -> str:
+        return "".join(self._self_content_parts)
 
-        if usage_info and hasattr(usage_info, "billed_units") and usage_info.billed_units:
-            input_tokens = None
-            output_tokens = None
 
-            if hasattr(usage_info.billed_units, "input_tokens") and usage_info.billed_units.input_tokens is not None:
-                input_tokens = int(float(usage_info.billed_units.input_tokens))
+class StreamingWrapper(_CohereStream, LLMStream):
+    """Wrapper for a sync chat stream."""
 
-            if hasattr(usage_info.billed_units, "output_tokens") and usage_info.billed_units.output_tokens is not None:
-                output_tokens = int(float(usage_info.billed_units.output_tokens))
 
-            if input_tokens is not None:
-                _set_span_attribute(span, SpanAttributes.LLM_USAGE_PROMPT_TOKENS, input_tokens)
-            if output_tokens is not None:
-                _set_span_attribute(span, SpanAttributes.LLM_USAGE_COMPLETION_TOKENS, output_tokens)
-            if input_tokens is not None and output_tokens is not None:
-                total_tokens = input_tokens + output_tokens
-                _set_span_attribute(span, SpanAttributes.LLM_USAGE_TOTAL_TOKENS, total_tokens)
+class AsyncStreamingWrapper(_CohereStream, AsyncLLMStream):
+    """Wrapper for an async chat stream."""
 
-        span.set_status(Status(StatusCode.OK))
 
-    except Exception:
-        span.set_status(Status(StatusCode.ERROR))
-        raise
-    finally:
-        span.end()
-        context_api.detach(context_token)
+def _span_attributes(llm_request_type: LLMRequestTypeValues) -> Dict[str, str]:
+    return {SpanAttributes.LLM_SYSTEM: "Cohere", SpanAttributes.LLM_REQUEST_TYPE: llm_request_type.value}
 
 
 @_with_tracer_wrapper
 def _wrap(tracer: Tracer, to_wrap: Dict[str, str], wrapped: Any, instance: Any, args: Any, kwargs: Any) -> Any:
-    """Instruments and calls every function defined in TO_WRAP."""
+    """Trace a sync method, or a ``chat_stream``: the async one also returns its stream without awaiting."""
     if context_api.get_value(_SUPPRESS_INSTRUMENTATION_KEY) or context_api.get_value(
         SUPPRESS_LANGUAGE_MODEL_INSTRUMENTATION_KEY
     ):
         return wrapped(*args, **kwargs)
 
-    name = to_wrap.get("span_name")
-    method_name = to_wrap.get("method")
-    llm_request_type = _llm_request_type_by_method(method_name)
+    llm_request_type = _llm_request_type_by_method(to_wrap["method"])
+    attributes = _span_attributes(llm_request_type)
+    call = partial(wrapped, *args, **kwargs)
 
-    if method_name == "chat_stream":
-        span = tracer.start_span(
-            name,
-            kind=SpanKind.CLIENT,
-            attributes={
-                SpanAttributes.LLM_SYSTEM: "Cohere",
-                SpanAttributes.LLM_REQUEST_TYPE: llm_request_type.value,
-            },
-        )
+    def record_request(span: Span) -> None:
+        _set_input_attributes(span, llm_request_type, kwargs)
 
-        ctx = set_span_in_context(span)
-        token = context_api.attach(ctx)
+    def record_response(span: Span, response: Any) -> None:
+        _set_response_attributes(span, llm_request_type, response)
 
-        try:
-            if span.is_recording():
-                _set_input_attributes(span, llm_request_type, kwargs)
-
-            response = wrapped(*args, **kwargs)
-
-            if response:
-                return _build_from_streaming_response(span, response, llm_request_type, token)
-            else:
-                span.set_status(Status(StatusCode.ERROR))
-                span.end()
-                return response
-        except Exception:
-            span.set_status(Status(StatusCode.ERROR))
-            span.end()
-            context_api.detach(token)
-            raise
-    else:
-        with tracer.start_as_current_span(
-            name,
-            kind=SpanKind.CLIENT,
-            attributes={
-                SpanAttributes.LLM_SYSTEM: "Cohere",
-                SpanAttributes.LLM_REQUEST_TYPE: llm_request_type.value,
-            },
-        ) as span:
-            if span.is_recording():
-                _set_input_attributes(span, llm_request_type, kwargs)
-
-            response = wrapped(*args, **kwargs)
-
-            if response:
-                if span.is_recording():
-                    _set_response_attributes(span, llm_request_type, response)
-                    span.set_status(Status(StatusCode.OK))
-
-            return response
+    if to_wrap["method"] != "chat_stream":
+        return trace_call(tracer, to_wrap["span_name"], attributes, call, record_request, record_response)
+    wrap = AsyncStreamingWrapper if to_wrap["object"] == "AsyncClientV2" else StreamingWrapper
+    return trace_stream(tracer, to_wrap["span_name"], attributes, call, record_request, record_response, wrap)
 
 
 @_with_tracer_wrapper
 async def _async_wrap(
     tracer: Tracer, to_wrap: Dict[str, str], wrapped: Any, instance: Any, args: Any, kwargs: Any
 ) -> Any:
-    """Instruments and calls every async function defined in TO_WRAP."""
+    """Trace an async method that isn't a stream."""
     if context_api.get_value(_SUPPRESS_INSTRUMENTATION_KEY) or context_api.get_value(
         SUPPRESS_LANGUAGE_MODEL_INSTRUMENTATION_KEY
     ):
         return await wrapped(*args, **kwargs)
 
-    name = to_wrap.get("span_name")
-    method_name = to_wrap.get("method")
-    llm_request_type = _llm_request_type_by_method(method_name)
-
-    with tracer.start_as_current_span(
-        name,
-        kind=SpanKind.CLIENT,
-        attributes={
-            SpanAttributes.LLM_SYSTEM: "Cohere",
-            SpanAttributes.LLM_REQUEST_TYPE: llm_request_type.value,
-        },
-    ) as span:
-        if span.is_recording():
-            _set_input_attributes(span, llm_request_type, kwargs)
-
-        response = await wrapped(*args, **kwargs)
-
-        if response:
-            if span.is_recording():
-                _set_response_attributes(span, llm_request_type, response)
-                span.set_status(Status(StatusCode.OK))
-
-        return response
+    llm_request_type = _llm_request_type_by_method(to_wrap["method"])
+    return await atrace_call(
+        tracer,
+        to_wrap["span_name"],
+        _span_attributes(llm_request_type),
+        partial(wrapped, *args, **kwargs),
+        lambda span: _set_input_attributes(span, llm_request_type, kwargs),
+        lambda span, response: _set_response_attributes(span, llm_request_type, response),
+    )
 
 
 class CohereInstrumentor(BaseInstrumentor):  # type: ignore
@@ -415,8 +374,8 @@ class CohereInstrumentor(BaseInstrumentor):  # type: ignore
             wrap_object = wrapped_method.get("object")
             wrap_method = wrapped_method.get("method")
 
-            # Use async wrapper for AsyncClientV2
-            if wrap_object == "AsyncClientV2":
+            # The async ``chat_stream`` returns an async generator, not an awaitable
+            if wrap_object == "AsyncClientV2" and wrap_method != "chat_stream":
                 wrap_function_wrapper(
                     "cohere",
                     f"{wrap_object}.{wrap_method}",

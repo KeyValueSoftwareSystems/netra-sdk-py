@@ -204,6 +204,20 @@ async def async_span(data):
 - **LiteLLM** - LLM provider agnostic client
 - **OpenAI Codex** - Codex agent turns, model requests and tool calls via the `openai-codex` SDK
 
+### When a Library Can't Be Traced
+
+If a library is installed in a version that Netra doesn't support, or its instrumentation fails to start, your application keeps running and Netra logs one message per process through the `netra.notice` logger, for example:
+
+```text
+Netra does not trace COHEREAI: cohere 9.0.0 is installed, but Netra supports cohere >=5.8.0, <8
+```
+
+This covers the instrumentations that Netra implements itself, not the ones it takes from other packages. To stop the message for a library you don't want traced, leave it out with `Netra.init(block_instruments={InstrumentSet.COHEREAI})`.
+
+Some calls of a supported library are not traced, without a message:
+
+- **Cartesia websockets** - Each text-to-speech request has a span. Requests that share a `context_id`, such as the pieces sent with `context().push()`, share one span with all their text. It ends when Cartesia has sent all audio of the context, so read the audio with the library's own methods. If you read it with `recv_bytes()` and parse it yourself, the span ends with the connection and is marked cancelled. Speech-to-text websockets are traced only in the releases without `cartesia.resources`.
+
 
 ## 📊 Context and Event Logging
 

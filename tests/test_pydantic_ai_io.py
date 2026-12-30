@@ -1,11 +1,12 @@
-"""Tests for the structured ``input``/``output`` built by the pydantic_ai and pydantic_ai_slim instrumentations."""
+"""Tests for the structured ``input``/``output`` that the pydantic_ai and pydantic_ai_slim instrumentations share."""
 
-import importlib
 import json
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+
+from netra.instrumentation.libraries.pydantic_ai import utils as pydantic_ai_utils
 
 
 class UserPromptNode(SimpleNamespace):
@@ -20,10 +21,9 @@ class CallToolsNode(SimpleNamespace):
     pass
 
 
-@pytest.fixture(params=["pydantic_ai", "pydantic_ai_slim"])
-def utils(request):
-    """Return the utils module of each pydantic_ai instrumentation variant."""
-    return importlib.import_module(f"netra.instrumentation.libraries.{request.param}.utils")
+@pytest.fixture
+def utils():
+    return pydantic_ai_utils
 
 
 def _span():

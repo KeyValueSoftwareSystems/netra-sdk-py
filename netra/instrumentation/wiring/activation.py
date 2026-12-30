@@ -16,7 +16,7 @@ import threading
 from contextlib import contextmanager
 from functools import lru_cache, partial
 from importlib import import_module
-from importlib.metadata import distributions
+from importlib.metadata import distributions, version
 from io import StringIO
 from typing import TYPE_CHECKING, AbstractSet, Any, Callable, Iterator, NamedTuple, Optional, TextIO
 
@@ -38,6 +38,10 @@ logger = get_logger(__name__)
 _output_suppression_lock = threading.Lock()
 _output_suppression_depth = 0
 _suppressed_streams: Optional[tuple[TextIO, TextIO]] = None
+
+# Instrumentations already reported as inactive, so that each is reported once per process.
+_reported_untraced_lock = threading.Lock()
+_reported_untraced: set[str] = set()
 
 
 class Activation(NamedTuple):
@@ -102,13 +106,43 @@ def run_activation(activation: Activation) -> None:
     """
     try:
         activation.run()
-    except Exception:
+    except Exception as e:
         # Deliberately broad, and the only place instrumentation failures are
         # swallowed.  Deferred activation runs inside the client's own
         # ``import`` statement, where a third-party instrumentor failing to
         # patch must not break that import; and one instrumentor failing must
         # not cost the client every other instrumentation.
         logger.exception("Failed to activate instrumentation: %s", activation.name)
+        # Only the error's type: its message comes from the library and may hold a setting's value.
+        _report_untraced(
+            activation.name,
+            f"{_describe_installed(activation.name)}could not be instrumented ({type(e).__name__}); "
+            "use debug_mode=True for details",
+        )
+
+
+def _report_untraced(name: str, reason: str) -> None:
+    """Tell the developer, once per process, that an installed library is not traced.
+
+    Args:
+        name: The instrument's enum member name, e.g. ``"COHEREAI"``.
+        reason: Why it is not traced.
+    """
+    with _reported_untraced_lock:
+        if name in _reported_untraced:
+            return
+        _reported_untraced.add(name)
+    logger.notice("Netra does not trace %s: %s", name, reason)
+
+
+def _describe_installed(name: str) -> str:
+    """Return the installed distributions behind an instrument with their versions, e.g. ``"cohere 4.3.0 "``."""
+    instrument = InstrumentSet.__members__.get(name)
+    specs = CUSTOM_INSTRUMENTORS.get(instrument, ()) if instrument is not None else ()
+    for spec in specs:
+        if spec.required_distributions and all(map(is_distribution_installed, spec.required_distributions)):
+            return ", ".join(f"{dist} {version(dist)}" for dist in spec.required_distributions) + " "
+    return "it "
 
 
 def apply_custom_instrumentation(instrument: InstrumentSet) -> None:
@@ -124,7 +158,7 @@ def apply_custom_instrumentation(instrument: InstrumentSet) -> None:
     """
     for spec in CUSTOM_INSTRUMENTORS.get(instrument, ()):
         if all(is_distribution_installed(name) for name in spec.required_distributions):
-            _apply_instrumentor(spec)
+            _apply_instrumentor(instrument.name, spec)
             return
 
     logger.debug("No installed distribution to instrument for: %s", instrument.name)
@@ -267,16 +301,33 @@ def _installed_distribution_names() -> frozenset[str]:
     return frozenset(names)
 
 
-def _apply_instrumentor(spec: InstrumentorSpec) -> None:
+def _apply_instrumentor(name: str, spec: InstrumentorSpec) -> None:
     """Instantiate the instrumentor described by *spec* and apply it.
 
     Args:
+        name: The instrument's enum member name, for the message when it does not apply.
         spec: The instrumentor to build and apply.
     """
     instrumentor_class = getattr(import_module(spec.module), spec.class_name)
     instrumentor = instrumentor_class(**spec.constructor_kwargs)
+    if instrumentor.is_instrumented_by_opentelemetry:
+        return
+    instrumentor.instrument(**_instrument_kwargs(spec))
     if not instrumentor.is_instrumented_by_opentelemetry:
-        instrumentor.instrument(**_instrument_kwargs(spec))
+        _report_version_conflict(name, instrumentor)
+
+
+def _report_version_conflict(name: str, instrumentor: Any) -> None:
+    """Report an instrumentor that OpenTelemetry declined to apply to the installed version."""
+    from opentelemetry.instrumentation.dependencies import get_dependency_conflicts
+
+    conflict = get_dependency_conflicts(instrumentor.instrumentation_dependencies())
+    if conflict is None:
+        return
+    found = conflict.found or ", ".join(conflict.found_any or ())
+    if found:  # Empty when the library is not installed
+        required = conflict.required or " or ".join(conflict.required_any or ())
+        _report_untraced(name, f"{found} is installed, but Netra supports {required}")
 
 
 def _instrument_kwargs(spec: InstrumentorSpec) -> dict[str, Any]:
@@ -314,4 +365,4 @@ def _resolve_traceloop_instruments(names: AbstractSet[str]) -> set["Instruments"
 # Subprocess context propagation is always applied, so it needs no selection
 # and no trigger module — but it is activated through the same machinery so a
 # failure is contained the same way.
-SUBPROCESS_ACTIVATION = Activation("SUBPROCESS", partial(_apply_instrumentor, SUBPROCESS_INSTRUMENTOR))
+SUBPROCESS_ACTIVATION = Activation("SUBPROCESS", partial(_apply_instrumentor, "SUBPROCESS", SUBPROCESS_INSTRUMENTOR))

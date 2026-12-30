@@ -1,9 +1,10 @@
 """OpenTelemetry Mistral AI instrumentation"""
 
-from typing import Any, AsyncGenerator, Callable, Collection, Dict, Generator, Optional, Tuple, Union
+from functools import partial
+from importlib import import_module
+from types import SimpleNamespace
+from typing import Any, Callable, Collection, Dict, Optional, Tuple
 
-from mistralai import AssistantMessage, ChatCompletionChoice, UsageInfo
-from mistralai.models import ChatCompletionResponse
 from opentelemetry import context as context_api
 from opentelemetry.instrumentation.instrumentor import BaseInstrumentor
 from opentelemetry.instrumentation.utils import (
@@ -16,14 +17,22 @@ from opentelemetry.semconv_ai import (
     LLMRequestTypeValues,
     SpanAttributes,
 )
-from opentelemetry.trace import SpanKind, get_tracer, set_span_in_context
-from opentelemetry.trace.status import Status, StatusCode
+from opentelemetry.trace import Span, get_tracer
 from wrapt import wrap_function_wrapper
 
 from netra.content_capture import is_content_capture_enabled
 from netra.instrumentation.libraries.mistralai.config import Config
 from netra.instrumentation.libraries.mistralai.utils import dont_throw
 from netra.instrumentation.libraries.mistralai.version import __version__
+from netra.instrumentation.llm_common import (
+    AsyncLLMStream,
+    BaseLLMStream,
+    LLMStream,
+    atrace_call,
+    atrace_stream,
+    trace_call,
+    trace_stream,
+)
 from netra.instrumentation.message_builder import (
     build_messages,
     content_text,
@@ -39,9 +48,10 @@ logger = get_logger(__name__)
 
 _instruments = ("mistralai >= 1.0.0",)
 
+# ``module`` is relative to the package that holds the client (see ``_client_package``).
 WRAPPED_METHODS = [
     {
-        "module": "mistralai.chat",
+        "module": "chat",
         "object": "Chat",
         "method": "complete",
         "span_name": "mistralai.chat.complete",
@@ -49,7 +59,7 @@ WRAPPED_METHODS = [
         "is_async": False,
     },
     {
-        "module": "mistralai.chat",
+        "module": "chat",
         "object": "Chat",
         "method": "complete_async",
         "span_name": "mistralai.chat.complete_async",
@@ -57,7 +67,7 @@ WRAPPED_METHODS = [
         "is_async": True,
     },
     {
-        "module": "mistralai.chat",
+        "module": "chat",
         "object": "Chat",
         "method": "stream",
         "span_name": "mistralai.chat.stream",
@@ -65,7 +75,7 @@ WRAPPED_METHODS = [
         "is_async": False,
     },
     {
-        "module": "mistralai.chat",
+        "module": "chat",
         "object": "Chat",
         "method": "stream_async",
         "span_name": "mistralai.chat.stream_async",
@@ -73,7 +83,7 @@ WRAPPED_METHODS = [
         "is_async": True,
     },
     {
-        "module": "mistralai.embeddings",
+        "module": "embeddings",
         "object": "Embeddings",
         "method": "create",
         "span_name": "mistralai.embeddings",
@@ -87,6 +97,24 @@ WRAPPED_METHODS = [
 # backend queries key off it -- so it is pinned here rather than derived from
 # ``__name__``, which would silently change the moment this file moves.
 _TRACER_NAME = "netra.instrumentation.mistralai"
+
+
+def _client_package() -> str:
+    """Return the package that holds the client's modules.
+
+    Newer releases moved them from ``mistralai`` to ``mistralai.client``. The modules are
+    checked rather than the version, because the move did not come with a major release.
+
+    Raises:
+        ImportError: If the installed SDK has neither layout.
+    """
+    for package in ("mistralai", "mistralai.client"):
+        try:
+            import_module(f"{package}.chat")
+        except ImportError:
+            continue
+        return package
+    raise ImportError("no chat API found in the installed mistralai package")
 
 
 def _field(value: Any, name: str) -> Any:
@@ -187,7 +215,7 @@ def _set_response_attributes(span: Any, llm_request_type: LLMRequestTypeValues, 
         _set_span_attribute(span, SpanAttributes.LLM_RESPONSE_MODEL, model)
 
     # Handle usage information
-    if not hasattr(response, "usage"):
+    if getattr(response, "usage", None) is None:
         return
 
     usage = response.usage
@@ -226,132 +254,59 @@ def _delta_text(content: Any) -> str:
     return "".join(str(chunk.get("text") or "") for chunk in chunks if chunk.get("type") == "text")
 
 
-def _accumulate_streaming_response(
-    span: Any, llm_request_type: LLMRequestTypeValues, response: Any, token: Any = None
-) -> Generator[Any, None, None]:
-    accumulated_response = ChatCompletionResponse(
-        id="",
-        object="",
-        created=0,
-        model="",
-        choices=[],
-        usage=UsageInfo(prompt_tokens=0, total_tokens=0, completion_tokens=0),
-    )
-    # Streamed tool calls per choice, merged as they arrive (see merge_tool_call_deltas).
-    tool_calls: Dict[int, Dict[str, Any]] = {}
+class _MistralStream(BaseLLMStream):
+    """Event handling for Mistral chat streams."""
 
-    try:
-        for res in response:
-            yield res
+    _chunk_event = None
 
-            data = None
-            if hasattr(res, "data"):
-                data = res.data
+    def __init__(self, span: Span, response: Any) -> None:
+        super().__init__(span, response)
+        self._self_reply = SimpleNamespace(id="", model="", choices=[], usage=None)
+        # Streamed tool calls per choice, merged as they arrive (see merge_tool_call_deltas).
+        self._self_tool_calls: Dict[int, Dict[str, Any]] = {}
 
-            if data is not None and hasattr(data, "model") and data.model:
-                accumulated_response.model = data.model
-            if data is not None and hasattr(data, "usage") and data.usage:
-                accumulated_response.usage = data.usage
-            # ID is the same for all chunks, so it's safe to overwrite it every time
-            if data is not None and hasattr(data, "id") and data.id:
-                accumulated_response.id = data.id
+    def _process_chunk(self, chunk: Any) -> None:
+        data = getattr(chunk, "data", None)
+        reply = self._self_reply
+        for name in ("id", "model", "usage"):
+            if value := getattr(data, name, None):
+                setattr(reply, name, value)
 
-            choices = getattr(data, "choices", [])
-            for idx, choice in enumerate(choices):
-                if len(accumulated_response.choices) <= idx:
-                    accumulated_response.choices.append(
-                        ChatCompletionChoice(
-                            index=idx,
-                            message=AssistantMessage(role="assistant", content=""),
-                            finish_reason=choice.finish_reason,
-                        )
-                    )
+        for idx, choice in enumerate(getattr(data, "choices", None) or []):
+            if len(reply.choices) <= idx:
+                message = SimpleNamespace(role="assistant", content="", tool_calls=None)
+                reply.choices.append(SimpleNamespace(message=message, finish_reason=None))
+            self._accumulate_mistral_choice(idx, choice)
 
-                if hasattr(choice, "finish_reason"):
-                    accumulated_response.choices[idx].finish_reason = choice.finish_reason
+    def _accumulate_mistral_choice(self, idx: int, choice: Any) -> None:
+        collected = self._self_reply.choices[idx]
+        if finish_reason := getattr(choice, "finish_reason", None):
+            collected.finish_reason = finish_reason
+            self._self_reply_complete = True
+        delta = getattr(choice, "delta", None)
+        if role := getattr(delta, "role", None):
+            collected.message.role = role
+        if text := _delta_text(getattr(delta, "content", None) or ""):
+            self._record_first_token()
+            collected.message.content += text
+        if tool_calls := getattr(delta, "tool_calls", None):
+            merge_tool_call_deltas(self._self_tool_calls.setdefault(idx, {}), tool_calls)
 
-                # Handle delta content
-                delta = getattr(choice, "delta", None)
-                if delta:
-                    if hasattr(delta, "content") and delta.content:
-                        accumulated_response.choices[idx].message.content += _delta_text(delta.content)
-                    if hasattr(delta, "role") and delta.role:
-                        accumulated_response.choices[idx].message.role = delta.role
-                    if delta_tool_calls := getattr(delta, "tool_calls", None):
-                        merge_tool_call_deltas(tool_calls.setdefault(idx, {}), delta_tool_calls)
+    def _apply_response_attributes(self) -> None:
+        for idx, message in self._self_tool_calls.items():
+            self._self_reply.choices[idx].message.tool_calls = ordered_tool_calls(message["tool_calls"])
+        _set_response_attributes(self._self_span, LLMRequestTypeValues.CHAT, self._self_reply)
 
-        for idx, message in tool_calls.items():
-            accumulated_response.choices[idx].message.tool_calls = ordered_tool_calls(message["tool_calls"])
-        _set_response_attributes(span, llm_request_type, accumulated_response)
-        span.set_status(Status(StatusCode.OK))
-    finally:
-        span.end()
-        if token is not None:
-            context_api.detach(token)
+    def _output_text(self) -> str:
+        return "".join(choice.message.content for choice in self._self_reply.choices)
 
 
-async def _aaccumulate_streaming_response(
-    span: Any, llm_request_type: LLMRequestTypeValues, response: Any, token: Any = None
-) -> AsyncGenerator[Any, None]:
-    accumulated_response = ChatCompletionResponse(
-        id="",
-        object="",
-        created=0,
-        model="",
-        choices=[],
-        usage=UsageInfo(prompt_tokens=0, total_tokens=0, completion_tokens=0),
-    )
-    # Streamed tool calls per choice, merged as they arrive (see merge_tool_call_deltas).
-    tool_calls: Dict[int, Dict[str, Any]] = {}
+class StreamingWrapper(_MistralStream, LLMStream):
+    """Wrapper for a sync chat stream."""
 
-    try:
-        async for res in response:
-            yield res
 
-            data = None
-            if hasattr(res, "data"):
-                data = res.data
-
-            if data is not None and hasattr(data, "model") and data.model:
-                accumulated_response.model = data.model
-            if data is not None and hasattr(data, "usage") and data.usage:
-                accumulated_response.usage = data.usage
-            # Id is the same for all chunks, so it's safe to overwrite it every time
-            if data is not None and hasattr(data, "id") and data.id:
-                accumulated_response.id = data.id
-
-            choices = getattr(data, "choices", [])
-            for idx, choice in enumerate(choices):
-                if len(accumulated_response.choices) <= idx:
-                    accumulated_response.choices.append(
-                        ChatCompletionChoice(
-                            index=idx,
-                            message=AssistantMessage(role="assistant", content=""),
-                            finish_reason=choice.finish_reason,
-                        )
-                    )
-
-                if hasattr(choice, "finish_reason"):
-                    accumulated_response.choices[idx].finish_reason = choice.finish_reason
-
-                # Handle delta content
-                delta = getattr(choice, "delta", None)
-                if delta:
-                    if hasattr(delta, "content") and delta.content:
-                        accumulated_response.choices[idx].message.content += _delta_text(delta.content)
-                    if hasattr(delta, "role") and delta.role:
-                        accumulated_response.choices[idx].message.role = delta.role
-                    if delta_tool_calls := getattr(delta, "tool_calls", None):
-                        merge_tool_call_deltas(tool_calls.setdefault(idx, {}), delta_tool_calls)
-
-        for idx, message in tool_calls.items():
-            accumulated_response.choices[idx].message.tool_calls = ordered_tool_calls(message["tool_calls"])
-        _set_response_attributes(span, llm_request_type, accumulated_response)
-        span.set_status(Status(StatusCode.OK))
-    finally:
-        span.end()
-        if token is not None:
-            context_api.detach(token)
+class AsyncStreamingWrapper(_MistralStream, AsyncLLMStream):
+    """Wrapper for an async chat stream."""
 
 
 def _with_tracer_wrapper(func: Callable[..., Any]) -> Callable[..., Any]:
@@ -375,6 +330,10 @@ def _llm_request_type_by_method(method_name: Optional[str]) -> LLMRequestTypeVal
         return LLMRequestTypeValues.UNKNOWN
 
 
+def _span_attributes(llm_request_type: LLMRequestTypeValues) -> Dict[str, str]:
+    return {SpanAttributes.LLM_SYSTEM: "MistralAI", SpanAttributes.LLM_REQUEST_TYPE: llm_request_type.value}
+
+
 @_with_tracer_wrapper
 def _wrap(
     tracer: Any,
@@ -390,61 +349,20 @@ def _wrap(
     ):
         return wrapped(*args, **kwargs)
 
-    name = to_wrap.get("span_name")
+    name = to_wrap["span_name"]
     llm_request_type = _llm_request_type_by_method(to_wrap.get("method"))
+    attributes = _span_attributes(llm_request_type)
+    call = partial(wrapped, *args, **kwargs)
 
-    if to_wrap.get("streaming"):
-        span = tracer.start_span(
-            name,
-            kind=SpanKind.CLIENT,
-            attributes={
-                SpanAttributes.LLM_SYSTEM: "MistralAI",
-                SpanAttributes.LLM_REQUEST_TYPE: llm_request_type.value,
-            },
-        )
+    def record_request(span: Span) -> None:
+        _set_input_attributes(span, llm_request_type, to_wrap, kwargs)
 
-        ctx = set_span_in_context(span)
-        token = context_api.attach(ctx)
+    def record_response(span: Span, response: Any) -> None:
+        _set_response_attributes(span, llm_request_type, response)
 
-        try:
-            if span.is_recording():
-                _set_input_attributes(span, llm_request_type, to_wrap, kwargs)
-
-            response = wrapped(*args, **kwargs)
-
-            if response:
-                return _accumulate_streaming_response(span, llm_request_type, response, token)
-            else:
-                span.set_status(Status(StatusCode.ERROR))
-                span.end()
-                context_api.detach(token)
-
-            return response
-        except Exception:
-            span.set_status(Status(StatusCode.ERROR))
-            span.end()
-            context_api.detach(token)
-            raise
-    else:
-        with tracer.start_as_current_span(
-            name,
-            kind=SpanKind.CLIENT,
-            attributes={
-                SpanAttributes.LLM_SYSTEM: "MistralAI",
-                SpanAttributes.LLM_REQUEST_TYPE: llm_request_type.value,
-            },
-        ) as span:
-            if span.is_recording():
-                _set_input_attributes(span, llm_request_type, to_wrap, kwargs)
-
-            response = wrapped(*args, **kwargs)
-
-            if response:
-                if span.is_recording():
-                    _set_response_attributes(span, llm_request_type, response)
-                    span.set_status(Status(StatusCode.OK))
-
-            return response
+    if not to_wrap.get("streaming"):
+        return trace_call(tracer, name, attributes, call, record_request, record_response)
+    return trace_stream(tracer, name, attributes, call, record_request, record_response, StreamingWrapper)
 
 
 @_with_tracer_wrapper
@@ -456,67 +374,26 @@ async def _awrap(
     args: Tuple[Any, ...],
     kwargs: Dict[str, Any],
 ) -> Any:
-    """Instruments and calls every function defined in TO_WRAP."""
+    """Instruments and calls every async function defined in TO_WRAP."""
     if context_api.get_value(_SUPPRESS_INSTRUMENTATION_KEY) or context_api.get_value(
         SUPPRESS_LANGUAGE_MODEL_INSTRUMENTATION_KEY
     ):
         return await wrapped(*args, **kwargs)
 
-    name = to_wrap.get("span_name")
+    name = to_wrap["span_name"]
     llm_request_type = _llm_request_type_by_method(to_wrap.get("method"))
+    attributes = _span_attributes(llm_request_type)
+    call = partial(wrapped, *args, **kwargs)
 
-    if to_wrap.get("streaming"):
-        span = tracer.start_span(
-            name,
-            kind=SpanKind.CLIENT,
-            attributes={
-                SpanAttributes.LLM_SYSTEM: "MistralAI",
-                SpanAttributes.LLM_REQUEST_TYPE: llm_request_type.value,
-            },
-        )
+    def record_request(span: Span) -> None:
+        _set_input_attributes(span, llm_request_type, to_wrap, kwargs)
 
-        ctx = set_span_in_context(span)
-        token = context_api.attach(ctx)
+    def record_response(span: Span, response: Any) -> None:
+        _set_response_attributes(span, llm_request_type, response)
 
-        try:
-            if span.is_recording():
-                _set_input_attributes(span, llm_request_type, to_wrap, kwargs)
-
-            response = await wrapped(*args, **kwargs)
-
-            if response:
-                return _aaccumulate_streaming_response(span, llm_request_type, response, token)
-            else:
-                span.set_status(Status(StatusCode.ERROR))
-                span.end()
-                context_api.detach(token)
-
-            return response
-        except Exception:
-            span.set_status(Status(StatusCode.ERROR))
-            span.end()
-            context_api.detach(token)
-            raise
-    else:
-        with tracer.start_as_current_span(
-            name,
-            kind=SpanKind.CLIENT,
-            attributes={
-                SpanAttributes.LLM_SYSTEM: "MistralAI",
-                SpanAttributes.LLM_REQUEST_TYPE: llm_request_type.value,
-            },
-        ) as span:
-            if span.is_recording():
-                _set_input_attributes(span, llm_request_type, to_wrap, kwargs)
-
-            response = await wrapped(*args, **kwargs)
-
-            if response:
-                if span.is_recording():
-                    _set_response_attributes(span, llm_request_type, response)
-                    span.set_status(Status(StatusCode.OK))
-
-            return response
+    if not to_wrap.get("streaming"):
+        return await atrace_call(tracer, name, attributes, call, record_request, record_response)
+    return await atrace_stream(tracer, name, attributes, call, record_request, record_response, AsyncStreamingWrapper)
 
 
 class MistralAiInstrumentor(BaseInstrumentor):  # type: ignore[misc]
@@ -532,8 +409,9 @@ class MistralAiInstrumentor(BaseInstrumentor):  # type: ignore[misc]
     def _instrument(self, **kwargs: Any) -> None:
         tracer_provider = kwargs.get("tracer_provider")
         tracer = get_tracer(_TRACER_NAME, __version__, tracer_provider)
+        package = _client_package()
         for wrapped_method in WRAPPED_METHODS:
-            module_name = wrapped_method.get("module")
+            module_name = f"{package}.{wrapped_method['module']}"
             object_name = wrapped_method.get("object")
             method_name = wrapped_method.get("method")
             is_async = wrapped_method.get("is_async")
@@ -547,8 +425,9 @@ class MistralAiInstrumentor(BaseInstrumentor):  # type: ignore[misc]
             )
 
     def _uninstrument(self, **kwargs: Any) -> None:
+        package = _client_package()
         for wrapped_method in WRAPPED_METHODS:
-            module_name = wrapped_method.get("module")
+            module_name = f"{package}.{wrapped_method['module']}"
             object_name = wrapped_method.get("object")
             method_name = wrapped_method.get("method")
 

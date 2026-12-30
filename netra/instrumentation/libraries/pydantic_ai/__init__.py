@@ -1,8 +1,9 @@
-from typing import Collection
+from importlib import import_module
+from typing import Any, Callable, Collection, Tuple
 
 from opentelemetry.instrumentation.instrumentor import BaseInstrumentor
 from opentelemetry.instrumentation.utils import unwrap
-from opentelemetry.trace import get_tracer
+from opentelemetry.trace import Tracer, get_tracer
 from wrapt import wrap_function_wrapper
 
 from netra.instrumentation.libraries.pydantic_ai.version import __version__
@@ -11,6 +12,10 @@ from netra.instrumentation.libraries.pydantic_ai.wrappers import (
     agent_run_stream_wrapper,
     agent_run_sync_wrapper,
     agent_run_wrapper,
+    model_request_prepare_wrapper,
+    model_request_run_wrapper,
+    model_request_stream_wrapper,
+    streamed_response_iter_wrapper,
     tool_function_wrapper,
 )
 from netra.netra_logger import get_logger
@@ -24,6 +29,43 @@ _instruments = ("pydantic-ai >= 0.0.1",)
 # backend queries key off it -- so it is pinned here rather than derived from
 # ``__name__``, which would silently change the moment this file moves.
 _TRACER_NAME = "netra.instrumentation.pydantic_ai"
+
+
+# (module, class, method, wrapper factory). Not every release has all of them.
+_WRAPPED_METHODS: Tuple[Tuple[str, str, str, Callable[[Tracer], Callable[..., Any]]], ...] = (
+    ("pydantic_ai.agent", "Agent", "run", agent_run_wrapper),
+    ("pydantic_ai.agent", "Agent", "run_sync", agent_run_sync_wrapper),
+    ("pydantic_ai.agent", "Agent", "iter", agent_iter_wrapper),
+    ("pydantic_ai.agent", "Agent", "run_stream", agent_run_stream_wrapper),
+    ("pydantic_ai.agent", "AgentRun", "run", agent_run_wrapper),
+    ("pydantic_ai.agent", "AgentRun", "run_sync", agent_run_sync_wrapper),
+    ("pydantic_ai._agent_graph", "ModelRequestNode", "_prepare_request", model_request_prepare_wrapper),
+    ("pydantic_ai._agent_graph", "ModelRequestNode", "run", model_request_run_wrapper),
+    ("pydantic_ai._agent_graph", "ModelRequestNode", "stream", model_request_stream_wrapper),
+    ("pydantic_ai.models", "StreamedResponse", "__aiter__", streamed_response_iter_wrapper),
+    ("pydantic_ai.tools", "Tool", "__call__", tool_function_wrapper),
+    ("pydantic_ai.tools", "FunctionTool", "__call__", tool_function_wrapper),
+    ("pydantic_ai.models.base", "Model", "request", agent_run_wrapper),
+    ("pydantic_ai.models.base", "Model", "request_stream", agent_run_stream_wrapper),
+)
+
+
+def instrument_methods(tracer: Tracer) -> None:
+    """Wrap the methods of the installed release. Shared with the ``pydantic_ai_slim`` instrumentation."""
+    for module, class_name, method, wrapper_factory in _WRAPPED_METHODS:
+        try:
+            wrap_function_wrapper(module, f"{class_name}.{method}", wrapper_factory(tracer))
+        except (AttributeError, ImportError):
+            logger.debug("%s.%s is not available in this pydantic-ai version", class_name, method)
+
+
+def uninstrument_methods() -> None:
+    """Remove the wrappers that :func:`instrument_methods` added."""
+    for module, class_name, method, _ in _WRAPPED_METHODS:
+        try:
+            unwrap(getattr(import_module(module), class_name), method)
+        except (AttributeError, ImportError):
+            logger.debug("%s.%s is not available in this pydantic-ai version", class_name, method)
 
 
 class NetraPydanticAIInstrumentor(BaseInstrumentor):  # type: ignore[misc]
@@ -42,160 +84,11 @@ class NetraPydanticAIInstrumentor(BaseInstrumentor):  # type: ignore[misc]
         """Instrument Pydantic AI Agent methods and tool functions"""
         tracer_provider = kwargs.get("tracer_provider")
         tracer = get_tracer(_TRACER_NAME, __version__, tracer_provider)
-
-        # Instrument Agent.run method
-        try:
-            wrap_function_wrapper(
-                "pydantic_ai.agent",
-                "Agent.run",
-                agent_run_wrapper(tracer),
-            )
-        except (AttributeError, ModuleNotFoundError):
-            logger.debug("Agent.run method not available in this pydantic-ai version")
-
-        # Instrument Agent.run_sync method
-        try:
-            wrap_function_wrapper(
-                "pydantic_ai.agent",
-                "Agent.run_sync",
-                agent_run_sync_wrapper(tracer),
-            )
-        except (AttributeError, ModuleNotFoundError):
-            logger.debug("Agent.run_sync method not available in this pydantic-ai version")
-
-        # Instrument Agent.iter method
-        try:
-            wrap_function_wrapper(
-                "pydantic_ai.agent",
-                "Agent.iter",
-                agent_iter_wrapper(tracer),
-            )
-        except (AttributeError, ModuleNotFoundError):
-            logger.debug("Agent.iter method not available in this pydantic-ai version")
-
-        # Instrument Agent.run_stream method (if available)
-        try:
-            wrap_function_wrapper(
-                "pydantic_ai.agent",
-                "Agent.run_stream",
-                agent_run_stream_wrapper(tracer),
-            )
-        except (AttributeError, ModuleNotFoundError):
-            logger.debug("Agent.run_stream method not available in this pydantic-ai version")
-
-        # Instrument AgentRun methods
-        try:
-            wrap_function_wrapper(
-                "pydantic_ai.agent",
-                "AgentRun.run",
-                agent_run_wrapper(tracer),
-            )
-        except (AttributeError, ModuleNotFoundError):
-            logger.debug("AgentRun.run method not available in this pydantic-ai version")
-
-        try:
-            wrap_function_wrapper(
-                "pydantic_ai.agent",
-                "AgentRun.run_sync",
-                agent_run_sync_wrapper(tracer),
-            )
-        except (AttributeError, ModuleNotFoundError):
-            logger.debug("AgentRun.run_sync method not available in this pydantic-ai version")
-
-        # Instrument tool execution (if tools module exists)
-        try:
-            wrap_function_wrapper(
-                "pydantic_ai.tools",
-                "Tool.__call__",
-                tool_function_wrapper(tracer),
-            )
-        except (AttributeError, ModuleNotFoundError):
-            logger.debug("Tool.__call__ method not available in this pydantic-ai version")
-
-        # Instrument function tools (if function_tools module exists)
-        try:
-            wrap_function_wrapper(
-                "pydantic_ai.tools",
-                "FunctionTool.__call__",
-                tool_function_wrapper(tracer),
-            )
-        except (AttributeError, ModuleNotFoundError):
-            logger.debug("FunctionTool.__call__ method not available in this pydantic-ai version")
-
-        # Instrument model calls (if models module exists)
-        try:
-            wrap_function_wrapper(
-                "pydantic_ai.models.base",
-                "Model.request",
-                agent_run_wrapper(tracer),
-            )
-        except (AttributeError, ModuleNotFoundError):
-            logger.debug("Model.request method not available in this pydantic-ai version")
-
-        try:
-            wrap_function_wrapper(
-                "pydantic_ai.models.base",
-                "Model.request_stream",
-                agent_run_stream_wrapper(tracer),
-            )
-        except (AttributeError, ModuleNotFoundError):
-            logger.debug("Model.request_stream method not available in this pydantic-ai version")
+        instrument_methods(tracer)
 
     def _uninstrument(self, **kwargs):  # type: ignore[no-untyped-def]
         """Uninstrument Pydantic AI Agent methods and tool functions"""
-        # Uninstrument Agent methods
-        try:
-            unwrap("pydantic_ai.agent", "Agent.run")
-        except (AttributeError, ModuleNotFoundError):
-            pass
-
-        try:
-            unwrap("pydantic_ai.agent", "Agent.run_sync")
-        except (AttributeError, ModuleNotFoundError):
-            pass
-
-        try:
-            unwrap("pydantic_ai.agent", "Agent.iter")
-        except (AttributeError, ModuleNotFoundError):
-            pass
-
-        try:
-            unwrap("pydantic_ai.agent", "Agent.run_stream")
-        except (AttributeError, ModuleNotFoundError):
-            pass
-
-        # Uninstrument AgentRun methods
-        try:
-            unwrap("pydantic_ai.agent", "AgentRun.run")
-        except (AttributeError, ModuleNotFoundError):
-            pass
-
-        try:
-            unwrap("pydantic_ai.agent", "AgentRun.run_sync")
-        except (AttributeError, ModuleNotFoundError):
-            pass
-
-        # Uninstrument tool methods
-        try:
-            unwrap("pydantic_ai.tools", "Tool.__call__")
-        except (AttributeError, ModuleNotFoundError):
-            pass
-
-        try:
-            unwrap("pydantic_ai.tools", "FunctionTool.__call__")
-        except (AttributeError, ModuleNotFoundError):
-            pass
-
-        # Uninstrument model methods
-        try:
-            unwrap("pydantic_ai.models.base", "Model.request")
-        except (AttributeError, ModuleNotFoundError):
-            pass
-
-        try:
-            unwrap("pydantic_ai.models.base", "Model.request_stream")
-        except (AttributeError, ModuleNotFoundError):
-            pass
+        uninstrument_methods()
 
 
 def should_suppress_instrumentation() -> bool:

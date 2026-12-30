@@ -1,9 +1,8 @@
 import time
-from typing import Any, AsyncIterator, Callable, Dict, Iterator, Tuple
+from functools import partial
+from typing import Any, Callable, Dict, Mapping, Tuple
 
-from opentelemetry import context as context_api
-from opentelemetry.trace import Span, SpanKind, Tracer, set_span_in_context
-from opentelemetry.trace.status import Status, StatusCode
+from opentelemetry.trace import Span, Tracer
 
 from netra.instrumentation.libraries.google_genai.utils import (
     set_decision_request_attributes,
@@ -12,79 +11,161 @@ from netra.instrumentation.libraries.google_genai.utils import (
     set_response_attributes,
     should_suppress_instrumentation,
 )
+from netra.instrumentation.llm_common import (
+    LLM_RESPONSE_DURATION,
+    RELATIVE_TIME_TO_FIRST_TOKEN,
+    TIME_TO_FIRST_TOKEN,
+    AsyncLLMStream,
+    BaseLLMStream,
+    LLMStream,
+    atrace_call,
+    atrace_stream,
+    trace_call,
+    trace_stream,
+)
 from netra.instrumentation.span_utils import record_span_timing
-from netra.netra_logger import get_logger
-
-logger = get_logger(__name__)
-
 
 CONTENT_SPAN_NAME = "genai.generate_content"
 CONTENT_STREAM_SPAN_NAME = "genai.generate_content_stream"
 IMAGES_SPAN_NAME = "genai.generate_images"
 VIDEOS_SPAN_NAME = "genai.generate_videos"
 DECISION_SPAN_NAME = "genai.decision"
-TIME_TO_FIRST_TOKEN = "gen_ai.performance.time_to_first_token"
-RELATIVE_TIME_TO_FIRST_TOKEN = "gen_ai.performance.relative_time_to_first_token"
-LLM_RESPONSE_DURATION = "llm.response.duration"
 GEN_AI_RESPONSE_DURATION = "gen_ai.response.duration"
 
+_CONTENT_ATTRIBUTES = {"gen_ai.system": "Gemini", "llm.request.type": "completion"}
+_DECISION_ATTRIBUTES = {"gen_ai.system": "Gemini", "llm.request.type": "decision"}
+_IMAGE_ATTRIBUTES = {"gen_ai.system": "Gemini", "gen_ai.type": "image"}
+_VIDEO_ATTRIBUTES = {"gen_ai.system": "Gemini", "gen_ai.type": "video"}
 
-def content_wrapper(tracer: Tracer) -> Callable[..., Any]:
+
+# ``CONTINUATION`` asks the caller to request the rest of the reply.
+_NON_FINAL_FINISH_REASONS = ("CONTINUATION", "FINISH_REASON_UNSPECIFIED")
+
+
+def _is_finished(candidate: Any) -> bool:
+    """Return whether the reply is complete: Gemini leaves the finish reason empty until then."""
+    reason = getattr(candidate, "finish_reason", None)
+    return bool(reason) and getattr(reason, "value", reason) not in _NON_FINAL_FINISH_REASONS
+
+
+class _GeminiStream(BaseLLMStream):
+    """Chunk handling for Gemini content streams."""
+
+    def __init__(self, span: Span, response: Any) -> None:
+        super().__init__(span, response)
+        self._self_buffer: Dict[str, Any] = {"chunk": None, "content": "", "function_calls": []}
+
+    def _process_chunk(self, chunk: Any) -> None:
+        self._self_buffer["chunk"] = chunk
+        if any(_is_finished(candidate) for candidate in getattr(chunk, "candidates", None) or []):
+            self._self_reply_complete = True
+        text = getattr(chunk, "text", None)
+        if isinstance(text, str) and text:
+            self._record_first_token()
+            self._self_buffer["content"] += text
+        # Gemini streams each function call whole, in one chunk.
+        if isinstance(function_calls := getattr(chunk, "function_calls", None), list):
+            self._self_buffer["function_calls"].extend(function_calls)
+
+    def _apply_response_attributes(self) -> None:
+        set_response_attributes(self._self_span, self._self_buffer)
+
+    def _output_text(self) -> str:
+        return str(self._self_buffer["content"])
+
+
+class StreamingWrapper(_GeminiStream, LLMStream):
+    """Wrapper for a sync content stream."""
+
+
+class AsyncStreamingWrapper(_GeminiStream, AsyncLLMStream):
+    """Wrapper for an async content stream."""
+
+
+def _record_timings(span: Span) -> None:
+    end_time = time.time()
+    record_span_timing(span, LLM_RESPONSE_DURATION, end_time)
+    record_span_timing(span, TIME_TO_FIRST_TOKEN, end_time, record_event_timestamp=True)
+    record_span_timing(span, RELATIVE_TIME_TO_FIRST_TOKEN, end_time, use_root_span=True)
+
+
+def _record_content(span: Span, response: Any) -> None:
+    _record_timings(span)
+    set_response_attributes(span, response)
+
+
+def _record_decision(span: Span, response: Any) -> None:
+    _record_timings(span)
+    set_decision_response_attributes(span, response)
+
+
+def _record_media(span: Span, response: Any) -> None:
+    record_span_timing(span, GEN_AI_RESPONSE_DURATION)
+    set_response_attributes(span, response)
+
+
+def _record_decision_request(span: Span, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> None:
+    set_decision_request_attributes(span, kwargs)
+
+
+def _record_request(span: Span, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> None:
+    set_request_attributes(span, args, kwargs)
+
+
+def _call_wrapper(
+    tracer: Tracer,
+    span_name: str,
+    attributes: Mapping[str, Any],
+    record_response: Callable[[Span, Any], None],
+    record_request: Callable[[Span, Tuple[Any, ...], Dict[str, Any]], None] = _record_request,
+) -> Callable[..., Any]:
+    """Return a wrapper that runs a sync method inside one span."""
+
     def wrapper(wrapped: Callable[..., Any], instance: Any, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> Any:
         if should_suppress_instrumentation():
             return wrapped(*args, **kwargs)
-
-        with tracer.start_as_current_span(
-            CONTENT_SPAN_NAME,
-            kind=SpanKind.CLIENT,
-            attributes={"gen_ai.system": "Gemini", "llm.request.type": "completion"},
-        ) as span:
-            try:
-                set_request_attributes(span, args, kwargs)
-                response = wrapped(*args, **kwargs)
-                end_time = time.time()
-                set_response_attributes(span, response)
-                record_span_timing(span, LLM_RESPONSE_DURATION, end_time)
-                record_span_timing(span, TIME_TO_FIRST_TOKEN, end_time, record_event_timestamp=True)
-                record_span_timing(span, RELATIVE_TIME_TO_FIRST_TOKEN, end_time, use_root_span=True)
-                span.set_status(Status(StatusCode.OK))
-                return response
-            except Exception as e:
-                logger.error("netra.instrumentation.libraries.google_genai: %s", e)
-                span.set_status(Status(StatusCode.ERROR, str(e)))
-                span.record_exception(e)
-                raise
+        return trace_call(
+            tracer,
+            span_name,
+            attributes,
+            partial(wrapped, *args, **kwargs),
+            lambda span: record_request(span, args, kwargs),
+            record_response,
+        )
 
     return wrapper
 
 
-def acontent_wrapper(tracer: Tracer) -> Callable[..., Any]:
+def _acall_wrapper(
+    tracer: Tracer,
+    span_name: str,
+    attributes: Mapping[str, Any],
+    record_response: Callable[[Span, Any], None],
+    record_request: Callable[[Span, Tuple[Any, ...], Dict[str, Any]], None] = _record_request,
+) -> Callable[..., Any]:
+    """Return a wrapper that runs an async method inside one span."""
+
     async def wrapper(wrapped: Callable[..., Any], instance: Any, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> Any:
         if should_suppress_instrumentation():
             return await wrapped(*args, **kwargs)
-
-        with tracer.start_as_current_span(
-            CONTENT_SPAN_NAME,
-            kind=SpanKind.CLIENT,
-            attributes={"gen_ai.system": "Gemini", "llm.request.type": "completion"},
-        ) as span:
-            try:
-                set_request_attributes(span, args, kwargs)
-                response = await wrapped(*args, **kwargs)
-                end_time = time.time()
-                set_response_attributes(span, response)
-                record_span_timing(span, LLM_RESPONSE_DURATION, end_time)
-                record_span_timing(span, TIME_TO_FIRST_TOKEN, end_time, record_event_timestamp=True)
-                record_span_timing(span, RELATIVE_TIME_TO_FIRST_TOKEN, end_time, use_root_span=True)
-                span.set_status(Status(StatusCode.OK))
-                return response
-            except Exception as e:
-                logger.error("netra.instrumentation.libraries.google_genai: %s", e)
-                span.set_status(Status(StatusCode.ERROR, str(e)))
-                span.record_exception(e)
-                raise
+        return await atrace_call(
+            tracer,
+            span_name,
+            attributes,
+            partial(wrapped, *args, **kwargs),
+            lambda span: record_request(span, args, kwargs),
+            record_response,
+        )
 
     return wrapper
+
+
+def content_wrapper(tracer: Tracer) -> Callable[..., Any]:
+    return _call_wrapper(tracer, CONTENT_SPAN_NAME, _CONTENT_ATTRIBUTES, _record_content)
+
+
+def acontent_wrapper(tracer: Tracer) -> Callable[..., Any]:
+    return _acall_wrapper(tracer, CONTENT_SPAN_NAME, _CONTENT_ATTRIBUTES, _record_content)
 
 
 def decisions_wrapper(tracer: Tracer) -> Callable[..., Any]:
@@ -92,89 +173,43 @@ def decisions_wrapper(tracer: Tracer) -> Callable[..., Any]:
 
     The Decisions API has no streaming mode, so the whole call is one span.
     """
-
-    def wrapper(wrapped: Callable[..., Any], instance: Any, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> Any:
-        if should_suppress_instrumentation():
-            return wrapped(*args, **kwargs)
-
-        with tracer.start_as_current_span(
-            DECISION_SPAN_NAME,
-            kind=SpanKind.CLIENT,
-            attributes={"gen_ai.system": "Gemini", "llm.request.type": "decision"},
-        ) as span:
-            try:
-                set_decision_request_attributes(span, kwargs)
-                response = wrapped(*args, **kwargs)
-                end_time = time.time()
-                set_decision_response_attributes(span, response)
-                record_span_timing(span, LLM_RESPONSE_DURATION, end_time)
-                record_span_timing(span, TIME_TO_FIRST_TOKEN, end_time, record_event_timestamp=True)
-                record_span_timing(span, RELATIVE_TIME_TO_FIRST_TOKEN, end_time, use_root_span=True)
-                span.set_status(Status(StatusCode.OK))
-                return response
-            except Exception as e:
-                logger.error("netra.instrumentation.libraries.google_genai: %s", e)
-                span.set_status(Status(StatusCode.ERROR, str(e)))
-                span.record_exception(e)
-                raise
-
-    return wrapper
+    return _call_wrapper(tracer, DECISION_SPAN_NAME, _DECISION_ATTRIBUTES, _record_decision, _record_decision_request)
 
 
 def adecisions_wrapper(tracer: Tracer) -> Callable[..., Any]:
     """Async wrapper for ``decisions.create`` (Gemini Decisions API)."""
+    return _acall_wrapper(tracer, DECISION_SPAN_NAME, _DECISION_ATTRIBUTES, _record_decision, _record_decision_request)
 
-    async def wrapper(wrapped: Callable[..., Any], instance: Any, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> Any:
-        if should_suppress_instrumentation():
-            return await wrapped(*args, **kwargs)
 
-        with tracer.start_as_current_span(
-            DECISION_SPAN_NAME,
-            kind=SpanKind.CLIENT,
-            attributes={"gen_ai.system": "Gemini", "llm.request.type": "decision"},
-        ) as span:
-            try:
-                set_decision_request_attributes(span, kwargs)
-                response = await wrapped(*args, **kwargs)
-                end_time = time.time()
-                set_decision_response_attributes(span, response)
-                record_span_timing(span, LLM_RESPONSE_DURATION, end_time)
-                record_span_timing(span, TIME_TO_FIRST_TOKEN, end_time, record_event_timestamp=True)
-                record_span_timing(span, RELATIVE_TIME_TO_FIRST_TOKEN, end_time, use_root_span=True)
-                span.set_status(Status(StatusCode.OK))
-                return response
-            except Exception as e:
-                logger.error("netra.instrumentation.libraries.google_genai: %s", e)
-                span.set_status(Status(StatusCode.ERROR, str(e)))
-                span.record_exception(e)
-                raise
+def images_wrapper(tracer: Tracer) -> Callable[..., Any]:
+    return _call_wrapper(tracer, IMAGES_SPAN_NAME, _IMAGE_ATTRIBUTES, _record_media)
 
-    return wrapper
+
+def aimages_wrapper(tracer: Tracer) -> Callable[..., Any]:
+    return _acall_wrapper(tracer, IMAGES_SPAN_NAME, _IMAGE_ATTRIBUTES, _record_media)
+
+
+def videos_wrapper(tracer: Tracer) -> Callable[..., Any]:
+    return _call_wrapper(tracer, VIDEOS_SPAN_NAME, _VIDEO_ATTRIBUTES, _record_media)
+
+
+def avideos_wrapper(tracer: Tracer) -> Callable[..., Any]:
+    return _acall_wrapper(tracer, VIDEOS_SPAN_NAME, _VIDEO_ATTRIBUTES, _record_media)
 
 
 def content_stream_wrapper(tracer: Tracer) -> Callable[..., Any]:
     def wrapper(wrapped: Callable[..., Any], instance: Any, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> Any:
         if should_suppress_instrumentation():
             return wrapped(*args, **kwargs)
-
-        span = tracer.start_span(
+        return trace_stream(
+            tracer,
             CONTENT_STREAM_SPAN_NAME,
-            kind=SpanKind.CLIENT,
-            attributes={"gen_ai.system": "Gemini", "llm.request.type": "completion"},
+            _CONTENT_ATTRIBUTES,
+            partial(wrapped, *args, **kwargs),
+            lambda span: set_request_attributes(span, args, kwargs),
+            _record_content,
+            StreamingWrapper,
         )
-        try:
-            context = context_api.attach(set_span_in_context(span))
-            set_request_attributes(span, args, kwargs)
-            response = wrapped(*args, **kwargs)
-            return StreamingWrapper(span=span, response=response)
-        except Exception as e:
-            logger.error("netra.instrumentation.libraries.google_genai: %s", e)
-            span.set_status(Status(StatusCode.ERROR, str(e)))
-            span.record_exception(e)
-            span.end()
-            raise
-        finally:
-            context_api.detach(context)
 
     return wrapper
 
@@ -183,215 +218,14 @@ def acontent_stream_wrapper(tracer: Tracer) -> Callable[..., Any]:
     async def wrapper(wrapped: Callable[..., Any], instance: Any, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> Any:
         if should_suppress_instrumentation():
             return await wrapped(*args, **kwargs)
-
-        span = tracer.start_span(
+        return await atrace_stream(
+            tracer,
             CONTENT_STREAM_SPAN_NAME,
-            kind=SpanKind.CLIENT,
-            attributes={"gen_ai.system": "Gemini", "llm.request.type": "completion"},
+            _CONTENT_ATTRIBUTES,
+            partial(wrapped, *args, **kwargs),
+            lambda span: set_request_attributes(span, args, kwargs),
+            _record_content,
+            AsyncStreamingWrapper,
         )
-        try:
-            context = context_api.attach(set_span_in_context(span))
-            set_request_attributes(span, args, kwargs)
-            response = await wrapped(*args, **kwargs)
-            return AsyncStreamingWrapper(span=span, response=response)
-        except Exception as e:
-            logger.error("netra.instrumentation.libraries.google_genai: %s", e)
-            span.set_status(Status(StatusCode.ERROR, str(e)))
-            span.record_exception(e)
-            span.end()
-            raise
-        finally:
-            context_api.detach(context)
 
     return wrapper
-
-
-def images_wrapper(tracer: Tracer) -> Callable[..., Any]:
-    def wrapper(wrapped: Callable[..., Any], instance: Any, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> Any:
-        if should_suppress_instrumentation():
-            return wrapped(*args, **kwargs)
-
-        with tracer.start_as_current_span(
-            IMAGES_SPAN_NAME, kind=SpanKind.CLIENT, attributes={"gen_ai.system": "Gemini", "gen_ai.type": "image"}
-        ) as span:
-            try:
-                set_request_attributes(span, args, kwargs)
-                response = wrapped(*args, **kwargs)
-                record_span_timing(span, GEN_AI_RESPONSE_DURATION)
-                set_response_attributes(span, response)
-                span.set_status(Status(StatusCode.OK))
-                return response
-            except Exception as e:
-                logger.error("netra.instrumentation.libraries.google_genai: %s", e)
-                span.set_status(Status(StatusCode.ERROR, str(e)))
-                span.record_exception(e)
-                raise
-
-    return wrapper
-
-
-def aimages_wrapper(tracer: Tracer) -> Callable[..., Any]:
-    async def wrapper(wrapped: Callable[..., Any], instance: Any, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> Any:
-        if should_suppress_instrumentation():
-            return await wrapped(*args, **kwargs)
-
-        with tracer.start_as_current_span(
-            IMAGES_SPAN_NAME, kind=SpanKind.CLIENT, attributes={"gen_ai.system": "Gemini", "gen_ai.type": "image"}
-        ) as span:
-            try:
-                set_request_attributes(span, args, kwargs)
-                response = await wrapped(*args, **kwargs)
-                record_span_timing(span, GEN_AI_RESPONSE_DURATION)
-                set_response_attributes(span, response)
-                span.set_status(Status(StatusCode.OK))
-                return response
-            except Exception as e:
-                logger.error("netra.instrumentation.libraries.google_genai: %s", e)
-                span.set_status(Status(StatusCode.ERROR, str(e)))
-                span.record_exception(e)
-                raise
-
-    return wrapper
-
-
-def videos_wrapper(tracer: Tracer) -> Callable[..., Any]:
-    def wrapper(wrapped: Callable[..., Any], instance: Any, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> Any:
-        if should_suppress_instrumentation():
-            return wrapped(*args, **kwargs)
-
-        with tracer.start_as_current_span(
-            VIDEOS_SPAN_NAME, kind=SpanKind.CLIENT, attributes={"gen_ai.system": "Gemini", "gen_ai.type": "video"}
-        ) as span:
-            try:
-                set_request_attributes(span, args, kwargs)
-                response = wrapped(*args, **kwargs)
-                record_span_timing(span, GEN_AI_RESPONSE_DURATION)
-                set_response_attributes(span, response)
-                span.set_status(Status(StatusCode.OK))
-                return response
-            except Exception as e:
-                logger.error("netra.instrumentation.libraries.google_genai: %s", e)
-                span.set_status(Status(StatusCode.ERROR, str(e)))
-                span.record_exception(e)
-                raise
-
-    return wrapper
-
-
-def avideos_wrapper(tracer: Tracer) -> Callable[..., Any]:
-    async def wrapper(wrapped: Callable[..., Any], instance: Any, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> Any:
-        if should_suppress_instrumentation():
-            return await wrapped(*args, **kwargs)
-
-        with tracer.start_as_current_span(
-            VIDEOS_SPAN_NAME, kind=SpanKind.CLIENT, attributes={"gen_ai.system": "Gemini", "gen_ai.type": "video"}
-        ) as span:
-            try:
-                set_request_attributes(span, args, kwargs)
-                response = await wrapped(*args, **kwargs)
-                record_span_timing(span, GEN_AI_RESPONSE_DURATION)
-                set_response_attributes(span, response)
-                span.set_status(Status(StatusCode.OK))
-                return response
-            except Exception as e:
-                logger.error("netra.instrumentation.libraries.google_genai: %s", e)
-                span.set_status(Status(StatusCode.ERROR, str(e)))
-                span.record_exception(e)
-                raise
-
-    return wrapper
-
-
-class StreamingWrapper:
-    _netra_stream_wrapper = True
-
-    def __init__(self, span: Span, response: Iterator[Any]) -> None:
-        self._span = span
-        self._buffer: dict[Any, Any] = {"chunk": None, "content": ""}
-        self._chunk: Any = None
-        self._response = response
-        self._first_content_recorded: bool = False
-
-    def __iter__(self) -> Iterator[Any]:
-        return self
-
-    def __next__(self) -> Any:
-        try:
-            chunk = next(self._response)
-            self._process_chunk(chunk)
-            return chunk
-        except StopIteration:
-            self._finalize_span()
-            raise
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._response, name)
-
-    def _process_chunk(self, chunk: Any) -> None:
-        text = getattr(chunk, "text", None)
-        self._buffer["chunk"] = chunk
-        if isinstance(text, str):
-            if text and not self._first_content_recorded:
-                self._first_content_recorded = True
-                first_token_time = time.time()
-                record_span_timing(self._span, TIME_TO_FIRST_TOKEN, first_token_time, record_event_timestamp=True)
-                record_span_timing(self._span, RELATIVE_TIME_TO_FIRST_TOKEN, first_token_time, use_root_span=True)
-            self._buffer["content"] += text
-        # Gemini streams each function call whole, in one chunk.
-        if isinstance(function_calls := getattr(chunk, "function_calls", None), list):
-            self._buffer.setdefault("function_calls", []).extend(function_calls)
-        self._span.add_event("llm.content.completion.chunk")
-
-    def _finalize_span(self) -> None:
-        record_span_timing(self._span, LLM_RESPONSE_DURATION)
-        set_response_attributes(self._span, self._buffer)
-        self._netra_output = self._buffer.get("content", "") if isinstance(self._buffer, dict) else ""
-        self._span.set_status(Status(StatusCode.OK))
-        self._span.end()
-
-
-class AsyncStreamingWrapper:
-    _netra_stream_wrapper = True
-
-    def __init__(self, span: Span, response: AsyncIterator[Any]) -> None:
-        self._span = span
-        self._buffer: dict[Any, Any] = {"chunk": None, "content": ""}
-        self._response = response
-        self._first_content_recorded: bool = False
-
-    def __aiter__(self) -> AsyncIterator[Any]:
-        return self
-
-    async def __anext__(self) -> Any:
-        try:
-            chunk = await self._response.__anext__()
-            self._process_chunk(chunk)
-            return chunk
-        except StopAsyncIteration:
-            self._finalize_span()
-            raise
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._response, name)
-
-    def _process_chunk(self, chunk: Any) -> None:
-        text = getattr(chunk, "text", None)
-        self._buffer["chunk"] = chunk
-        if isinstance(text, str):
-            if text and not self._first_content_recorded:
-                self._first_content_recorded = True
-                first_token_time = time.time()
-                record_span_timing(self._span, TIME_TO_FIRST_TOKEN, first_token_time, record_event_timestamp=True)
-                record_span_timing(self._span, RELATIVE_TIME_TO_FIRST_TOKEN, first_token_time, use_root_span=True)
-            self._buffer["content"] += text
-        # Gemini streams each function call whole, in one chunk.
-        if isinstance(function_calls := getattr(chunk, "function_calls", None), list):
-            self._buffer.setdefault("function_calls", []).extend(function_calls)
-        self._span.add_event("llm.content.completion.chunk")
-
-    def _finalize_span(self) -> None:
-        record_span_timing(self._span, LLM_RESPONSE_DURATION)
-        set_response_attributes(self._span, self._buffer)
-        self._netra_output = self._buffer.get("content", "") if isinstance(self._buffer, dict) else ""
-        self._span.set_status(Status(StatusCode.OK))
-        self._span.end()

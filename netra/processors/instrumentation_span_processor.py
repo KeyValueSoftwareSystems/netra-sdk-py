@@ -15,6 +15,7 @@ from netra.instrumentation.http.headers import (
 )
 from netra.instrumentation.http.url import redact_query_secrets, redact_url_secrets
 from netra.instrumentation.instruments import InstrumentSet, instrumentation_name_for_scope
+from netra.instrumentation.reply_usage import ReplyUsage, reply_called_for
 from netra.netra_logger import get_logger
 from netra.processors.utils import replace_span_attributes
 
@@ -177,6 +178,10 @@ class InstrumentationSpanProcessor(SpanProcessor):  # type: ignore[misc]
             self._wrap_set_attribute(span)
             self._truncate_existing_attributes(span)
             self._set_instrumentation_name_attribute(span)
+            reply = reply_called_for()
+            # An excluded provider's usage is removed anyway, so the span of the reply keeps the tokens
+            if reply is not None and not self._is_cost_excluded(span):
+                self._keep_tokens_of_reply_once(span, reply)
         except Exception:
             logger.exception("Error in on_start processing")
 
@@ -241,11 +246,33 @@ class InstrumentationSpanProcessor(SpanProcessor):  # type: ignore[misc]
     def shutdown(self) -> None:
         """Shuts down the processor. No-op for this processor."""
 
+    def _keep_tokens_of_reply_once(self, span: Span, reply: ReplyUsage) -> None:
+        """Remove the usage of a provider call when it ends, if the span of the model's reply already has it.
+
+        This happens before ``on_end``, which gets a copy of the span.
+
+        Args:
+            span: The span of the provider call.
+            reply: The reply the call was made for.
+        """
+
+        def end(end_time: Optional[int] = None) -> None:
+            try:
+                reply_span = reply.claim_for_provider(span) if span.is_recording() else None
+                if reply_span is not None and not self._is_cost_excluded(reply_span):
+                    kept = {key: value for key, value in span.attributes.items() if not _is_usage_attribute(key)}
+                    replace_span_attributes(span, kept)
+            except Exception:
+                logger.debug("Failed to compare the usage of a provider call with its reply", exc_info=True)
+            type(span).end(span, end_time)
+
+        setattr(span, "end", end)
+
     def _is_cost_excluded(self, span: ReadableSpan) -> bool:
         """Return whether ``span`` comes from a cost-excluded instrumentation.
 
         Args:
-            span: The ended span.
+            span: The span, started or ended.
         """
         if not self._cost_excluded_instrument_names:
             return False

@@ -1,7 +1,9 @@
 import json
 import re
+import sys
 import time
 from collections.abc import Awaitable
+from functools import partial
 from typing import Any, Callable, Dict, List, Optional, Tuple, cast
 
 from opentelemetry import context as context_api
@@ -38,6 +40,21 @@ from netra.instrumentation.libraries.agno.utils import (
     should_suppress_instrumentation,
     update_active_span_with_system_prompt,
 )
+from netra.instrumentation.llm_common import (
+    LLM_RESPONSE_DURATION,
+    RELATIVE_TIME_TO_FIRST_TOKEN,
+    TIME_TO_FIRST_TOKEN,
+    AsyncLLMStream,
+    BaseLLMStream,
+    LLMStream,
+    ProviderCancelled,
+    ProviderError,
+    atrace_call,
+    record_failure,
+    record_safely,
+    trace_call,
+    trace_stream,
+)
 from netra.instrumentation.message_builder import (
     build_messages,
     merge_tool_call_deltas,
@@ -47,6 +64,7 @@ from netra.instrumentation.message_builder import (
 )
 from netra.instrumentation.span_utils import record_span_timing, should_send_prompts
 from netra.netra_logger import get_logger
+from netra.span_lifecycle import exception_message
 from netra.span_wrapper import SpanType
 
 logger = get_logger(__name__)
@@ -63,9 +81,13 @@ MEMORY_SEARCH_SPAN = "agno.memory.search"
 KNOWLEDGE_SEARCH_SPAN = "agno.knowledge.search"
 LLM_CALL_SPAN = "agno.llm.call"
 AGENTOS_RUN_SPAN = "agno.agentos.run"
-LLM_RESPONSE_DURATION = "llm.response.duration"
-TIME_TO_FIRST_TOKEN = "gen_ai.performance.time_to_first_token"
-RELATIVE_TIME_TO_FIRST_TOKEN = "gen_ai.performance.relative_time_to_first_token"
+
+# What the names of the events about a run itself start with. A team's stream can also carry the
+# events of its members' runs.
+_RUN_EVENT_PREFIXES = {"agent": "Run", "team": "TeamRun", "workflow": "Workflow"}
+
+# The context entry with a list, for the reasons of the current run's failure
+_RUN_ERRORS_KEY = context_api.create_key("netra-agno-run-errors")
 
 _AGENTOS_RUN_PATH_RE = re.compile(r"^/(agents|teams|workflows)/([^/]+)/runs$")
 _AGENTOS_ENTITY_TYPE_MAP = {"agents": "agent", "teams": "team", "workflows": "workflow"}
@@ -106,33 +128,6 @@ def _start_span(
         return None, None
 
 
-def _close_span(span: Span, ctx_token: Any, error: Optional[Exception] = None) -> None:
-    """Set final status, detach context, and end the span.
-
-    Args:
-        span: The span to close.
-        ctx_token: Context token from ``context_api.attach``; may be ``None``.
-        error: If provided, marks the span ERROR and records the exception.
-    """
-    try:
-        if error is not None:
-            span.set_status(Status(StatusCode.ERROR, str(error)))
-            span.record_exception(error)
-        else:
-            span.set_status(Status(StatusCode.OK))
-    except Exception as e:
-        logger.error("netra.instrumentation.libraries.agno: failed to set span status: %s", e)
-    try:
-        if ctx_token is not None:
-            context_api.detach(ctx_token)
-    except Exception as e:
-        logger.debug("netra.instrumentation.libraries.agno: failed to detach context: %s", e)
-    try:
-        span.end()
-    except Exception as e:
-        logger.error("netra.instrumentation.libraries.agno: failed to end span: %s", e)
-
-
 def _get_span_name(instance: Any, prefix: str, default: Optional[str] = None) -> str:
     """Build a dotted span name from the entity's ``name`` attribute.
 
@@ -160,85 +155,61 @@ def _set_common_span_attributes(span: Span, entity_type: str) -> None:
     span.set_attribute(NETRA_SPAN_TYPE, _ENTITY_SPAN_TYPE_MAP.get(entity_type, SpanType.SPAN))
 
 
-class _BaseStreamWrapper:
-    """Shared base for all span streaming wrappers."""
+def _run_error(reason: Any) -> ProviderError:
+    """Return the error for a failed run. ``reason`` may be a reply, so it is left out when content is off."""
+    return ProviderError(str(reason if reason and should_send_prompts() else "The run failed"))
 
-    _netra_stream_wrapper = True
 
-    def __init__(self, span: Span, response: Any, ctx_token: Any = None) -> None:
-        """Initialise the streaming wrapper.
+class _RunStream(BaseLLMStream):
+    """Event handling for agent, team and workflow streams.
 
-        Args:
-            span: The active OpenTelemetry span to close when streaming ends.
-            response: The underlying iterable or async-iterable from the wrapped call.
-            ctx_token: Context token from ``context_api.attach``; detached on finalization.
-        """
-        self._span = span
-        self._response = response
-        self._ctx_token = ctx_token
-        self._content_chunks: List[str] = []
-        self._last_response: Any = None
-        self._finalized = False
-        self._first_token_recorded = False
-        self._tool_calls: List[Any] = []
+    Agno reports how a run ended in the last event of its stream.
+    """
 
-    def _set_output_on_success(self) -> None:
-        """Override to write output attributes before the span closes."""
+    _duration_attribute = None
+    _chunk_event = None
 
-    def _finalize(self, error: Optional[Exception] = None) -> None:
-        """Close the span once, writing output attributes on success.
+    def __init__(self, span: Span, response: Any, entity_type: str = "agent") -> None:
+        super().__init__(span, response)
+        self._self_event_prefix = _RUN_EVENT_PREFIXES.get(entity_type, "Run")
+        self._self_content_chunks: List[str] = []
+        self._self_own_content_chunks: List[str] = []
+        self._self_last_event: Any = None
+        self._self_output_text = ""
 
-        Args:
-            error: If provided, marks the span ERROR and records the exception.
-        """
-        if self._finalized:
+    def _process_chunk(self, chunk: Any) -> None:
+        self._self_last_event = chunk
+        event_type = getattr(chunk, "event", None)
+        prefix = self._self_event_prefix
+        self._self_reply_complete = event_type in (f"{prefix}Completed", f"{prefix}Paused")
+        content = getattr(chunk, "content", None)
+        self._self_provider_error = None
+        if event_type == f"{prefix}Error":
+            self._self_provider_error = _run_error(content)
+        elif event_type == f"{prefix}Cancelled":
+            self._self_provider_error = ProviderCancelled("The run was cancelled")
+        if not content:
             return
-        self._finalized = True
-        if error is None:
-            try:
-                self._set_output_on_success()
-            except Exception as e:
-                logger.warning("netra.instrumentation.libraries.agno: failed to set output attrs on stream end: %s", e)
-        _close_span(self._span, self._ctx_token, error)
+        if is_run_content(chunk):
+            self._self_content_chunks.append(str(content))
+        elif event_type == f"{prefix}Content":
+            self._self_own_content_chunks.append(str(content))
 
-    def __getattr__(self, name: str) -> Any:
-        """Proxy attribute access to the underlying response object.
-
-        Args:
-            name: Attribute name to look up on the wrapped response.
-
-        Returns:
-            The attribute value from the wrapped response.
-        """
-        return getattr(self._response, name)
-
-    def __del__(self) -> None:
-        """Finalize the span if the wrapper is garbage-collected before iteration ends."""
-        try:
-            if not self._finalized:
-                self._finalize()
-        except Exception as e:
-            logger.debug("netra.instrumentation.libraries.agno: error finalizing stream: %s", e)
-
-
-class _AgentStreamOutputMixin:
-    """Output strategy for agent/team/workflow streams."""
-
-    _last_response: Any
-    _span: Span
-    _content_chunks: List[str]
-
-    def _set_output_on_success(self) -> None:
-        """Write accumulated run content and token usage to the span before it closes."""
-        self._netra_output = ""
-        if self._last_response is not None:
-            output = set_response_attributes(self._span, self._last_response)
-            self._netra_output = output if output else ""
-        if self._content_chunks:
-            output = "".join(self._content_chunks)
+    def _apply_response_attributes(self) -> None:
+        """Write the run's content and token usage to the span."""
+        if self._self_last_event is not None:
+            self._self_output_text = set_response_attributes(self._self_span, self._self_last_event) or ""
+        chunks = self._self_content_chunks
+        if not chunks and not self._self_reply_complete:
+            # The last event of a complete team run has all of its content.
+            chunks = self._self_own_content_chunks
+        if chunks:
+            self._self_output_text = "".join(chunks)
             if should_send_prompts():
-                self._span.set_attribute("output", output)
-            self._netra_output = output
+                self._self_span.set_attribute("output", self._self_output_text)
+
+    def _output_text(self) -> str:
+        return self._self_output_text
 
 
 def _merge_streamed_tool_calls(tool_calls: List[Any]) -> List[Any]:
@@ -254,512 +225,120 @@ def _merge_streamed_tool_calls(tool_calls: List[Any]) -> List[Any]:
     return ordered_tool_calls(message["tool_calls"])
 
 
-class _LlmStreamOutputMixin:
-    """Output strategy for LLM model streams."""
+class _ModelStream(BaseLLMStream):
+    """Chunk handling for the streams of Agno's models."""
 
-    _content_chunks: List[str]
-    _last_response: Any
-    _span: Span
-    _tool_calls: List[Any]
+    _chunk_event = None
 
-    def _set_output_on_success(self) -> None:
-        """Write accumulated LLM content and timing metrics to the span.
+    def __init__(self, span: Span, response: Any) -> None:
+        super().__init__(span, response)
+        self._self_content_chunks: List[str] = []
+        self._self_tool_calls: List[Any] = []
+        self._self_last_response: Any = None
+        self._self_output_text = ""
+
+    def _process_chunk(self, chunk: Any) -> None:
+        self._self_last_response = chunk
+        if not is_assistant_response(chunk):
+            return
+        content = getattr(chunk, "content", None)
+        tool_calls = getattr(chunk, "tool_calls", None)
+        if content or tool_calls:
+            self._record_first_token()
+        if content:
+            self._self_content_chunks.append(str(content))
+        if tool_calls:
+            self._self_tool_calls.extend(tool_calls if isinstance(tool_calls, list) else [tool_calls])
+
+    def _output_text(self) -> str:
+        return self._self_output_text
+
+    def _apply_response_attributes(self) -> None:
+        """Write the collected reply to the span.
 
         Token usage is not written here: the underlying provider instrumentation
         reports it on its own child span, so setting it again double-counts.
         """
         output_str = None
-        self._netra_output = ""
         entries: List[Dict[str, Any]] = []
-        if self._content_chunks:
-            content = "".join(self._content_chunks)
+        if self._self_content_chunks:
+            content = "".join(self._self_content_chunks)
             entries.append({"role": "assistant", "content": content})
-            self._netra_output = content
+            self._self_output_text = content
         # A reply can stream text and tool calls together, so the calls are recorded after the text.
-        if self._tool_calls:
+        if self._self_tool_calls:
             try:
-                tc_serialized = serialize_value(_merge_streamed_tool_calls(self._tool_calls), clean=True)
+                tc_serialized = serialize_value(_merge_streamed_tool_calls(self._self_tool_calls), clean=True)
                 if tc_serialized:
                     try:
                         entries.extend(tool_call_entries(json.loads(tc_serialized)))
                     except (json.JSONDecodeError, ValueError):
                         entries.append({"role": "assistant", "content": tc_serialized})
-                    if not self._content_chunks:
-                        self._netra_output = tc_serialized
+                    if not self._self_content_chunks:
+                        self._self_output_text = tc_serialized
             except Exception as e:
                 logger.debug(
                     "netra.instrumentation.libraries.agno: failed to serialize tool_calls for LLM output: %s", e
                 )
         if entries:
             output_str = build_messages(entries)
-        elif self._last_response is not None:
-            output_str = format_response_as_output(self._last_response)
-            self._netra_output = output_str if output_str else ""
+        elif self._self_last_response is not None:
+            output_str = format_response_as_output(self._self_last_response)
+            self._self_output_text = output_str if output_str else ""
         if output_str and should_send_prompts():
-            self._span.set_attribute("output", output_str)
-        record_span_timing(self._span, LLM_RESPONSE_DURATION)
+            self._self_span.set_attribute("output", output_str)
 
 
-class SpanStreamingWrapper(_AgentStreamOutputMixin, _BaseStreamWrapper):
+class SpanStreamingWrapper(_RunStream, LLMStream):
     """Sync streaming wrapper for agent/team/workflow spans."""
 
-    def __enter__(self) -> "SpanStreamingWrapper":
-        """Enter the sync context manager, delegating to the underlying response.
 
-        Returns:
-            Self.
-        """
-        if hasattr(self._response, "__enter__"):
-            try:
-                self._response.__enter__()
-            except Exception as e:
-                logger.debug("netra.instrumentation.libraries.agno: error in stream __enter__: %s", e)
-        return self
-
-    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
-        """Exit the sync context manager and finalize the span.
-
-        Args:
-            exc_type: Exception type, or ``None``.
-            exc_val: Exception instance, or ``None``.
-            exc_tb: Traceback, or ``None``.
-        """
-        if hasattr(self._response, "__exit__"):
-            try:
-                self._response.__exit__(exc_type, exc_val, exc_tb)
-            except Exception as e:
-                logger.debug("netra.instrumentation.libraries.agno: error in stream __exit__: %s", e)
-        self._finalize(error=exc_val if exc_type is not None else None)
-
-    def __iter__(self) -> "SpanStreamingWrapper":
-        """Return self as the sync iterator.
-
-        Returns:
-            Self.
-        """
-        return self
-
-    def __next__(self) -> Any:
-        """Yield the next event and accumulate run content chunks.
-
-        Returns:
-            The next event from the underlying response.
-
-        Raises:
-            StopIteration: When the stream is exhausted.
-        """
-        try:
-            event = next(self._response)
-            self._last_response = event
-            try:
-                if is_run_content(event):
-                    content = getattr(event, "content", None)
-                    if content:
-                        self._content_chunks.append(str(content))
-            except Exception as e:
-                logger.debug("netra.instrumentation.libraries.agno: failed to accumulate stream content: %s", e)
-            return event
-        except StopIteration:
-            self._finalize()
-            raise
-        except Exception as e:
-            self._finalize(error=e)
-            raise
-
-
-class AsyncSpanStreamingWrapper(_AgentStreamOutputMixin, _BaseStreamWrapper):
+class AsyncSpanStreamingWrapper(_RunStream, AsyncLLMStream):
     """Async streaming wrapper for agent/team/workflow spans."""
 
-    async def __aenter__(self) -> "AsyncSpanStreamingWrapper":
-        """Enter the async context manager, delegating to the underlying response.
 
-        Returns:
-            Self.
-        """
-        if hasattr(self._response, "__aenter__"):
-            try:
-                await self._response.__aenter__()
-            except Exception as e:
-                logger.debug("netra.instrumentation.libraries.agno: error in async stream __aenter__: %s", e)
-        return self
-
-    async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
-        """Exit the async context manager and finalize the span.
-
-        Args:
-            exc_type: Exception type, or ``None``.
-            exc_val: Exception instance, or ``None``.
-            exc_tb: Traceback, or ``None``.
-        """
-        if hasattr(self._response, "__aexit__"):
-            try:
-                await self._response.__aexit__(exc_type, exc_val, exc_tb)
-            except Exception as e:
-                logger.debug("netra.instrumentation.libraries.agno: error in async stream __aexit__: %s", e)
-        self._finalize(error=exc_val if exc_type is not None else None)
-
-    def __aiter__(self) -> "AsyncSpanStreamingWrapper":
-        """Return self as the async iterator.
-
-        Returns:
-            Self.
-        """
-        return self
-
-    async def __anext__(self) -> Any:
-        """Yield the next event and accumulate run content chunks.
-
-        Returns:
-            The next event from the underlying async response.
-
-        Raises:
-            StopAsyncIteration: When the stream is exhausted.
-        """
-        try:
-            event = await self._response.__anext__()
-            self._last_response = event
-            try:
-                if is_run_content(event):
-                    content = getattr(event, "content", None)
-                    if content:
-                        self._content_chunks.append(str(content))
-            except Exception as e:
-                logger.debug("netra.instrumentation.libraries.agno: failed to accumulate async stream content: %s", e)
-            return event
-        except StopAsyncIteration:
-            self._finalize()
-            raise
-        except Exception as e:
-            self._finalize(error=e)
-            raise
-
-
-class LlmSpanStreamingWrapper(_LlmStreamOutputMixin, _BaseStreamWrapper):
+class LlmSpanStreamingWrapper(_ModelStream, LLMStream):
     """Sync streaming wrapper for LLM model spans."""
 
-    def __iter__(self) -> "LlmSpanStreamingWrapper":
-        """Return self as the sync iterator.
 
-        Returns:
-            Self.
-        """
-        return self
-
-    def __next__(self) -> Any:
-        """Yield the next LLM chunk, accumulate content, and record timing.
-
-        Returns:
-            The next chunk from the underlying response.
-
-        Raises:
-            StopIteration: When the stream is exhausted.
-        """
-        try:
-            chunk = next(self._response)
-            self._last_response = chunk
-            try:
-                if is_assistant_response(chunk):
-                    content = getattr(chunk, "content", None)
-                    tool_calls = getattr(chunk, "tool_calls", None)
-                    if not self._first_token_recorded and (content or tool_calls):
-                        self._first_token_recorded = True
-                        first_token_time = time.time()
-                        record_span_timing(
-                            self._span, TIME_TO_FIRST_TOKEN, first_token_time, record_event_timestamp=True
-                        )
-                        record_span_timing(
-                            self._span, RELATIVE_TIME_TO_FIRST_TOKEN, first_token_time, use_root_span=True
-                        )
-                    if content:
-                        self._content_chunks.append(str(content))
-                    if tool_calls:
-                        tc_list = tool_calls if isinstance(tool_calls, list) else [tool_calls]
-                        self._tool_calls.extend(tc_list)
-            except Exception as e:
-                logger.debug("netra.instrumentation.libraries.agno: failed to accumulate llm stream content: %s", e)
-            return chunk
-        except StopIteration:
-            self._finalize()
-            raise
-        except Exception as e:
-            self._finalize(error=e)
-            raise
-
-
-class AsyncLlmSpanStreamingWrapper(_LlmStreamOutputMixin, _BaseStreamWrapper):
+class AsyncLlmSpanStreamingWrapper(_ModelStream, AsyncLLMStream):
     """Async streaming wrapper for LLM model spans."""
 
-    def __aiter__(self) -> "AsyncLlmSpanStreamingWrapper":
-        """Return self as the async iterator.
 
-        Returns:
-            Self.
-        """
-        return self
-
-    async def __anext__(self) -> Any:
-        """Yield the next LLM chunk, accumulate content, and record timing.
-
-        Returns:
-            The next chunk from the underlying async response.
-
-        Raises:
-            StopAsyncIteration: When the stream is exhausted.
-        """
-        try:
-            chunk = await self._response.__anext__()
-            self._last_response = chunk
-            try:
-                if is_assistant_response(chunk):
-                    content = getattr(chunk, "content", None)
-                    tool_calls = getattr(chunk, "tool_calls", None)
-                    if not self._first_token_recorded and (content or tool_calls):
-                        self._first_token_recorded = True
-                        first_token_time = time.time()
-                        record_span_timing(
-                            self._span, TIME_TO_FIRST_TOKEN, first_token_time, record_event_timestamp=True
-                        )
-                        record_span_timing(
-                            self._span, RELATIVE_TIME_TO_FIRST_TOKEN, first_token_time, use_root_span=True
-                        )
-                    if content:
-                        self._content_chunks.append(str(content))
-                    if tool_calls:
-                        tc_list = tool_calls if isinstance(tool_calls, list) else [tool_calls]
-                        self._tool_calls.extend(tc_list)
-            except Exception as e:
-                logger.debug(
-                    "netra.instrumentation.libraries.agno: failed to accumulate async llm stream content: %s", e
-                )
-            return chunk
-        except StopAsyncIteration:
-            self._finalize()
-            raise
-        except Exception as e:
-            self._finalize(error=e)
-            raise
-
-
-def _sync_non_stream(
-    tracer: Tracer,
-    wrapped: Callable[..., Any],
-    instance: Any,
-    args: Tuple[Any, ...],
-    kwargs: Dict[str, Any],
-    span_name: str,
-    request_type: str,
+def run_failure_wrapper(
+    wrapped: Callable[..., Any], instance: Any, args: Tuple[Any, ...], kwargs: Dict[str, Any]
 ) -> Any:
-    """Execute a synchronous non-streaming wrapped call inside a span.
+    """Wrap the function that Agno calls while it handles the exception that ended a run.
+
+    Agno returns the failed run without that exception, and only has its text in ``content`` if
+    the model had not replied yet.
+    """
+    errors: Any = context_api.get_value(_RUN_ERRORS_KEY)
+    error = sys.exc_info()[1]
+    if errors is not None and error is not None:
+        errors.append(exception_message(error))
+    return wrapped(*args, **kwargs)
+
+
+def _record_run_response(errors: List[str], span: Span, response: Any) -> None:
+    """Record what a run returned.
 
     Args:
-        tracer: OTel tracer instance.
-        wrapped: The original callable being instrumented.
-        instance: The Agno object (Agent, Team, etc.).
-        args: Positional arguments for ``wrapped``.
-        kwargs: Keyword arguments for ``wrapped``.
-        span_name: Name for the created span.
-        request_type: Entity type string written to the span (e.g. ``"agent"``).
+        errors: Why the run failed, as far as Agno has shown it.
+        span: The span of the run.
+        response: What the run returned.
 
-    Returns:
-        The return value of ``wrapped(*args, **kwargs)``.
+    Raises:
+        ProviderError: When the run failed or was cancelled. Agno returns that instead of raising it.
     """
-    span, ctx_token = _start_span(tracer, span_name, request_type)
-    if span is None:
-        return wrapped(*args, **kwargs)
-
-    try:
-        set_request_attributes(span, instance, args, kwargs, request_type)
-    except Exception as e:
-        logger.warning(
-            "netra.instrumentation.libraries.agno: failed to set request attributes for %s: %s", span_name, e
-        )
-
-    try:
-        response = wrapped(*args, **kwargs)
-        try:
-            set_response_attributes(span, response)
-            span.set_status(Status(StatusCode.OK))
-        except Exception as e:
-            logger.warning(
-                "netra.instrumentation.libraries.agno: failed to set response attributes for %s: %s", span_name, e
-            )
-        return response
-    except Exception as e:
-        try:
-            span.set_status(Status(StatusCode.ERROR, str(e)))
-            span.record_exception(e)
-        except Exception as span_err:
-            logger.error("netra.instrumentation.libraries.agno: failed to record error for %s: %s", span_name, span_err)
-        raise
-    finally:
-        try:
-            if ctx_token is not None:
-                context_api.detach(ctx_token)
-            span.end()
-        except Exception as e:
-            logger.error("netra.instrumentation.libraries.agno: failed to end span for %s: %s", span_name, e)
-
-
-def _sync_stream_start(
-    tracer: Tracer,
-    wrapped: Callable[..., Any],
-    instance: Any,
-    args: Tuple[Any, ...],
-    kwargs: Dict[str, Any],
-    span_name: str,
-    request_type: str,
-) -> Any:
-    """Start a synchronous streaming call, returning a SpanStreamingWrapper.
-
-    Args:
-        tracer: OTel tracer instance.
-        wrapped: The original callable being instrumented.
-        instance: The Agno object (Agent, Team, etc.).
-        args: Positional arguments for ``wrapped``.
-        kwargs: Keyword arguments for ``wrapped``.
-        span_name: Name for the created span.
-        request_type: Entity type string written to the span.
-
-    Returns:
-        A ``SpanStreamingWrapper`` that closes the span when iteration completes.
-    """
-    span, ctx_token = _start_span(tracer, span_name, request_type)
-    if span is None:
-        return wrapped(*args, **kwargs)
-
-    try:
-        set_request_attributes(span, instance, args, kwargs, request_type)
-    except Exception as e:
-        logger.warning(
-            "netra.instrumentation.libraries.agno: failed to set request attributes for %s: %s", span_name, e
-        )
-
-    try:
-        response = wrapped(*args, **kwargs)
-    except Exception as e:
-        try:
-            span.set_status(Status(StatusCode.ERROR, str(e)))
-            span.record_exception(e)
-            context_api.detach(ctx_token)
-            span.end()
-        except Exception as span_err:
-            logger.error(
-                "netra.instrumentation.libraries.agno: failed to finalize span on %s error: %s", span_name, span_err
-            )
-        raise
-
-    return SpanStreamingWrapper(span=span, response=response, ctx_token=ctx_token)
-
-
-async def _async_non_stream(
-    tracer: Tracer,
-    wrapped: Callable[..., Awaitable[Any]],
-    instance: Any,
-    args: Tuple[Any, ...],
-    kwargs: Dict[str, Any],
-    span_name: str,
-    request_type: str,
-) -> Any:
-    """Execute an async non-streaming wrapped call inside a span.
-
-    Args:
-        tracer: OTel tracer instance.
-        wrapped: The original async callable being instrumented.
-        instance: The Agno object (Agent, Team, etc.).
-        args: Positional arguments for ``wrapped``.
-        kwargs: Keyword arguments for ``wrapped``.
-        span_name: Name for the created span.
-        request_type: Entity type string written to the span.
-
-    Returns:
-        The return value of ``await wrapped(*args, **kwargs)``.
-    """
-    span, ctx_token = _start_span(tracer, span_name, request_type)
-    if span is None:
-        return await wrapped(*args, **kwargs)
-
-    try:
-        set_request_attributes(span, instance, args, kwargs, request_type)
-    except Exception as e:
-        logger.warning(
-            "netra.instrumentation.libraries.agno: failed to set request attributes for %s: %s", span_name, e
-        )
-
-    try:
-        response = await wrapped(*args, **kwargs)
-        try:
-            set_response_attributes(span, response)
-            span.set_status(Status(StatusCode.OK))
-        except Exception as e:
-            logger.warning(
-                "netra.instrumentation.libraries.agno: failed to set response attributes for %s: %s", span_name, e
-            )
-        return response
-    except Exception as e:
-        try:
-            span.set_status(Status(StatusCode.ERROR, str(e)))
-            span.record_exception(e)
-        except Exception as span_err:
-            logger.error("netra.instrumentation.libraries.agno: failed to record error for %s: %s", span_name, span_err)
-        raise
-    finally:
-        try:
-            if ctx_token is not None:
-                context_api.detach(ctx_token)
-            span.end()
-        except Exception as e:
-            logger.error("netra.instrumentation.libraries.agno: failed to end span for %s: %s", span_name, e)
-
-
-def _async_stream_start(
-    tracer: Tracer,
-    wrapped: Callable[..., Any],
-    instance: Any,
-    args: Tuple[Any, ...],
-    kwargs: Dict[str, Any],
-    span_name: str,
-    request_type: str,
-) -> Any:
-    """Start an async streaming call, returning an AsyncSpanStreamingWrapper.
-
-    Args:
-        tracer: OTel tracer instance.
-        wrapped: The original callable being instrumented.
-        instance: The Agno object (Agent, Team, etc.).
-        args: Positional arguments for ``wrapped``.
-        kwargs: Keyword arguments for ``wrapped``.
-        span_name: Name for the created span.
-        request_type: Entity type string written to the span.
-
-    Returns:
-        An ``AsyncSpanStreamingWrapper`` that closes the span when iteration completes.
-    """
-    span, ctx_token = _start_span(tracer, span_name, request_type)
-    if span is None:
-        return wrapped(*args, **kwargs)
-
-    try:
-        set_request_attributes(span, instance, args, kwargs, request_type)
-    except Exception as e:
-        logger.warning(
-            "netra.instrumentation.libraries.agno: failed to set request attributes for %s: %s", span_name, e
-        )
-
-    try:
-        response = wrapped(*args, **kwargs)
-    except Exception as e:
-        try:
-            span.set_status(Status(StatusCode.ERROR, str(e)))
-            span.record_exception(e)
-            context_api.detach(ctx_token)
-            span.end()
-        except Exception as span_err:
-            logger.error(
-                "netra.instrumentation.libraries.agno: failed to finalize span on %s error: %s", span_name, span_err
-            )
-        raise
-
-    return AsyncSpanStreamingWrapper(span=span, response=response, ctx_token=ctx_token)
+    record_safely(set_response_attributes, span, response)
+    status = getattr(response, "status", None)
+    status = getattr(status, "value", status)
+    if status == "ERROR":
+        # Older releases don't show the reason: their ``content`` has it, or the reply if there was one.
+        raise _run_error(errors[-1] if errors else getattr(response, "content", None))
+    if status == "CANCELLED":
+        raise ProviderCancelled("The run was cancelled")
 
 
 def _make_run_wrapper(span_prefix: str, entity_type: str, is_async: bool = False) -> Callable[..., Any]:
@@ -774,10 +353,9 @@ def _make_run_wrapper(span_prefix: str, entity_type: str, is_async: bool = False
         A callable that accepts a ``Tracer`` and returns a ``wrapt``-compatible wrapper.
     """
 
-    def outer(tracer: Tracer) -> Callable[..., Any]:
-        stream_fn = _async_stream_start if is_async else _sync_stream_start
-        nonstream_fn = _async_non_stream if is_async else _sync_non_stream
+    stream_class = AsyncSpanStreamingWrapper if is_async else SpanStreamingWrapper
 
+    def outer(tracer: Tracer) -> Callable[..., Any]:
         def wrapper(
             wrapped: Callable[..., Any],
             instance: Any,
@@ -787,9 +365,42 @@ def _make_run_wrapper(span_prefix: str, entity_type: str, is_async: bool = False
             if should_suppress_instrumentation():
                 return wrapped(*args, **kwargs)
             span_name = _get_span_name(instance, span_prefix)
-            if kwargs.get("stream"):
-                return stream_fn(tracer, wrapped, instance, args, kwargs, span_name, entity_type)
-            return nonstream_fn(tracer, wrapped, instance, args, kwargs, span_name, entity_type)
+            attributes = {"llm.request.type": entity_type}
+            errors: List[str] = []
+            record_response = partial(_record_run_response, errors)
+
+            def call() -> Any:
+                token = context_api.attach(context_api.set_value(_RUN_ERRORS_KEY, errors))
+                try:
+                    return wrapped(*args, **kwargs)
+                finally:
+                    context_api.detach(token)
+
+            async def acall() -> Any:
+                token = context_api.attach(context_api.set_value(_RUN_ERRORS_KEY, errors))
+                try:
+                    return await wrapped(*args, **kwargs)
+                finally:
+                    context_api.detach(token)
+
+            def record_request(span: Span) -> None:
+                set_request_attributes(span, instance, args, kwargs, entity_type)
+
+            # ``stream`` can also be set on the agent. An async run without it returns a coroutine.
+            is_streaming = kwargs.get("stream")
+            if is_streaming is None:
+                is_streaming = getattr(instance, "stream", None)
+            if is_async and not is_streaming:
+                return atrace_call(tracer, span_name, attributes, acall, record_request, record_response)
+            return trace_stream(
+                tracer,
+                span_name,
+                attributes,
+                call,
+                record_request,
+                record_response,
+                partial(stream_class, entity_type=entity_type),
+            )
 
         return wrapper
 
@@ -842,6 +453,11 @@ def _set_tool_span_attrs(
         logger.warning("netra.instrumentation.libraries.agno: failed to set tool arguments for %s: %s", tool_name, e)
 
 
+def _record_tool_response(span: Span, response: Any) -> None:
+    if response is not None and should_send_prompts():
+        span.set_attribute("output", serialize_value(response, clean=True))
+
+
 def tool_execute_wrapper(tracer: Tracer) -> Callable[..., Any]:
     """Return a sync wrapper for ``FunctionCall.execute``.
 
@@ -862,39 +478,14 @@ def tool_execute_wrapper(tracer: Tracer) -> Callable[..., Any]:
             return wrapped(*args, **kwargs)
 
         tool_name = get_tool_name(instance)
-        span, ctx_token = _start_span(tracer, tool_name, "tool")
-        if span is None:
-            return wrapped(*args, **kwargs)
-
-        _set_tool_span_attrs(span, instance, args, kwargs, tool_name)
-
-        try:
-            response = wrapped(*args, **kwargs)
-            try:
-                if response is not None and should_send_prompts():
-                    span.set_attribute("output", serialize_value(response, clean=True))
-                span.set_status(Status(StatusCode.OK))
-            except Exception as e:
-                logger.warning(
-                    "netra.instrumentation.libraries.agno: failed to set response attributes for %s: %s", tool_name, e
-                )
-            return response
-        except Exception as e:
-            try:
-                span.set_status(Status(StatusCode.ERROR, str(e)))
-                span.record_exception(e)
-            except Exception as span_err:
-                logger.error(
-                    "netra.instrumentation.libraries.agno: failed to record error for %s: %s", tool_name, span_err
-                )
-            raise
-        finally:
-            try:
-                if ctx_token is not None:
-                    context_api.detach(ctx_token)
-                span.end()
-            except Exception as e:
-                logger.error("netra.instrumentation.libraries.agno: failed to end span for %s: %s", tool_name, e)
+        return trace_call(
+            tracer,
+            tool_name,
+            {"llm.request.type": "tool"},
+            partial(wrapped, *args, **kwargs),
+            lambda span: _set_tool_span_attrs(span, instance, args, kwargs, tool_name),
+            _record_tool_response,
+        )
 
     return wrapper
 
@@ -919,39 +510,14 @@ def tool_aexecute_wrapper(tracer: Tracer) -> Callable[..., Awaitable[Any]]:
             return await wrapped(*args, **kwargs)
 
         tool_name = get_tool_name(instance)
-        span, ctx_token = _start_span(tracer, tool_name, "tool")
-        if span is None:
-            return await wrapped(*args, **kwargs)
-
-        _set_tool_span_attrs(span, instance, args, kwargs, tool_name)
-
-        try:
-            response = await wrapped(*args, **kwargs)
-            try:
-                if response is not None and should_send_prompts():
-                    span.set_attribute("output", serialize_value(response, clean=True))
-                span.set_status(Status(StatusCode.OK))
-            except Exception as e:
-                logger.warning(
-                    "netra.instrumentation.libraries.agno: failed to set response attributes for %s: %s", tool_name, e
-                )
-            return response
-        except Exception as e:
-            try:
-                span.set_status(Status(StatusCode.ERROR, str(e)))
-                span.record_exception(e)
-            except Exception as span_err:
-                logger.error(
-                    "netra.instrumentation.libraries.agno: failed to record error for %s: %s", tool_name, span_err
-                )
-            raise
-        finally:
-            try:
-                if ctx_token is not None:
-                    context_api.detach(ctx_token)
-                span.end()
-            except Exception as e:
-                logger.error("netra.instrumentation.libraries.agno: failed to end span for %s: %s", tool_name, e)
+        return await atrace_call(
+            tracer,
+            tool_name,
+            {"llm.request.type": "tool"},
+            partial(wrapped, *args, **kwargs),
+            lambda span: _set_tool_span_attrs(span, instance, args, kwargs, tool_name),
+            _record_tool_response,
+        )
 
     return wrapper
 
@@ -982,45 +548,14 @@ def _make_simple_sync_wrapper(
             if should_suppress_instrumentation():
                 return wrapped(*args, **kwargs)
 
-            span_name = get_span_name_fn(instance)
-            span, ctx_token = _start_span(tracer, span_name, request_type)
-            if span is None:
-                return wrapped(*args, **kwargs)
-
-            try:
-                set_attrs_fn(span, instance, args, kwargs)
-            except Exception as e:
-                logger.warning(
-                    "netra.instrumentation.libraries.agno: failed to set request attributes for %s: %s", span_name, e
-                )
-
-            try:
-                response = wrapped(*args, **kwargs)
-                try:
-                    span.set_status(Status(StatusCode.OK))
-                except Exception as e:
-                    logger.warning(
-                        "netra.instrumentation.libraries.agno: failed to set response attributes for %s: %s",
-                        span_name,
-                        e,
-                    )
-                return response
-            except Exception as e:
-                try:
-                    span.set_status(Status(StatusCode.ERROR, str(e)))
-                    span.record_exception(e)
-                except Exception as span_err:
-                    logger.error(
-                        "netra.instrumentation.libraries.agno: failed to record error for %s: %s", span_name, span_err
-                    )
-                raise
-            finally:
-                try:
-                    if ctx_token is not None:
-                        context_api.detach(ctx_token)
-                    span.end()
-                except Exception as e:
-                    logger.error("netra.instrumentation.libraries.agno: failed to end span for %s: %s", span_name, e)
+            return trace_call(
+                tracer,
+                get_span_name_fn(instance),
+                {"llm.request.type": request_type},
+                partial(wrapped, *args, **kwargs),
+                lambda span: set_attrs_fn(span, instance, args, kwargs),
+                lambda span, response: None,
+            )
 
         return wrapper
 
@@ -1127,265 +662,102 @@ knowledge_search_wrapper = _make_simple_sync_wrapper(
 )
 
 
-def _start_llm_span(tracer: Tracer, instance: Any) -> Optional[Span]:
-    """Start and configure an LLM child span for the given model instance.
-
-    Args:
-        tracer: OTel tracer instance.
-        instance: The Agno Model object.
-
-    Returns:
-        The started span with LLM attributes set, or ``None`` if span creation fails.
-    """
-    model_id = getattr(instance, "id", None) or getattr(instance, "name", None) or type(instance).__name__
-    span_name = model_id if model_id else "unknown"
-    try:
-        span = tracer.start_span(span_name, kind=SpanKind.CLIENT, attributes={"llm.request.type": "llm"})
-        span.set_attribute(SpanAttributes.LLM_SYSTEM, LLM_SYSTEM_AGNO)
-        span.set_attribute(ATTR_ENTITY, "llm")
-        span.set_attribute(NETRA_SPAN_TYPE, _ENTITY_SPAN_TYPE_MAP.get("llm", SpanType.SPAN))
-        if model_id:
-            span.set_attribute(SpanAttributes.LLM_REQUEST_MODEL, model_id)
-        return span
-    except Exception as e:
-        logger.error("netra.instrumentation.libraries.agno: failed to start LLM span: %s", e)
-        return None
+def _model_name(instance: Any) -> str:
+    """Return the name of a model's span, which is also recorded as the requested model."""
+    return getattr(instance, "id", None) or getattr(instance, "name", None) or type(instance).__name__
 
 
-def _setup_llm_span_with_input(
-    tracer: Tracer,
-    instance: Any,
-    messages: Any,
-) -> Tuple[Optional[Span], Any]:
-    """Start an LLM span, update the parent span's system prompt, and set input attributes.
-
-    Args:
-        tracer: OTel tracer instance.
-        instance: The Agno Model object.
-        messages: The message list passed to the model; used to extract the system prompt.
-
-    Returns:
-        ``(span, ctx_token)`` on success; ``(None, None)`` if span creation fails.
-    """
-    if messages:
-        update_active_span_with_system_prompt(messages)
-
-    span = _start_llm_span(tracer, instance)
-    if span is None:
-        return None, None
-
-    ctx_token = None
-    try:
-        ctx_token = context_api.attach(set_span_in_context(span))
-    except Exception as e:
-        logger.error("netra.instrumentation.libraries.agno: failed to attach LLM span context: %s", e)
-
+def _record_model_request(span: Span, instance: Any, messages: Any) -> None:
+    """Record a model call's attributes and its messages."""
+    span.set_attribute(SpanAttributes.LLM_SYSTEM, LLM_SYSTEM_AGNO)
+    span.set_attribute(ATTR_ENTITY, "llm")
+    span.set_attribute(NETRA_SPAN_TYPE, _ENTITY_SPAN_TYPE_MAP.get("llm", SpanType.SPAN))
+    span.set_attribute(SpanAttributes.LLM_REQUEST_MODEL, _model_name(instance))
     if messages and should_send_prompts():
         input_str = format_messages_as_input(messages)
         if input_str:
             span.set_attribute("input", input_str)
 
-    return span, ctx_token
+
+def _record_model_response(span: Span, response: Any, assistant_message: Any) -> None:
+    """Record the reply to a model call that doesn't stream."""
+    end_time = time.time()
+    record_span_timing(span, LLM_RESPONSE_DURATION, end_time)
+    record_span_timing(span, TIME_TO_FIRST_TOKEN, end_time, record_event_timestamp=True)
+    record_span_timing(span, RELATIVE_TIME_TO_FIRST_TOKEN, end_time, use_root_span=True)
+    if not should_send_prompts():
+        return
+    output_str = format_response_as_output(assistant_message)
+    if not output_str and response is not None:
+        output_str = format_response_as_output(response)
+    if output_str:
+        span.set_attribute("output", output_str)
 
 
-def model_response_capture_wrapper(tracer: Tracer) -> Callable[..., Any]:
-    """Return a wrapper for ``Model._process_model_response`` that creates a child LLM span.
-
-    Args:
-        tracer: OTel tracer instance.
-
-    Returns:
-        A ``wrapt``-compatible wrapper function.
-    """
-
-    def wrapper(
-        wrapped: Callable[..., Any],
-        instance: Any,
-        args: Tuple[Any, ...],
-        kwargs: Dict[str, Any],
-    ) -> Any:
-        messages = args[0] if args else kwargs.get("messages")
-        assistant_message = args[1] if len(args) > 1 else kwargs.get("assistant_message")
-        span, ctx_token = _setup_llm_span_with_input(tracer, instance, messages)
-        if span is None:
-            return wrapped(*args, **kwargs)
-
-        try:
-            response = wrapped(*args, **kwargs)
-            end_time = time.time()
-            try:
-                output_str = format_response_as_output(assistant_message)
-                if not output_str and response is not None:
-                    output_str = format_response_as_output(response)
-                if output_str and should_send_prompts():
-                    span.set_attribute("output", output_str)
-                record_span_timing(span, LLM_RESPONSE_DURATION, end_time)
-                record_span_timing(span, TIME_TO_FIRST_TOKEN, end_time, record_event_timestamp=True)
-                record_span_timing(span, RELATIVE_TIME_TO_FIRST_TOKEN, end_time, use_root_span=True)
-                span.set_status(Status(StatusCode.OK))
-            except Exception as e:
-                logger.warning("netra.instrumentation.libraries.agno: failed to set LLM response attributes: %s", e)
-            return response
-        except Exception as e:
-            try:
-                span.set_status(Status(StatusCode.ERROR, str(e)))
-                span.record_exception(e)
-            except Exception as span_err:
-                logger.error("netra.instrumentation.libraries.agno: failed to record error on LLM span: %s", span_err)
-            raise
-        finally:
-            try:
-                if ctx_token is not None:
-                    context_api.detach(ctx_token)
-                span.end()
-            except Exception as e:
-                logger.error("netra.instrumentation.libraries.agno: failed to end LLM span: %s", e)
-
-    return wrapper
-
-
-def model_response_stream_capture_wrapper(tracer: Tracer) -> Callable[..., Any]:
-    """Return a wrapper for ``Model.process_response_stream`` that closes the LLM span on stream end.
+def _make_model_wrapper(trace: Callable[..., Any]) -> Callable[[Tracer], Callable[..., Any]]:
+    """Factory for the wrappers of ``Model._process_model_response`` and its async version.
 
     Args:
-        tracer: OTel tracer instance.
-
-    Returns:
-        A ``wrapt``-compatible wrapper function.
+        trace: ``trace_call`` or ``atrace_call``.
     """
 
-    def wrapper(
-        wrapped: Callable[..., Any],
-        instance: Any,
-        args: Tuple[Any, ...],
-        kwargs: Dict[str, Any],
-    ) -> Any:
-        messages = args[0] if args else kwargs.get("messages")
-        span, ctx_token = _setup_llm_span_with_input(tracer, instance, messages)
-        if span is None:
-            return wrapped(*args, **kwargs)
+    def outer(tracer: Tracer) -> Callable[..., Any]:
+        def wrapper(
+            wrapped: Callable[..., Any],
+            instance: Any,
+            args: Tuple[Any, ...],
+            kwargs: Dict[str, Any],
+        ) -> Any:
+            messages = args[0] if args else kwargs.get("messages")
+            assistant_message = args[1] if len(args) > 1 else kwargs.get("assistant_message")
+            if messages:
+                record_safely(update_active_span_with_system_prompt, messages)
+            return trace(
+                tracer,
+                _model_name(instance),
+                {"llm.request.type": "llm"},
+                partial(wrapped, *args, **kwargs),
+                lambda span: _record_model_request(span, instance, messages),
+                lambda span, response: _record_model_response(span, response, assistant_message),
+            )
 
-        try:
-            response = wrapped(*args, **kwargs)
-        except Exception as e:
-            try:
-                span.set_status(Status(StatusCode.ERROR, str(e)))
-                span.record_exception(e)
-                if ctx_token is not None:
-                    context_api.detach(ctx_token)
-                span.end()
-            except Exception as span_err:
-                logger.error(
-                    "netra.instrumentation.libraries.agno: failed to finalize LLM stream span on error: %s", span_err
-                )
-            raise
+        return wrapper
 
-        return LlmSpanStreamingWrapper(span=span, response=response, ctx_token=ctx_token)
-
-    return wrapper
+    return outer
 
 
-def model_aresponse_capture_wrapper(tracer: Tracer) -> Callable[..., Any]:
-    """Return an async wrapper for ``Model._aprocess_model_response`` that creates a child LLM span.
+def _make_model_stream_wrapper(stream_class: Callable[[Span, Any], Any]) -> Callable[[Tracer], Callable[..., Any]]:
+    """Factory for the wrappers of ``Model.process_response_stream`` and its async version."""
 
-    Args:
-        tracer: OTel tracer instance.
+    def outer(tracer: Tracer) -> Callable[..., Any]:
+        def wrapper(
+            wrapped: Callable[..., Any],
+            instance: Any,
+            args: Tuple[Any, ...],
+            kwargs: Dict[str, Any],
+        ) -> Any:
+            messages = args[0] if args else kwargs.get("messages")
+            if messages:
+                record_safely(update_active_span_with_system_prompt, messages)
+            return trace_stream(
+                tracer,
+                _model_name(instance),
+                {"llm.request.type": "llm"},
+                partial(wrapped, *args, **kwargs),
+                lambda span: _record_model_request(span, instance, messages),
+                lambda span, response: None,
+                stream_class,
+            )
 
-    Returns:
-        A ``wrapt``-compatible wrapper function.
-    """
+        return wrapper
 
-    async def _capture(
-        wrapped: Callable[..., Any],
-        instance: Any,
-        args: Tuple[Any, ...],
-        kwargs: Dict[str, Any],
-    ) -> Any:
-        messages = args[0] if args else kwargs.get("messages")
-        assistant_message = args[1] if len(args) > 1 else kwargs.get("assistant_message")
-        span, ctx_token = _setup_llm_span_with_input(tracer, instance, messages)
-        if span is None:
-            return await wrapped(*args, **kwargs)
-
-        try:
-            response = await wrapped(*args, **kwargs)
-            end_time = time.time()
-            try:
-                output_str = format_response_as_output(assistant_message)
-                if not output_str and response is not None:
-                    output_str = format_response_as_output(response)
-                if output_str and should_send_prompts():
-                    span.set_attribute("output", output_str)
-                record_span_timing(span, LLM_RESPONSE_DURATION, end_time)
-                record_span_timing(span, TIME_TO_FIRST_TOKEN, end_time, record_event_timestamp=True)
-                record_span_timing(span, RELATIVE_TIME_TO_FIRST_TOKEN, end_time, use_root_span=True)
-                span.set_status(Status(StatusCode.OK))
-            except Exception as e:
-                logger.warning(
-                    "netra.instrumentation.libraries.agno: failed to set async LLM response attributes: %s", e
-                )
-            return response
-        except Exception as e:
-            try:
-                span.set_status(Status(StatusCode.ERROR, str(e)))
-                span.record_exception(e)
-            except Exception as span_err:
-                logger.error(
-                    "netra.instrumentation.libraries.agno: failed to record error on async LLM span: %s", span_err
-                )
-            raise
-        finally:
-            try:
-                if ctx_token is not None:
-                    context_api.detach(ctx_token)
-                span.end()
-            except Exception as e:
-                logger.error("netra.instrumentation.libraries.agno: failed to end async LLM span: %s", e)
-
-    def wrapper(
-        wrapped: Callable[..., Any],
-        instance: Any,
-        args: Tuple[Any, ...],
-        kwargs: Dict[str, Any],
-    ) -> Any:
-        return _capture(wrapped, instance, args, kwargs)
-
-    return wrapper
+    return outer
 
 
-def model_aresponse_stream_capture_wrapper(tracer: Tracer) -> Callable[..., Any]:
-    """Wrapper for Model.aresponse_stream — async LLM span closes when stream ends."""
-
-    def wrapper(
-        wrapped: Callable[..., Any],
-        instance: Any,
-        args: Tuple[Any, ...],
-        kwargs: Dict[str, Any],
-    ) -> Any:
-        messages = args[0] if args else kwargs.get("messages")
-        span, ctx_token = _setup_llm_span_with_input(tracer, instance, messages)
-        if span is None:
-            return wrapped(*args, **kwargs)
-
-        try:
-            response = wrapped(*args, **kwargs)
-        except Exception as e:
-            try:
-                span.set_status(Status(StatusCode.ERROR, str(e)))
-                span.record_exception(e)
-                if ctx_token is not None:
-                    context_api.detach(ctx_token)
-                span.end()
-            except Exception as span_err:
-                logger.error(
-                    "netra.instrumentation.libraries.agno: failed to finalize async LLM stream span on error: %s",
-                    span_err,
-                )
-            raise
-
-        return AsyncLlmSpanStreamingWrapper(span=span, response=response, ctx_token=ctx_token)
-
-    return wrapper
+model_response_capture_wrapper = _make_model_wrapper(trace_call)
+model_aresponse_capture_wrapper = _make_model_wrapper(atrace_call)
+model_response_stream_capture_wrapper = _make_model_stream_wrapper(LlmSpanStreamingWrapper)
+model_aresponse_stream_capture_wrapper = _make_model_stream_wrapper(AsyncLlmSpanStreamingWrapper)
 
 
 class AgentOSTracingMiddleware:
@@ -1515,10 +887,10 @@ class AgentOSTracingMiddleware:
                 return {"type": "http.request", "body": body, "more_body": False}
             return cast(Dict[str, Any], await receive())
 
-        error: Optional[Exception] = None
+        error: Optional[BaseException] = None
         try:
             await self._app(scope, _buffered_receive, _capturing_send)
-        except Exception as e:
+        except BaseException as e:
             error = e
             raise
         finally:
@@ -1545,8 +917,7 @@ class AgentOSTracingMiddleware:
                 logger.warning("netra.instrumentation.libraries.agno: failed to set AgentOS response attributes: %s", e)
             try:
                 if error is not None:
-                    span.set_status(Status(StatusCode.ERROR, str(error)))
-                    span.record_exception(error)
+                    record_failure(span, error)
                 else:
                     span.set_status(Status(StatusCode.OK))
             except Exception as e:

@@ -10,6 +10,7 @@ from opentelemetry.semconv_ai import (
 from opentelemetry.trace import Span
 
 from netra.config import Config, get_attribute_max_len
+from netra.instrumentation.llm_common import is_unset_sentinel, to_jsonable
 from netra.instrumentation.message_builder import (
     CharBudget,
     build_chat_input,
@@ -87,11 +88,12 @@ def set_request_attributes(span: Span, kwargs: Dict[str, Any], operation_type: s
     }
 
     for key, attribute in ATTRIBUTE_MAPPINGS.items():
-        if (value := kwargs.get(key)) is not None:
+        value = kwargs.get(key)
+        if value is not None and not is_unset_sentinel(value):
             span.set_attribute(attribute, value)
 
-    if (reasoning := kwargs.get("reasoning")) is not None:
-        span.set_attribute(SpanAttributes.LLM_REQUEST_REASONING_EFFORT, json.dumps(reasoning))
+    if (reasoning := to_jsonable(kwargs.get("reasoning"))) is not None:
+        span.set_attribute(SpanAttributes.LLM_REQUEST_REASONING_EFFORT, json.dumps(reasoning, default=str))
 
     if operation_type == "chat":
         _set_chat_completion_input(span, kwargs.get("messages"))

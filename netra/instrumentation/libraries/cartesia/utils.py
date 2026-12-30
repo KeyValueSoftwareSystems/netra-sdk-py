@@ -26,10 +26,7 @@ def set_request_attributes(span: Any, kwargs: Dict[str, Any]) -> None:
         span.set_attribute("gen_ai.request.model", model_id)
 
     if transcript := kwargs.get("transcript"):
-        character_count = len(transcript)
-        span.set_attribute("gen_ai.usage.prompt.character_count", character_count)
-        if should_send_prompts():
-            span.set_attribute("input", build_messages([{"role": "Input", "content": str(transcript)}]))
+        set_transcript_attributes(span, len(transcript), str(transcript) if should_send_prompts() else "")
 
     if voice := kwargs.get("voice"):
         if isinstance(voice, dict):
@@ -53,6 +50,13 @@ def set_request_attributes(span: Any, kwargs: Dict[str, Any]) -> None:
         span.set_attribute("gen_ai.request.language", language)
 
 
+def set_transcript_attributes(span: Span, character_count: int, text: str) -> None:
+    """Set the number of characters to speak, and the text itself unless it is empty."""
+    span.set_attribute("gen_ai.usage.prompt.character_count", character_count)
+    if text:
+        span.set_attribute("input", build_messages([{"role": "Input", "content": text}]))
+
+
 def set_response_attributes(span: Span, response: Any) -> None:
     """Set the response attributes for both dict & object response formats."""
 
@@ -73,9 +77,11 @@ def set_response_attributes(span: Span, response: Any) -> None:
             if hasattr(response, "duration") and response.duration:
                 span.set_attribute("gen_ai.audio.duration", (response.duration) / 60)
 
-            if hasattr(response, "text") and response.text and should_send_prompts():
-                span.set_attribute("gen_ai.response.text", response.text)
-                span.set_attribute("output", build_messages([{"role": "Output", "content": response.text}]))
+            # ``text`` is a method on the audio responses of newer releases
+            text = getattr(response, "text", None)
+            if isinstance(text, str) and text and should_send_prompts():
+                span.set_attribute("gen_ai.response.text", text)
+                span.set_attribute("output", build_messages([{"role": "Output", "content": text}]))
 
             return
 

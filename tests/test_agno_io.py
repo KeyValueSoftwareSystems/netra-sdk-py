@@ -146,13 +146,17 @@ def test_content_off_llm_span_has_no_input_or_output(exporter, content_off):
     assert span.attributes["gen_ai.request.model"] == "gpt-4o"
 
 
+def _read_llm_stream(exporter, chunks):
+    """Read a model stream that delivers ``chunks`` of (content, tool calls) to its end."""
+    chunks = [SimpleNamespace(event="AssistantResponse", content=text, tool_calls=calls) for text, calls in chunks]
+    stream = agno_wrappers.LlmSpanStreamingWrapper(span=exporter.tracer.start_span("gpt-4o"), response=iter(chunks))
+    assert list(stream) == chunks
+    return stream
+
+
 def test_content_off_llm_stream_has_no_output(exporter, content_off):
     """A streamed LLM reply records no output, but still hands its text to root-output capture."""
-    span = exporter.tracer.start_span("gpt-4o")
-    stream = agno_wrappers.LlmSpanStreamingWrapper(span=span, response=iter([]))
-    stream._content_chunks = ["Hel", "lo"]
-
-    stream._finalize()
+    stream = _read_llm_stream(exporter, [("Hel", None), ("lo", None)])
 
     (span,) = exporter.get_finished_spans()
     assert _content_attrs(span) == {}
@@ -170,11 +174,7 @@ class _Fragment:
 
 
 def _streamed_output(exporter, tool_calls):
-    span = exporter.tracer.start_span("gpt-4o")
-    stream = agno_wrappers.LlmSpanStreamingWrapper(span=span, response=iter([]))
-    stream._tool_calls = tool_calls
-
-    stream._finalize()
+    _read_llm_stream(exporter, [(None, [call]) for call in tool_calls])
 
     (span,) = exporter.get_finished_spans()
     return json.loads(span.attributes["output"])
@@ -244,12 +244,7 @@ def test_output_text_and_tool_calls_are_both_kept():
 
 def test_llm_stream_keeps_text_and_tool_calls(exporter):
     """A stream that sends text and tool calls records both, and hands only the text to root-output capture."""
-    span = exporter.tracer.start_span("gpt-4o")
-    stream = agno_wrappers.LlmSpanStreamingWrapper(span=span, response=iter([]))
-    stream._content_chunks = ["Let me ", "check"]
-    stream._tool_calls = TOOL_CALLS
-
-    stream._finalize()
+    stream = _read_llm_stream(exporter, [("Let me ", None), ("check", TOOL_CALLS)])
 
     (span,) = exporter.get_finished_spans()
     assert json.loads(span.attributes["output"]) == [

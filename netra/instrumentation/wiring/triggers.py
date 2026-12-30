@@ -12,7 +12,8 @@ distribution metadata, because two cases break derivation:
 * **Namespace packages.**  ``livekit-agents`` lives under the ``livekit``
   namespace package; hooking ``livekit`` would fire while ``livekit.agents`` is
   still mid-import.  The trigger has to be the real module — ``livekit.agents``.
-  The same applies to ``google.adk``, ``google.genai`` and ``cerebras.cloud.sdk``.
+  The same applies to ``google.adk``, ``google.genai`` and ``cerebras.cloud.sdk``,
+  and to ``mistralai`` in the releases that moved its client to ``mistralai.client``.
 
 Values are the module names the instrumentor actually patches.  Multiple
 triggers per instrument are expected: the first to fire activates, the rest
@@ -58,7 +59,10 @@ INSTRUMENT_TRIGGERS: dict[InstrumentSet, tuple[str, ...]] = {
     InstrumentSet.LIVEKIT: ("livekit.agents",),
     InstrumentSet.LLAMA_INDEX: ("llama_index",),
     InstrumentSet.MCP: ("mcp",),
-    InstrumentSet.MISTRALAI: ("mistralai",),
+    # Newer releases have the client in `mistralai.client` and make `mistralai` a
+    # namespace package, whose import fires no hook. Older ones import
+    # `mistralai.chat` before any chat method can run.
+    InstrumentSet.MISTRALAI: ("mistralai.chat", "mistralai.client"),
     InstrumentSet.OLLAMA: ("ollama",),
     InstrumentSet.OPENAI: ("openai",),
     # openai-agents imports as `agents`, not `openai_agents`.

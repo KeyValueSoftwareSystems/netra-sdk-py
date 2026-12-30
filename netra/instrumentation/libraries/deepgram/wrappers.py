@@ -1,8 +1,7 @@
-import time
-from typing import Any, Callable, Dict, Tuple, cast
+from functools import partial
+from typing import Any, Callable, Dict, Optional, Tuple
 
-from opentelemetry import context as context_api
-from opentelemetry.trace import SpanKind, Tracer, set_span_in_context
+from opentelemetry.trace import Span, SpanKind, Tracer
 from opentelemetry.trace.status import Status, StatusCode
 from wrapt import ObjectProxy
 
@@ -11,9 +10,17 @@ from netra.instrumentation.libraries.deepgram.utils import (
     set_response_attributes,
     should_suppress_instrumentation,
 )
-from netra.netra_logger import get_logger
-
-logger = get_logger(__name__)
+from netra.instrumentation.llm_common import (
+    CANCELLED_ATTRIBUTE,
+    AsyncLLMStream,
+    BaseLLMStream,
+    LLMStream,
+    atrace_call,
+    record_failure,
+    record_safely,
+    trace_stream,
+)
+from netra.instrumentation.span_utils import record_span_timing
 
 TRANSCRIBE_URL_SPAN_NAME = "deepgram.transcribe_url"
 TRANSCRIBE_FILE_SPAN_NAME = "deepgram.transcribe_file"
@@ -25,43 +32,47 @@ SPEAK_V1_CONNECT_SPAN_NAME = "deepgram.speak.v1.connect"
 AGENT_V1_CONNECT_SPAN_NAME = "deepgram.agent.v1.connect"
 
 
-class WebSocketConnectionProxy(ObjectProxy):  # type: ignore[misc]
+RESPONSE_DURATION = "deepgram.response.duration"
+WEBSOCKET_DURATION = "deepgram.websocket.duration"
 
-    def __init__(self, connection: Any, span: Any, start_time: float) -> None:
-        """
-        Wrap a websocket connection with OpenTelemetry instrumentation.
 
-        Args:
-            connection: The websocket connection to wrap.
-            span: The OpenTelemetry span to use for instrumentation.
-            start_time: The start time of the span.
-        """
-        super().__init__(connection)
-        self._span = span
-        self._start_time = start_time
-        self._ended = False
+class _ConnectionSpan:
+    """The span of one websocket connection. It ends once: whichever of its ends comes first counts."""
 
-    def _end_span(self, error: Any = None) -> None:
-        """
-        End the span.
+    def __init__(self, span: Span) -> None:
+        self.span = span
+        # Emptied by whoever ends the span: ``pop`` is atomic, so two threads can't both end it.
+        self._open_span = [span]
+
+    def end(self, error: Any = None, is_abandoned: bool = False) -> None:
+        """End the span.
 
         Args:
-            error: The error to set on the span.
+            error: The exception that ended the connection, if any.
+            is_abandoned: Whether the application dropped the connection without closing it.
         """
-        if self._ended:
-            return
-        self._ended = True
-        end_time = time.time()
-        duration = end_time - self._start_time
         try:
-            self._span.set_attribute("deepgram.websocket.duration", duration)
+            span = self._open_span.pop()
+        except IndexError:
+            return
+        try:
+            record_safely(record_span_timing, span, WEBSOCKET_DURATION)
             if error is not None:
-                self._span.set_status(Status(StatusCode.ERROR, str(error)))
-                self._span.record_exception(error)
+                record_failure(span, error)
+            elif is_abandoned:
+                span.set_attribute(CANCELLED_ATTRIBUTE, True)
             else:
-                self._span.set_status(Status(StatusCode.OK))
+                span.set_status(Status(StatusCode.OK))
         finally:
-            self._span.end()
+            span.end()
+
+
+class WebSocketConnectionProxy(ObjectProxy):  # type: ignore[misc]
+    """Proxy of a connection that records its messages, and ends the span when it closes or fails."""
+
+    def __init__(self, connection: Any, connection_span: _ConnectionSpan) -> None:
+        super().__init__(connection)
+        self._self_connection_span = connection_span
 
     def on(self, event_type: Any, handler: Callable[..., Any]) -> Any:
         """
@@ -77,10 +88,7 @@ class WebSocketConnectionProxy(ObjectProxy):  # type: ignore[misc]
 
             def wrapped_message_handler(*args: Any, **kwargs: Any) -> Any:
                 message = args[0] if args else kwargs.get("message")
-                try:
-                    set_response_attributes(self._span, message)
-                except Exception:
-                    logger.debug("Failed to set Deepgram websocket response attributes from message")
+                record_safely(set_response_attributes, self._self_connection_span.span, message)
                 return handler(*args, **kwargs)
 
             return self.__wrapped__.on(event_type, wrapped_message_handler)
@@ -89,7 +97,7 @@ class WebSocketConnectionProxy(ObjectProxy):  # type: ignore[misc]
 
             def wrapped_close_error_handler(*args: Any, **kwargs: Any) -> Any:
                 error = args[0] if (event_name == "ERROR" and args) else None
-                self._end_span(error)
+                self._self_connection_span.end(error)
                 return handler(*args, **kwargs)
 
             return self.__wrapped__.on(event_type, wrapped_close_error_handler)
@@ -97,81 +105,91 @@ class WebSocketConnectionProxy(ObjectProxy):  # type: ignore[misc]
         return self.__wrapped__.on(event_type, handler)
 
 
-class ContextManagerProxy:
+class _ConnectProxy:
+    """What the sync and async proxies of ``connect()`` share."""
 
-    def __init__(self, context_manager: Any, span: Any, start_time: float) -> None:
+    def __init__(self, context_manager: Any, span: Span) -> None:
         """
-        Wrap a context manager
+        Wrap a context manager.
 
         Args:
             context_manager: The context manager to wrap.
-            span: The OpenTelemetry span to use for instrumentation.
-            start_time: The start time of the span.
+            span: The span of the connection.
         """
         self._context_manager = context_manager
-        self._span = span
-        self._start_time = start_time
-        self._connection_proxy: Any = None
+        self._connection_span = _ConnectionSpan(span)
+
+    def __del__(self) -> None:
+        """End the span of a connection that was never entered or never left."""
+        try:
+            self._connection_span.end(is_abandoned=True)
+        except Exception:
+            pass
+
+
+class ContextManagerProxy(_ConnectProxy):
+    """Context manager proxy for sync websocket connections."""
 
     def __enter__(self) -> WebSocketConnectionProxy:
-        """
-        Enter the context manager.
-        """
-        connection = self._context_manager.__enter__()
-        self._connection_proxy = WebSocketConnectionProxy(connection, self._span, self._start_time)
-        return cast(WebSocketConnectionProxy, self._connection_proxy)
+        try:
+            connection = self._context_manager.__enter__()
+        except BaseException as e:
+            self._connection_span.end(e)
+            raise
+        return WebSocketConnectionProxy(connection, self._connection_span)
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> Any:
-        """
-        Exit the context manager.
-        """
-        result = self._context_manager.__exit__(exc_type, exc_val, exc_tb)
-        if self._connection_proxy is not None:
-            self._connection_proxy._end_span(exc_val)
+        try:
+            result = self._context_manager.__exit__(exc_type, exc_val, exc_tb)
+        except BaseException as e:
+            self._connection_span.end(e)
+            raise
+        self._connection_span.end(exc_val)
         return result
 
 
-class AsyncContextManagerProxy:
-    """Async context manager proxy for wrapping async websocket connections."""
-
-    def __init__(
-        self,
-        async_context_manager: Any,
-        span: Any,
-        start_time: float,
-        request_kwargs: Dict[str, Any],
-    ) -> None:
-        """
-        Wrap an AsyncContextManager
-
-        Args:
-            async_context_manager: The AsyncContextManager to wrap.
-            span: The OpenTelemetry span to use for instrumentation.
-            start_time: The start time of the span.
-            request_kwargs: The request kwargs to use for instrumentation.
-        """
-        self._async_context_manager = async_context_manager
-        self._span = span
-        self._start_time = start_time
-        self._request_kwargs = request_kwargs
-        self._connection_proxy: Any = None
+class AsyncContextManagerProxy(_ConnectProxy):
+    """Async context manager proxy for async websocket connections."""
 
     async def __aenter__(self) -> WebSocketConnectionProxy:
-        """
-        Enter the async context manager.
-        """
-        connection = await self._async_context_manager.__aenter__()
-        self._connection_proxy = WebSocketConnectionProxy(connection, self._span, self._start_time)
-        return cast(WebSocketConnectionProxy, self._connection_proxy)
+        try:
+            connection = await self._context_manager.__aenter__()
+        except BaseException as e:
+            self._connection_span.end(e)
+            raise
+        return WebSocketConnectionProxy(connection, self._connection_span)
 
     async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> Any:
-        """
-        Exit the async context manager.
-        """
-        result = await self._async_context_manager.__aexit__(exc_type, exc_val, exc_tb)
-        if self._connection_proxy is not None:
-            self._connection_proxy._end_span(exc_val)
+        try:
+            result = await self._context_manager.__aexit__(exc_type, exc_val, exc_tb)
+        except BaseException as e:
+            self._connection_span.end(e)
+            raise
+        self._connection_span.end(exc_val)
         return result
+
+
+class _DeepgramStream(BaseLLMStream):
+    """What the wrappers of generated audio share. The chunks are bytes, with nothing to record."""
+
+    _duration_attribute = RESPONSE_DURATION
+    _chunk_event = None
+
+    def _apply_response_attributes(self) -> None:
+        self._self_span.set_attribute("netra.span.type", "GENERATION")
+
+
+class StreamingWrapper(_DeepgramStream, LLMStream):
+    """Wrapper for a sync audio stream."""
+
+
+class AsyncStreamingWrapper(_DeepgramStream, AsyncLLMStream):
+    """Wrapper for an async audio stream."""
+
+
+def _record_response(span: Span, response: Any) -> None:
+    record_span_timing(span, RESPONSE_DURATION)
+    set_response_attributes(span, response)
 
 
 def wrap_sync(
@@ -187,26 +205,26 @@ def wrap_sync(
         span_name: The name of the span to create.
         source_type: Optional type of the source (e.g. "url" or "file").
     """
+    return _wrap_method(tracer, span_name, StreamingWrapper, source_type)
+
+
+def _wrap_method(
+    tracer: Tracer, span_name: str, wrap: Callable[[Span, Any], Any], source_type: Optional[str] = None
+) -> Callable[..., Any]:
+    """Return a wrapper for a method that is called without ``await``, whether or not it returns a stream."""
 
     def wrapper(wrapped: Callable[..., Any], instance: Any, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> Any:
         if should_suppress_instrumentation():
             return wrapped(*args, **kwargs)
-
-        with tracer.start_as_current_span(span_name, kind=SpanKind.CLIENT) as span:
-            try:
-                set_request_attributes(span, kwargs, source_type)
-                start_time = time.time()
-                response = wrapped(*args, **kwargs)
-                end_time = time.time()
-                set_response_attributes(span, response)
-                span.set_attribute("deepgram.response.duration", end_time - start_time)
-                span.set_status(Status(StatusCode.OK))
-                return response
-            except Exception as e:
-                logger.error("netra.instrumentation.libraries.deepgram: %s", e)
-                span.set_status(Status(StatusCode.ERROR, str(e)))
-                span.record_exception(e)
-                raise
+        return trace_stream(
+            tracer,
+            span_name,
+            {},
+            partial(wrapped, *args, **kwargs),
+            lambda span: set_request_attributes(span, kwargs, source_type),
+            _record_response,
+            wrap,
+        )
 
     return wrapper
 
@@ -230,22 +248,14 @@ def wrap_async(
     ) -> Any:
         if should_suppress_instrumentation():
             return await wrapped(*args, **kwargs)
-
-        with tracer.start_as_current_span(span_name, kind=SpanKind.CLIENT) as span:
-            try:
-                set_request_attributes(span, kwargs, source_type)
-                start_time = time.time()
-                response = await wrapped(*args, **kwargs)
-                end_time = time.time()
-                set_response_attributes(span, response)
-                span.set_attribute("deepgram.response.duration", end_time - start_time)
-                span.set_status(Status(StatusCode.OK))
-                return response
-            except Exception as e:
-                logger.error("netra.instrumentation.libraries.deepgram: %s", e)
-                span.set_status(Status(StatusCode.ERROR, str(e)))
-                span.record_exception(e)
-                raise
+        return await atrace_call(
+            tracer,
+            span_name,
+            {},
+            partial(wrapped, *args, **kwargs),
+            lambda span: set_request_attributes(span, kwargs, source_type),
+            _record_response,
+        )
 
     return async_wrapper
 
@@ -258,25 +268,7 @@ def wrap_connect(tracer: Tracer, span_name: str) -> Callable[..., Any]:
         tracer: The OpenTelemetry tracer to use for instrumentation.
         span_name: The name of the span to create.
     """
-
-    def wrapper(wrapped: Callable[..., Any], instance: Any, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> Any:
-        if should_suppress_instrumentation():
-            return wrapped(*args, **kwargs)
-
-        span = tracer.start_span(span_name, kind=SpanKind.CLIENT)
-        start_time = time.time()
-        try:
-            set_request_attributes(span, kwargs)
-            context_manager = wrapped(*args, **kwargs)
-            return ContextManagerProxy(context_manager, span, start_time)
-        except Exception as e:
-            logger.error("netra.instrumentation.libraries.deepgram: %s", e)
-            span.set_status(Status(StatusCode.ERROR, str(e)))
-            span.record_exception(e)
-            span.end()
-            raise
-
-    return wrapper
+    return _wrap_connect(tracer, span_name, ContextManagerProxy)
 
 
 def wrap_connect_async(tracer: Tracer, span_name: str) -> Callable[..., Any]:
@@ -287,24 +279,23 @@ def wrap_connect_async(tracer: Tracer, span_name: str) -> Callable[..., Any]:
         tracer: The OpenTelemetry tracer to use for instrumentation.
         span_name: The name of the span to create.
     """
+    return _wrap_connect(tracer, span_name, AsyncContextManagerProxy)
 
+
+def _wrap_connect(tracer: Tracer, span_name: str, proxy: Callable[[Any, Span], Any]) -> Callable[..., Any]:
     def wrapper(wrapped: Callable[..., Any], instance: Any, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> Any:
         if should_suppress_instrumentation():
             return wrapped(*args, **kwargs)
 
         span = tracer.start_span(span_name, kind=SpanKind.CLIENT)
-        start_time = time.time()
+        record_safely(set_request_attributes, span, kwargs)
         try:
-            set_request_attributes(span, kwargs)
-            # wrapped(*args, **kwargs) returns an async context manager, not a coroutine
-            async_context_manager = wrapped(*args, **kwargs)
-            return AsyncContextManagerProxy(async_context_manager, span, start_time, kwargs)
-        except Exception as e:
-            logger.error("netra.instrumentation.libraries.deepgram: %s", e)
-            span.set_status(Status(StatusCode.ERROR, str(e)))
-            span.record_exception(e)
+            context_manager = wrapped(*args, **kwargs)
+        except BaseException as e:
+            record_failure(span, e)
             span.end()
             raise
+        return proxy(context_manager, span)
 
     return wrapper
 
@@ -316,45 +307,4 @@ def wrap_async_generator(tracer: Tracer) -> Callable[..., Any]:
     Args:
         tracer: The OpenTelemetry tracer to use for instrumentation.
     """
-
-    async def async_wrapper(
-        wrapped: Callable[..., Any], instance: Any, args: Tuple[Any, ...], kwargs: Dict[str, Any]
-    ) -> Any:
-        if should_suppress_instrumentation():
-            generator = wrapped(*args, **kwargs)
-            try:
-                async for chunk in generator:
-                    yield chunk
-            finally:
-                await generator.aclose()
-            return
-
-        span = tracer.start_span(GENERATE_SPAN_NAME, kind=SpanKind.CLIENT)
-        start_time = time.time()
-        generator = None
-        context = None
-        try:
-            context = context_api.attach(set_span_in_context(span))
-            set_request_attributes(span, kwargs)
-            generator = wrapped(*args, **kwargs)
-            async for chunk in generator:
-                yield chunk
-            end_time = time.time()
-            span.set_attribute("deepgram.response.duration", end_time - start_time)
-            span.set_status(Status(StatusCode.OK))
-        except Exception as e:
-            logger.error("netra.instrumentation.libraries.deepgram: %s", e)
-            span.set_status(Status(StatusCode.ERROR, str(e)))
-            span.record_exception(e)
-            raise
-        finally:
-            if generator is not None:
-                await generator.aclose()
-            if context is not None:
-                try:
-                    context_api.detach(context)
-                except ValueError:
-                    pass
-            span.end()
-
-    return async_wrapper
+    return _wrap_method(tracer, GENERATE_SPAN_NAME, AsyncStreamingWrapper)

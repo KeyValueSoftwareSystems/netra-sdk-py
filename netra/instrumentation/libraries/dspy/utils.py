@@ -13,7 +13,6 @@ from uuid import UUID
 from opentelemetry import context as context_api
 from opentelemetry.instrumentation.utils import _SUPPRESS_INSTRUMENTATION_KEY
 from opentelemetry.semconv_ai import SpanAttributes
-from opentelemetry.util.types import AttributeValue
 
 from netra.config import get_attribute_max_len
 from netra.instrumentation.http.headers import (
@@ -233,34 +232,6 @@ def safe_json_dumps(obj: Any) -> str:
     are redacted. A value that can't be read is recorded as its type name.
     """
     return json.dumps(redact_sensitive_arguments(obj))
-
-
-def flatten_attributes(mapping: Mapping[str, Any]) -> Iterator[Tuple[str, AttributeValue]]:
-    """
-    Flatten nested dictionaries and lists into dot-notation attribute key-value pairs.
-
-    Example:
-        {"a": {"b": 1}, "c": [{"d": 2}]} -> [("a.b", 1), ("c.0.d", 2)]
-    """
-    for key, value in mapping.items():
-        if value is None:
-            continue
-        if isinstance(value, Mapping):
-            for sub_key, sub_value in flatten_attributes(value):
-                yield f"{key}.{sub_key}", sub_value
-        elif isinstance(value, list) and any(isinstance(item, Mapping) for item in value):
-            for index, sub_mapping in enumerate(value):
-                if isinstance(sub_mapping, Mapping):
-                    for sub_key, sub_value in flatten_attributes(sub_mapping):
-                        yield f"{key}.{index}.{sub_key}", sub_value
-                else:
-                    yield f"{key}.{index}", sub_mapping
-        else:
-            # Convert to string if it's not a primitive type
-            if isinstance(value, (str, int, float, bool)):
-                yield key, value
-            else:
-                yield key, str(value)
 
 
 def bind_arguments(method: Callable[..., Any], *args: Any, **kwargs: Any) -> Dict[str, Any]:
