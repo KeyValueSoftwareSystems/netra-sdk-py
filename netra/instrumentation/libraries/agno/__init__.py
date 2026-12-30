@@ -19,6 +19,7 @@ from netra.instrumentation.libraries.agno.wrappers import (
     model_aresponse_stream_capture_wrapper,
     model_response_capture_wrapper,
     model_response_stream_capture_wrapper,
+    run_failure_wrapper,
     team_arun_wrapper,
     team_run_wrapper,
     tool_aexecute_wrapper,
@@ -39,6 +40,12 @@ _instruments = ("agno >= 1.0.0",)
 # backend queries key off it -- so it is pinned here rather than derived from
 # ``__name__``, which would silently change the moment this file moves.
 _TRACER_NAME = "netra.instrumentation.agno"
+
+# Called while a run handles the exception that ended it. Private to Agno, and not in every release.
+_RUN_FAILURE_FUNCTIONS = (
+    ("agno.agent._run", "flush_in_flight_messages_on_error"),
+    ("agno.team._run", "flush_in_flight_messages_on_error_team"),
+)
 
 
 def _resolve_memory_target() -> Optional[Tuple[str, str]]:
@@ -132,6 +139,12 @@ class NetraAgnoInstrumentor(BaseInstrumentor):  # type: ignore[misc]
             )
         except Exception as e:
             logger.error("Failed to instrument Agent.run/arun: %s", e)
+
+        for module, function in _RUN_FAILURE_FUNCTIONS:
+            try:
+                wrap_function_wrapper(module, function, run_failure_wrapper)
+            except (AttributeError, ImportError):
+                logger.debug("agno %s.%s not available in the installed agno version; skipping", module, function)
 
         try:
             wrap_function_wrapper(
@@ -272,6 +285,12 @@ class NetraAgnoInstrumentor(BaseInstrumentor):  # type: ignore[misc]
             unwrap("agno.agent.agent", "Agent.arun")
         except (AttributeError, ModuleNotFoundError) as e:
             logger.error("netra.instrumentation.libraries.agno: failed to uninstrument Agent.run/arun: %s", e)
+
+        for module, function in _RUN_FAILURE_FUNCTIONS:
+            try:
+                unwrap(module, function)
+            except (AttributeError, ImportError):
+                logger.debug("agno %s.%s not available in the installed agno version; skipping", module, function)
 
         try:
             unwrap("agno.agent.agent", "Agent.continue_run")

@@ -50,6 +50,12 @@ class AsyncStreamingWrapper(_GroqStream, AsyncLLMStream):
     """Async wrapper for streaming responses (OpenAI-style)."""
 
 
+def _record_raw_stream(span: Span, response: Any) -> None:
+    """Record an HTTP response whose stream the application reads itself. Its first token is still to come."""
+    record_span_timing(span, LLM_RESPONSE_DURATION)
+    set_response_attributes(span, model_as_dict(response))
+
+
 def _record_response(span: Span, response: Any) -> None:
     """Record a complete response and its timings."""
     end_time = time.time()
@@ -76,7 +82,7 @@ def chat_wrapper(tracer: Tracer) -> Callable[..., Any]:
 
         if not kwargs.get("stream"):
             return trace_call(tracer, CHAT_SPAN_NAME, _SPAN_ATTRIBUTES, call, record_request, _record_response)
-        return trace_stream(tracer, CHAT_SPAN_NAME, _SPAN_ATTRIBUTES, call, record_request, _record_response, wrap)
+        return trace_stream(tracer, CHAT_SPAN_NAME, _SPAN_ATTRIBUTES, call, record_request, _record_raw_stream, wrap)
 
     return wrapper
 
@@ -101,7 +107,7 @@ def achat_wrapper(tracer: Tracer) -> Callable[..., Awaitable[Any]]:
         if not kwargs.get("stream"):
             return await atrace_call(tracer, CHAT_SPAN_NAME, _SPAN_ATTRIBUTES, call, record_request, _record_response)
         return await atrace_stream(
-            tracer, CHAT_SPAN_NAME, _SPAN_ATTRIBUTES, call, record_request, _record_response, wrap
+            tracer, CHAT_SPAN_NAME, _SPAN_ATTRIBUTES, call, record_request, _record_raw_stream, wrap
         )
 
     return wrapper

@@ -161,24 +161,38 @@ class TtsWebsocket:
 
 
 class TestCartesiaTts:
+    """Cartesia 2.x. ``test_llm_sdk_integration.py`` has the newer releases."""
+
     def _open(self, tracer: Any, websocket: TtsWebsocket) -> Any:
         return tts_ws_wrapper(tracer)(lambda **kwargs: websocket, None, (), {})
 
-    def test_audio_is_read(self, tracer: Any, exporter: Any) -> None:
+    def test_each_request_has_its_own_span(self, tracer: Any, exporter: Any) -> None:
         websocket = TtsWebsocket()
         with self._open(tracer, websocket) as opened:
             assert opened.connect() == "connected"
-            assert list(opened.send(model_id="sonic-3", transcript="hi")) == [b"audio 1", b"audio 2"]
+            for transcript in ("hi", "there"):
+                assert list(opened.send(model_id="sonic-3", transcript=transcript)) == [b"audio 1", b"audio 2"]
 
         assert websocket.is_closed
-        assert _span(exporter).attributes["gen_ai.request.model"] == "sonic-3"
-        assert _span(exporter).status.status_code == StatusCode.UNSET
+        spans = exporter.get_finished_spans()
+        assert [span.attributes["gen_ai.usage.prompt.character_count"] for span in spans] == [2, 5]
+        assert {span.attributes["gen_ai.request.model"] for span in spans} == {"sonic-3"}
+        assert {span.status.status_code for span in spans} == {StatusCode.OK}
 
     def test_whole_audio(self, tracer: Any, exporter: Any) -> None:
         """``stream=False`` returned a generator instead of the audio."""
         assert self._open(tracer, TtsWebsocket()).send(stream=False) == b"all audio"
 
         assert len(exporter.get_finished_spans()) == 1
+
+    def test_opening_fails(self, tracer: Any, exporter: Any) -> None:
+        def fail(**kwargs: Any) -> None:
+            raise ConnectionError("refused")
+
+        with pytest.raises(ConnectionError, match="refused"):
+            tts_ws_wrapper(tracer)(fail, None, (), {})
+
+        assert _exception_messages(_span(exporter)) == ["refused"]
 
     def test_provider_fails(self, tracer: Any, exporter: Any) -> None:
         opened = self._open(tracer, TtsWebsocket(ConnectionError("lost")))
@@ -188,16 +202,28 @@ class TestCartesiaTts:
         assert _span(exporter).status.status_code == StatusCode.ERROR
         assert _exception_messages(_span(exporter)) == ["lost"]
 
+    def test_app_raises_while_reading(self, tracer: Any, exporter: Any) -> None:
+        with pytest.raises(ValueError, match="app failed"):
+            with self._open(tracer, TtsWebsocket()) as opened:
+                for _ in opened.send(transcript="hi"):
+                    raise ValueError("app failed")
+
+        assert _span(exporter).status.status_code == StatusCode.ERROR
+        assert _exception_messages(_span(exporter)) == ["app failed"]
+
+    def test_second_request_after_one_stopped_early(self, tracer: Any, exporter: Any) -> None:
+        with self._open(tracer, TtsWebsocket()) as opened:
+            next(opened.send(transcript="hi"))
+            assert len(list(opened.send(transcript="there"))) == 2
+
+        cancelled, complete = sorted(exporter.get_finished_spans(), key=lambda span: span.start_time)
+        assert cancelled.attributes["netra.entity.cancelled"] is True
+        assert complete.status.status_code == StatusCode.OK
+
     def test_stopped_early(self, tracer: Any, exporter: Any) -> None:
         opened = self._open(tracer, TtsWebsocket())
         for _ in opened.send(transcript="hi"):
             break
-        gc.collect()
-
-        assert _span(exporter).attributes["netra.entity.cancelled"] is True
-
-    def test_dropped(self, tracer: Any, exporter: Any) -> None:
-        self._open(tracer, TtsWebsocket())
         gc.collect()
 
         assert _span(exporter).attributes["netra.entity.cancelled"] is True

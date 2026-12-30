@@ -1,5 +1,6 @@
 import json
 import re
+import sys
 import time
 from collections.abc import Awaitable
 from functools import partial
@@ -63,6 +64,7 @@ from netra.instrumentation.message_builder import (
 )
 from netra.instrumentation.span_utils import record_span_timing, should_send_prompts
 from netra.netra_logger import get_logger
+from netra.span_lifecycle import exception_message
 from netra.span_wrapper import SpanType
 
 logger = get_logger(__name__)
@@ -83,6 +85,9 @@ AGENTOS_RUN_SPAN = "agno.agentos.run"
 # What the names of the events about a run itself start with. A team's stream can also carry the
 # events of its members' runs.
 _RUN_EVENT_PREFIXES = {"agent": "Run", "team": "TeamRun", "workflow": "Workflow"}
+
+# The context entry with a list, for the reasons of the current run's failure
+_RUN_ERRORS_KEY = context_api.create_key("netra-agno-run-errors")
 
 _AGENTOS_RUN_PATH_RE = re.compile(r"^/(agents|teams|workflows)/([^/]+)/runs$")
 _AGENTOS_ENTITY_TYPE_MAP = {"agents": "agent", "teams": "team", "workflows": "workflow"}
@@ -295,8 +300,28 @@ class AsyncLlmSpanStreamingWrapper(_ModelStream, AsyncLLMStream):
     """Async streaming wrapper for LLM model spans."""
 
 
-def _record_run_response(span: Span, response: Any) -> None:
+def run_failure_wrapper(
+    wrapped: Callable[..., Any], instance: Any, args: Tuple[Any, ...], kwargs: Dict[str, Any]
+) -> Any:
+    """Wrap the function that Agno calls while it handles the exception that ended a run.
+
+    Agno returns the failed run without that exception, and only has its text in ``content`` if
+    the model had not replied yet.
+    """
+    errors: Any = context_api.get_value(_RUN_ERRORS_KEY)
+    error = sys.exc_info()[1]
+    if errors is not None and error is not None:
+        errors.append(exception_message(error))
+    return wrapped(*args, **kwargs)
+
+
+def _record_run_response(errors: List[str], span: Span, response: Any) -> None:
     """Record what a run returned.
+
+    Args:
+        errors: Why the run failed, as far as Agno has shown it.
+        span: The span of the run.
+        response: What the run returned.
 
     Raises:
         ProviderError: When the run failed or was cancelled. Agno returns that instead of raising it.
@@ -305,7 +330,11 @@ def _record_run_response(span: Span, response: Any) -> None:
     status = getattr(response, "status", None)
     status = getattr(status, "value", status)
     if status == "ERROR":
-        raise ProviderError(str(getattr(response, "content", None) or "The run failed"))
+        reason: Any = None
+        if should_send_prompts():
+            # Older releases don't show the reason: their ``content`` has it, or the reply if there was one.
+            reason = errors[-1] if errors else getattr(response, "content", None)
+        raise ProviderError(str(reason or "The run failed"))
     if status == "CANCELLED":
         raise ProviderCancelled("The run was cancelled")
 
@@ -335,7 +364,22 @@ def _make_run_wrapper(span_prefix: str, entity_type: str, is_async: bool = False
                 return wrapped(*args, **kwargs)
             span_name = _get_span_name(instance, span_prefix)
             attributes = {"llm.request.type": entity_type}
-            call = partial(wrapped, *args, **kwargs)
+            errors: List[str] = []
+            record_response = partial(_record_run_response, errors)
+
+            def call() -> Any:
+                token = context_api.attach(context_api.set_value(_RUN_ERRORS_KEY, errors))
+                try:
+                    return wrapped(*args, **kwargs)
+                finally:
+                    context_api.detach(token)
+
+            async def acall() -> Any:
+                token = context_api.attach(context_api.set_value(_RUN_ERRORS_KEY, errors))
+                try:
+                    return await wrapped(*args, **kwargs)
+                finally:
+                    context_api.detach(token)
 
             def record_request(span: Span) -> None:
                 set_request_attributes(span, instance, args, kwargs, entity_type)
@@ -345,14 +389,14 @@ def _make_run_wrapper(span_prefix: str, entity_type: str, is_async: bool = False
             if is_streaming is None:
                 is_streaming = getattr(instance, "stream", None)
             if is_async and not is_streaming:
-                return atrace_call(tracer, span_name, attributes, call, record_request, _record_run_response)
+                return atrace_call(tracer, span_name, attributes, acall, record_request, record_response)
             return trace_stream(
                 tracer,
                 span_name,
                 attributes,
                 call,
                 record_request,
-                _record_run_response,
+                record_response,
                 partial(stream_class, entity_type=entity_type),
             )
 

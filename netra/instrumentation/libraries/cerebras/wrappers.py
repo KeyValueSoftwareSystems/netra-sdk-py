@@ -59,6 +59,12 @@ class AsyncStreamingWrapper(_CerebrasStream, AsyncLLMStream):
     """Async wrapper for streaming responses"""
 
 
+def _record_raw_stream(span: Span, response: Any) -> None:
+    """Record an HTTP response whose stream the application reads itself. Its first token is still to come."""
+    record_span_timing(span, LLM_RESPONSE_DURATION)
+    set_response_attributes(span, response)
+
+
 def _record_response(span: Span, response: Any) -> None:
     """Record a complete response and its timings."""
     end_time = time.time()
@@ -86,7 +92,7 @@ def _sync_wrapper(tracer: Tracer, span_name: str, request_type: LLMRequestTypeVa
 
         if not _detect_streaming(args, kwargs):
             return trace_call(tracer, span_name, attributes, call, record_request, _record_response)
-        return trace_stream(tracer, span_name, attributes, call, record_request, _record_response, wrap)
+        return trace_stream(tracer, span_name, attributes, call, record_request, _record_raw_stream, wrap)
 
     return wrapper
 
@@ -111,7 +117,7 @@ def _async_wrapper(tracer: Tracer, span_name: str, request_type: LLMRequestTypeV
 
         if not _detect_streaming(args, kwargs):
             return await atrace_call(tracer, span_name, attributes, call, record_request, _record_response)
-        return await atrace_stream(tracer, span_name, attributes, call, record_request, _record_response, wrap)
+        return await atrace_stream(tracer, span_name, attributes, call, record_request, _record_raw_stream, wrap)
 
     return wrapper
 

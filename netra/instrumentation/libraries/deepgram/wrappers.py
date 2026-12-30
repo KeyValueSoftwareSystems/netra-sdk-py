@@ -175,6 +175,9 @@ class _DeepgramStream(BaseLLMStream):
     _duration_attribute = RESPONSE_DURATION
     _chunk_event = None
 
+    def _apply_response_attributes(self) -> None:
+        self._self_span.set_attribute("netra.span.type", "GENERATION")
+
 
 class StreamingWrapper(_DeepgramStream, LLMStream):
     """Wrapper for a sync audio stream."""

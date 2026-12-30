@@ -6,14 +6,17 @@ runs the same against the real SDKs.
 """
 
 import asyncio
+import copy
 import gc
 import json
+import time
+import weakref
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional
 
 import pytest
 from opentelemetry import trace
-from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace import Span, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import StatusCode
@@ -32,6 +35,7 @@ from netra.instrumentation.libraries.google_genai import wrappers as genai_wrapp
 from netra.instrumentation.libraries.groq import wrappers as groq_wrappers
 from netra.instrumentation.libraries.litellm import wrappers as litellm_wrappers
 from netra.instrumentation.libraries.openai import wrappers as openai_wrappers
+from netra.instrumentation.llm_common import BaseLLMStream
 
 
 class NotGiven:
@@ -637,6 +641,50 @@ class TestTransparency:
 
         assert [span.status.status_code for span in exporter.get_finished_spans()] == [StatusCode.OK] * 2
 
+    def test_status_that_cannot_be_set_reaches_no_one(
+        self, reader: Reader, provider: Provider, exporter: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def fail(*args: Any, **kwargs: Any) -> None:
+            raise RuntimeError("telemetry failed")
+
+        monkeypatch.setattr(Span, "set_status", fail)
+        stream, _ = reader.open(provider.chunks())
+
+        assert reader.read(stream) == provider.chunks()
+        assert reader.call("not a stream") == "not a stream"
+        assert len([span for span in exporter.get_finished_spans() if _is_of(span, provider)]) == 2
+
+    def test_stream_that_cannot_be_wrapped(
+        self, reader: Reader, provider: Provider, exporter: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def fail(*args: Any, **kwargs: Any) -> None:
+            raise RuntimeError("telemetry failed")
+
+        monkeypatch.setattr(BaseLLMStream, "__init__", fail)
+        stream, response = reader.open(provider.chunks())
+
+        assert stream is response
+        assert _only_span(exporter, provider).status.status_code == StatusCode.OK
+
+    def test_copy(self, reader: Reader, provider: Provider, exporter: Any) -> None:
+        stream, _ = reader.open(provider.chunks())
+
+        assert reader.read(copy.copy(stream)) == provider.chunks()
+        assert _only_span(exporter, provider).status.status_code == StatusCode.OK
+
+    def test_app_sets_attributes(self, reader: Reader, provider: Provider, exporter: Any) -> None:
+        """Also on a generator, which takes no attributes itself."""
+
+        async def agenerate() -> Any:
+            yield None
+
+        response = agenerate() if reader._is_async else iter(())
+        stream = reader.call(response)
+        stream.request_id = "r-1"
+
+        assert stream.request_id == "r-1"
+        assert not hasattr(stream, "missing")
+
     def test_stream_object_keeps_its_type_and_attributes(self, reader: Reader, provider: Provider) -> None:
         stream, inner = reader.open(provider.chunks())
 
@@ -649,6 +697,19 @@ class TestTransparency:
 
         assert reader.call(raw) is raw
         _assert_ok(_only_span(exporter, provider))
+
+
+@pytest.mark.parametrize("provider", [OPENAI], ids=lambda provider: provider.name)
+@pytest.mark.parametrize("code,status", [(0, StatusCode.UNSET), (1, StatusCode.ERROR)])
+@sync_and_async
+def test_app_exits_while_reading(
+    reader: Reader, provider: Provider, exporter: Any, code: int, status: StatusCode
+) -> None:
+    stream, _ = reader.open(provider.chunks())
+    with pytest.raises(SystemExit):
+        reader.read_in_with_block(stream, limit=1, error=SystemExit(code))
+
+    assert _only_span(exporter, provider).status.status_code == status
 
 
 @every_provider
@@ -776,6 +837,31 @@ def test_cohere_reports_a_failure_in_its_last_event(
     assert _output_text(span) == "Hello"
 
 
+@pytest.mark.parametrize("provider", [MISTRAL, COHERE], ids=lambda provider: provider.name)
+@sync_and_async
+def test_chunks_leave_no_events_on_the_span(reader: Reader, provider: Provider, exporter: Any) -> None:
+    """The events had no content, and a span keeps only its last 128."""
+    stream, _ = reader.open(provider.chunks())
+    reader.read(stream)
+
+    assert _only_span(exporter, provider).events == ()
+
+
+@pytest.mark.parametrize("provider", [GEMINI], ids=lambda provider: provider.name)
+@pytest.mark.parametrize("reason", ["CONTINUATION", "FINISH_REASON_UNSPECIFIED"])
+@sync_and_async
+def test_gemini_reply_with_more_to_come_is_not_complete(
+    reader: Reader, provider: Provider, exporter: Any, reason: str
+) -> None:
+    chunk, *rest = _gemini_chunks()
+    chunk.candidates[0].finish_reason = reason
+    stream, _ = reader.open([chunk, *rest])
+    reader.read(stream, limit=1)
+    reader.close(stream)
+
+    _assert_cancelled(_only_span(exporter, provider))
+
+
 FUNCTION_CALL = {"type": "function_call", "name": "get", "arguments": '{"a": 1}', "call_id": "call_a"}
 REASONING = {"type": "reasoning", "content": None, "summary": [{"type": "summary_text", "text": "thinking"}]}
 RESPONSES_PROVIDERS = pytest.mark.parametrize(
@@ -814,6 +900,30 @@ class TestResponsesApi:
         _assert_cancelled(span)
         assert json.loads(span.attributes["output"]) == [RECORDED_CALL]
 
+    def test_generated_image_is_not_kept(self, reader: Reader, provider: Provider, exporter: Any) -> None:
+        class Image(str):
+            """A string that a weak reference can point to."""
+
+        image = Image("aGk=")
+        item = {"type": "image_generation_call", "result": image}
+        reference = weakref.ref(image)
+        stream, response = reader.open([{"type": "response.output_item.done", "output_index": 0, "item": item}])
+        reader.next(stream)
+        del image, item
+        response._chunks = iter(())
+        gc.collect()
+
+        assert reference() is None
+
+    def test_long_reply_is_read_in_linear_time(self, reader: Reader, provider: Provider, exporter: Any) -> None:
+        """Joining the text again for each piece took over ten seconds here, instead of a fraction of one."""
+        delta = {"type": "response.output_text.delta", "output_index": 0, "delta": "x" * 4000}
+        stream, _ = reader.open([delta] * 12000)
+        start = time.process_time()
+        reader.read(stream, limit=12000)
+
+        assert time.process_time() - start < 5
+
     def test_failed_response(self, reader: Reader, provider: Provider, exporter: Any) -> None:
         error = {"code": "server_error", "message": "overloaded"}
         events = [*_response_events()[:3], _final_event(status="failed", error=error)]
@@ -830,6 +940,24 @@ class TestResponsesApi:
         reader.read(stream)
 
         _assert_failed(_only_span(exporter, provider), "rate_limit: slow down")
+
+    def test_error_event_of_a_cancelled_stream(self, reader: Reader, provider: Provider, exporter: Any) -> None:
+        """What the provider reported explains the end better than the cancellation that followed."""
+        event = {"type": "error", "code": "rate_limit", "message": "slow down", "param": None}
+        stream, _ = reader.open([event], asyncio.CancelledError())
+        with pytest.raises(asyncio.CancelledError):
+            reader.read(stream)
+
+        _assert_failed(_only_span(exporter, provider), "rate_limit: slow down")
+
+    def test_time_to_first_token(self, reader: Reader, provider: Provider, exporter: Any) -> None:
+        created, delta, *_ = _response_events()
+        for events, is_recorded in (([created], False), ([created, delta], True)):
+            exporter.clear()
+            stream, _ = reader.open(events)
+            reader.read(stream)
+            attributes = _only_span(exporter, provider).attributes
+            assert ("gen_ai.performance.time_to_first_token" in attributes) is is_recorded
 
     def test_incomplete_response(self, reader: Reader, provider: Provider, exporter: Any) -> None:
         details = {"reason": "max_output_tokens"}

@@ -1,12 +1,11 @@
 import inspect
 import time
 from types import FrameType
-from typing import Any, AsyncIterator, Callable, Dict, NamedTuple, Optional
+from typing import Any, AsyncIterator, Callable, Dict, Optional
 
 from opentelemetry import context as context_api
 from opentelemetry.semconv_ai import SpanAttributes
 from opentelemetry.trace import Span, SpanKind, Tracer, set_span_in_context
-from opentelemetry.trace.status import Status, StatusCode
 
 from netra.instrumentation.libraries.pydantic_ai.utils import (
     MAX_ARGS_LENGTH,
@@ -16,30 +15,25 @@ from netra.instrumentation.libraries.pydantic_ai.utils import (
     _safe_set_attribute,
     _set_assistant_response_content,
     _set_content_attribute,
-    _set_run_usage,
     _set_timing_attributes,
     _user_message,
     get_node_span_name,
+    reply_in_traceback,
+    set_model_response_attributes,
     set_node_attributes,
     set_pydantic_request_attributes,
     set_pydantic_response_attributes,
+    set_usage_attributes,
     should_suppress_instrumentation,
 )
-from netra.instrumentation.llm_common import record_safely
+from netra.instrumentation.llm_common import record_ok, record_safely
 from netra.netra_logger import get_logger
 
 logger = get_logger(__name__)
 
 
-class _Run(NamedTuple):
-    """The ``run`` or ``run_stream`` call that an iteration belongs to."""
-
-    span: Span  # Records the tokens of all model calls of the run
-    is_stream: bool
-
-
-# The context entry with the ``_Run`` in progress
-_RUN_KEY = context_api.create_key("netra-pydantic-ai-run")
+# The context entry with the ``InstrumentedStreamedRunResult`` that is being entered
+_STREAM_KEY = context_api.create_key("netra-pydantic-ai-stream")
 
 
 def _infer_agent_name(agent: Any, wrapper_frame: Optional[FrameType], kwargs: Dict[str, Any]) -> Dict[str, Any]:
@@ -60,14 +54,29 @@ def _infer_agent_name(agent: Any, wrapper_frame: Optional[FrameType], kwargs: Di
 
 
 class InstrumentedAgentRun:
-    """Wrapper for AgentRun that creates spans for each node iteration"""
+    """Wrapper for AgentRun that creates spans for each node iteration.
 
-    def __init__(self, agent_run: Any, tracer: Tracer, parent_span: Any, run: Optional[_Run] = None) -> None:
+    The tokens of each model reply are recorded once, with the model that sent it: on the span of the
+    node that handles the reply, or on a span of its own when no such node is seen. That is the case for a
+    reply that Pydantic AI rejects and asks for again, for the last reply of a failed run, and for
+    ``run_stream``, which does not show its nodes.
+    """
+
+    def __init__(
+        self,
+        agent_run: Any,
+        tracer: Tracer,
+        parent_span: Any,
+        stream: Optional["InstrumentedStreamedRunResult"] = None,
+    ) -> None:
         self._agent_run = agent_run
         self._tracer = tracer
         self._parent_span = parent_span  # Keep reference to parent span
-        self._run = run
+        self._stream = stream  # The ``run_stream`` call that this iteration belongs to
         self._context = set_span_in_context(parent_span)
+        self._recorded_step = 0
+        self._passed_in_message: Any = None  # May be a reply of an earlier run
+        record_safely(self._skip_passed_in_messages)
 
     async def __aenter__(self) -> "InstrumentedAgentRun":
         # Enter the original agent run context
@@ -84,12 +93,6 @@ class InstrumentedAgentRun:
     async def _instrumented_iter(self) -> AsyncIterator[Any]:
         """Async iterator that creates spans for each node"""
         async for node in self._agent_run:
-            if self._run is not None and self._run.is_stream:
-                # The library may never read the next node, which would leave a current span behind.
-                self._record_node(node)
-                yield node
-                continue
-
             # Create span for this node as child of parent span
             span_name = get_node_span_name(node)
             with self._tracer.start_as_current_span(
@@ -101,24 +104,78 @@ class InstrumentedAgentRun:
             ) as span:
                 try:
                     self._set_node_attributes(span, node)
-                    span.set_status(Status(StatusCode.OK))
+                    record_ok(span)
                     yield node
                 except Exception as e:
                     _handle_span_error(span, e)
                     raise
 
     def _set_node_attributes(self, span: Span, node: Any) -> None:
-        record_safely(set_node_attributes, span, node, self._run is None)
+        record_safely(self._record_new_reply, span, node)
+        record_safely(set_node_attributes, span, node)
 
         # For End nodes, also set assistant message on parent span
         if "End" in type(node).__name__:
             record_safely(self._set_assistant_message_on_parent, node)
 
+    def _skip_passed_in_messages(self) -> None:
+        state = self._agent_run.ctx.state
+        self._recorded_step = state.run_step
+        self._passed_in_message = state.message_history[-1] if state.message_history else None
+
+    def _record_new_reply(self, node_span: Optional[Span] = None, node: Any = None) -> None:
+        """Record the reply to the last model request, unless that is already done.
+
+        Each request is a step of the run, and its reply is the last message until the next request.
+        """
+        state = self._agent_run.ctx.state
+        if state.run_step == self._recorded_step or not state.message_history:
+            return
+        reply = state.message_history[-1]
+        if type(reply).__name__ != "ModelResponse" or reply is self._passed_in_message:
+            return
+        self._recorded_step = state.run_step
+        if node_span is not None and _safe_get_attribute(node, "model_response") is reply:
+            set_usage_attributes(node_span, _safe_get_attribute(reply, "usage"))
+        else:
+            self._record_reply(reply)
+
+    def record_last_reply(self, error: Optional[BaseException] = None) -> None:
+        """Record a reply that is left at the end of the run, if there is one."""
+        if self._stream is not None and self._stream.result is not None:
+            self._record_streamed_reply(self._stream.result)
+            return
+        self._record_new_reply()
+        state = self._agent_run.ctx.state
+        if error is not None and state.run_step != self._recorded_step:
+            reply = reply_in_traceback(error, state)
+            if reply is not None:
+                self._recorded_step = state.run_step
+                self._record_reply(reply)
+
+    def _record_streamed_reply(self, result: Any) -> None:
+        """Record the reply that ``run_stream`` gave to the application, once it is complete."""
+        response = _safe_get_attribute(result, "_stream_response")
+        if response is None:
+            self._record_new_reply()  # The run ended without streaming an answer
+            return
+        step = self._agent_run.ctx.state.run_step
+        if step != self._recorded_step:
+            self._recorded_step = step
+            self._record_reply(response.response if hasattr(response, "response") else response.get())
+
+    def _record_reply(self, reply: Any) -> None:
+        span = self._tracer.start_span("pydantic_ai.model_response", context=self._context, kind=SpanKind.INTERNAL)
+        record_safely(set_model_response_attributes, span, reply)
+        record_safely(set_usage_attributes, span, _safe_get_attribute(reply, "usage"))
+        record_ok(span)
+        span.end()
+
     def _record_node(self, node: Any) -> None:
         """Record a node with a span that is never current."""
         span = self._tracer.start_span(get_node_span_name(node), context=self._context, kind=SpanKind.INTERNAL)
         self._set_node_attributes(span, node)
-        span.set_status(Status(StatusCode.OK))
+        record_ok(span)
         span.end()
 
     def _set_assistant_message_on_parent(self, node: Any) -> None:
@@ -137,6 +194,10 @@ class InstrumentedAgentRun:
     async def next(self, node: Any = None) -> Any:
         """Manual iteration with instrumentation"""
         if hasattr(self._agent_run, "next"):
+            if self._stream is not None and self._stream.result is not None:
+                # Pydantic AI ends the run after the application has read the whole reply. The context
+                # managers may never be left: ``run_stream_sync`` does not in 1.x.
+                record_safely(self.record_last_reply)
             next_node = await self._agent_run.next(node)
             # Create span for the returned node
             if next_node:
@@ -153,6 +214,8 @@ class InstrumentedAgentRun:
     @property
     def ctx(self) -> Any:
         """Access to the context"""
+        # ``run_stream`` reads this before each step, and that is all it shows of its steps.
+        record_safely(self._record_new_reply)
         return getattr(self._agent_run, "ctx", None)
 
     def __getattr__(self, name: str) -> Any:
@@ -192,17 +255,14 @@ def agent_run_wrapper(tracer: Tracer) -> Callable[..., Any]:
             ) as span:
                 record_safely(_record_run_request, span, args, kwargs, "agent.run")
                 start_time = time.time()
-                token = context_api.attach(context_api.set_value(_RUN_KEY, _Run(span, is_stream=False)))
                 try:
                     result = await wrapped(*args, **kwargs)
                 except BaseException as e:
                     _handle_span_error(span, e)
                     raise
-                finally:
-                    context_api.detach(token)
 
                 record_safely(_record_run_result, span, result, start_time)
-                span.set_status(Status(StatusCode.OK))
+                record_ok(span)
                 return result
 
         return async_wrapper()
@@ -211,7 +271,7 @@ def agent_run_wrapper(tracer: Tracer) -> Callable[..., Any]:
 
 
 def agent_run_sync_wrapper(tracer: Tracer) -> Callable[..., Any]:
-    """Wrapper for Agent.run_sync method. It calls Agent.run, whose span has the tokens of the run."""
+    """Wrapper for Agent.run_sync method. It calls Agent.run."""
 
     def wrapper(wrapped: Callable, instance: Any, args: tuple, kwargs: dict) -> Any:  # type: ignore[type-arg]
         if should_suppress_instrumentation():
@@ -232,7 +292,7 @@ def agent_run_sync_wrapper(tracer: Tracer) -> Callable[..., Any]:
                 _handle_span_error(span, e)
                 raise
             record_safely(_record_run_result, span, result, start_time)
-            span.set_status(Status(StatusCode.OK))
+            record_ok(span)
             return result
 
     return wrapper
@@ -247,17 +307,18 @@ class InstrumentedAgentRunContext:
         self._args = args
         self._kwargs = kwargs
         self._span: Any = None
-        self._run: Any = None
         self._entered_run: Any = None
         self._context_token: Any = None
 
     async def __aenter__(self) -> InstrumentedAgentRun:
-        self._run = context_api.get_value(_RUN_KEY)
+        stream: Any = context_api.get_value(_STREAM_KEY)
+        if stream is not None and not stream.start_iterating():
+            stream = None
         start_time = time.time()
         # Not current yet: the library may open its own context first
         self._span = self._tracer.start_span("pydantic_ai.agent.iter", kind=SpanKind.CLIENT)
         try:
-            self._entered_run = await self._agent_run.__aenter__()
+            agent_run = await self._agent_run.__aenter__()
         except BaseException as e:
             _handle_span_error(self._span, e)
             self._span.end()
@@ -267,13 +328,14 @@ class InstrumentedAgentRunContext:
 
         # Make the span current, so that the spans of the nodes and of the model calls are its children.
         # An agent that one of this agent's tools runs is not part of this run.
-        context = context_api.set_value(_RUN_KEY, None, set_span_in_context(self._span))
+        context = context_api.set_value(_STREAM_KEY, None, set_span_in_context(self._span))
         self._context_token = context_api.attach(context)
-        return InstrumentedAgentRun(self._entered_run, self._tracer, self._span, self._run)
+        entered_run = InstrumentedAgentRun(agent_run, self._tracer, self._span, stream)
+        self._entered_run = entered_run
+        return entered_run
 
     async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> Any:
-        if self._run is not None:
-            record_safely(_set_run_usage, self._run.span, self._entered_run)
+        record_safely(self._entered_run.record_last_reply, exc_val)
         error = exc_val
         try:
             # Exit the original agent run context
@@ -283,11 +345,12 @@ class InstrumentedAgentRunContext:
             raise
         finally:
             if error is None:
-                self._span.set_status(Status(StatusCode.OK))
+                record_ok(self._span)
             else:
                 _handle_span_error(self._span, error)
             context_api.detach(self._context_token)
             self._span.end()
+            error = exc_val = None  # The traceback of the error has this frame, which would keep both in memory
 
 
 def agent_iter_wrapper(tracer: Tracer) -> Callable[..., Any]:
@@ -296,7 +359,6 @@ def agent_iter_wrapper(tracer: Tracer) -> Callable[..., Any]:
     def wrapper(wrapped: Callable, instance: Any, args: tuple, kwargs: dict) -> Any:  # type: ignore[type-arg]
         if should_suppress_instrumentation():
             return wrapped(*args, **kwargs)
-        kwargs = _infer_agent_name(instance, inspect.currentframe(), kwargs)
         return InstrumentedAgentRunContext(wrapped(*args, **kwargs), tracer, args, kwargs)
 
     return wrapper
@@ -311,12 +373,19 @@ class InstrumentedStreamedRunResult:
 
     def __init__(self, streamed_result: Any, tracer: Tracer, args: Any, kwargs: Dict[str, Any]) -> None:
         self._streamed_result = streamed_result
+        self.result: Any = None  # The library's result, once entered
+        self._is_iterating = False
         self._tracer = tracer
         self._args = args
         self._kwargs = kwargs
         self._span: Any = None
         self._context_token: Any = None
         self._start_time = 0.0
+
+    def start_iterating(self) -> bool:
+        """Return whether the caller is the iteration of this run, which is the first one to ask."""
+        is_first, self._is_iterating = not self._is_iterating, True
+        return is_first
 
     async def __aenter__(self) -> Any:
         self._start_time = time.time()
@@ -325,13 +394,14 @@ class InstrumentedStreamedRunResult:
         )
         record_safely(_record_run_request, self._span, self._args, self._kwargs, "agent.run_stream")
         self._context_token = context_api.attach(
-            context_api.set_value(_RUN_KEY, _Run(self._span, is_stream=True), set_span_in_context(self._span))
+            context_api.set_value(_STREAM_KEY, self, set_span_in_context(self._span))
         )
         try:
-            return await self._streamed_result.__aenter__()
+            self.result = await self._streamed_result.__aenter__()
         except BaseException as e:
             self._end(e)
             raise
+        return self.result
 
     async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> Any:
         error = exc_val
@@ -342,12 +412,13 @@ class InstrumentedStreamedRunResult:
             raise
         finally:
             self._end(error)
+            error = exc_val = None  # The traceback of the error has this frame, which would keep both in memory
 
     def _end(self, error: Optional[BaseException]) -> None:
         context_api.detach(self._context_token)
         record_safely(_set_timing_attributes, self._span, self._start_time, time.time())
         if error is None:
-            self._span.set_status(Status(StatusCode.OK))
+            record_ok(self._span)
         else:
             _handle_span_error(self._span, error)
         self._span.end()
@@ -409,7 +480,7 @@ def tool_function_wrapper(tracer: Tracer) -> Callable:  # type: ignore[type-arg]
                 if hasattr(result, "usage") or hasattr(result, "output"):
                     set_pydantic_response_attributes(span, result)
 
-                span.set_status(Status(StatusCode.OK))
+                record_ok(span)
                 return result
 
             except Exception as e:

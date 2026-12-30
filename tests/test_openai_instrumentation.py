@@ -47,7 +47,7 @@ class TestNetraOpenAIInstrumentor:
 
         mock_get_tracer.assert_called_once()
         # chat x2, embeddings x2, responses x2, decisions x2
-        assert mock_wrap_function.call_count == 8
+        assert mock_wrap_function.call_count == 12
 
     @patch("netra.instrumentation.libraries.openai.get_tracer")
     @patch("netra.instrumentation.libraries.openai.wrap_function_wrapper")
@@ -63,7 +63,7 @@ class TestNetraOpenAIInstrumentor:
         mock_get_tracer.assert_called_once_with(
             "netra.instrumentation.openai", mock_get_tracer.call_args[0][1], mock_tracer_provider
         )
-        assert mock_wrap_function.call_count == 8
+        assert mock_wrap_function.call_count == 12
 
     @patch("netra.instrumentation.libraries.openai.unwrap")
     def test_uninstrument(self, mock_unwrap):
@@ -72,8 +72,8 @@ class TestNetraOpenAIInstrumentor:
 
         instrumentor._uninstrument()
 
-        # chat x2, completions x2, embeddings x2, responses x2, decisions x2
-        assert mock_unwrap.call_count == 10
+        # chat x2, completions x2, embeddings x2, responses x2, stream helpers x4, decisions x2
+        assert mock_unwrap.call_count == 14
 
 
 class TestWrappers:
@@ -1002,8 +1002,8 @@ class TestDecisionsInstrumentor:
         NetraOpenAIInstrumentor()._instrument()
 
         mock_logger.error.assert_not_called()
-        # The other six targets were still wrapped.
-        assert mock_wrap_function.call_count == 7
+        # The other targets were still wrapped.
+        assert mock_wrap_function.call_count == 11
 
     @patch("netra.instrumentation.libraries.openai.unwrap")
     def test_uninstrument_unwraps_decision_classes(self, mock_unwrap):

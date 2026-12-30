@@ -16,12 +16,17 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from opentelemetry.trace import StatusCode
 
 from netra.instrumentation.libraries.agno import NetraAgnoInstrumentor
-from netra.instrumentation.libraries.agno.wrappers import agent_run_wrapper, tool_aexecute_wrapper
+from netra.instrumentation.libraries.agno.wrappers import (
+    agent_run_wrapper,
+    tool_aexecute_wrapper,
+    workflow_run_wrapper,
+)
 
 _EXPORTER = InMemorySpanExporter()
 _PROVIDER = TracerProvider()
 _PROVIDER.add_span_processor(SimpleSpanProcessor(_EXPORTER))
 
+pytestmark = pytest.mark.usefixtures("loopback_only")
 both = pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 
 
@@ -168,6 +173,35 @@ class TestInstalledAgno:
         _assert_cancelled(spans["fake-model"])
         assert spans["agno.agent.run.greeter"].attributes["output"] == "Hel"
 
+    @pytest.mark.parametrize("is_content_on,message", [(True, "not allowed"), (False, "The run failed")])
+    @pytest.mark.parametrize("entity", ["agent", "team"])
+    @both
+    def test_rejected_reply_is_not_the_error(
+        self,
+        is_async: bool,
+        entity: str,
+        is_content_on: bool,
+        message: str,
+        spans: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Agno returns the reply that a check rejected, where it otherwise has the error text."""
+        from agno.exceptions import OutputCheckError
+        from agno.team import Team
+
+        def reject(run_output: Any) -> None:
+            raise OutputCheckError("not allowed")
+
+        monkeypatch.setenv("TRACELOOP_TRACE_CONTENT", str(is_content_on).lower())
+        runner = self._agent(post_hooks=[reject])
+        if entity == "team":
+            runner = Team(members=[self._agent()], name="greeter", model=runner.model, post_hooks=[reject])
+        assert self._run(runner, is_async).content == "Hello"
+
+        _assert_failed(spans[f"agno.{entity}.run.greeter"], message)
+        exported = str([span.to_json() for span in _EXPORTER.get_finished_spans()])
+        assert ("Hello" in exported) is is_content_on
+
 
 def _event(name: str, content: Any = None) -> Any:
     return SimpleNamespace(event=name, content=content)
@@ -192,6 +226,26 @@ def test_last_event_decides_the_outcome(last_event: Any, outcome: Any, spans: An
 
     span = spans["agno.agent.run.greeter"]
     assert (span.status.status_code, span.attributes.get("netra.entity.cancelled")) == outcome
+
+
+def test_stream_left_after_a_pause_is_complete(spans: Any) -> None:
+    """A run that waits for the application, such as for a confirmation, has nothing more to send."""
+    events = [_event("RunContent", "Hel"), _event("RunPaused"), _event("RunContent", "unread")]
+    wrapper = agent_run_wrapper(_PROVIDER.get_tracer("test"))
+    stream = wrapper(lambda **kwargs: iter(events), SimpleNamespace(name="greeter"), (), {"stream": True})
+    next(stream), next(stream)
+    stream.close()
+
+    assert spans["agno.agent.run.greeter"].status.status_code == StatusCode.OK
+
+
+def test_failed_workflow_result_is_not_recorded_with_content_off(spans: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TRACELOOP_TRACE_CONTENT", "false")
+    result = SimpleNamespace(content="Hello", status="ERROR")
+    wrapper = workflow_run_wrapper(_PROVIDER.get_tracer("test"))
+
+    assert wrapper(lambda **kwargs: result, SimpleNamespace(name="greeter"), (), {}) is result
+    _assert_failed(spans["agno.workflow.run.greeter"], "The run failed")
 
 
 def test_cancelled_result(spans: Any) -> None:

@@ -24,6 +24,8 @@ _EXPORTER = InMemorySpanExporter()
 _PROVIDER = TracerProvider()
 _PROVIDER.add_span_processor(SimpleSpanProcessor(_EXPORTER))
 
+pytestmark = pytest.mark.usefixtures("loopback_only")
+
 MESSAGES = [{"role": "user", "content": "hi"}]
 
 
@@ -419,6 +421,33 @@ class TestChatWithoutStream:
         assert _output(span) == [{"role": "assistant", "content": "Hello"}]
         assert span.attributes["gen_ai.usage.prompt_tokens"] == 3
 
+    @pytest.mark.parametrize("is_content_on", [True, False], ids=["content_on", "content_off"])
+    def test_cohere_reply_with_tool_calls_only(
+        self, is_async: bool, base_url: str, exporter: Any, monkeypatch: pytest.MonkeyPatch, is_content_on: bool
+    ) -> None:
+        monkeypatch.setenv("TRACELOOP_TRACE_CONTENT", str(is_content_on).lower())
+        call = {"id": "call_a", "type": "function", "function": {"name": "get", "arguments": "{}"}}
+        message = {"role": "assistant", "tool_calls": [call]}
+        body = {"id": "c1", "finish_reason": "TOOL_CALL", "message": message, "usage": COHERE_USAGE}
+        client = _cohere_client(is_async, base_url)
+        _set_reply(monkeypatch, Reply(body=body))
+        self._run(is_async, client.chat(model="m-1", messages=MESSAGES))
+
+        span = _only_span(exporter, "cohere.async.chat" if is_async else "cohere.chat")
+        assert span.attributes["gen_ai.response.id"] == "c1"
+        assert span.attributes["gen_ai.usage.prompt_tokens"] == 3
+        assert span.attributes["gen_ai.usage.completion_tokens"] == 2
+
+    def test_cohere_rerank(self, is_async: bool, base_url: str, exporter: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The results of the v2 API have no ``document``."""
+        client = _cohere_client(is_async, base_url)
+        _set_reply(monkeypatch, Reply(body={"id": "r1", "results": [{"index": 1, "relevance_score": 0.9}]}))
+        self._run(is_async, client.rerank(model="m-1", query="q", documents=["doc a", "doc b"]))
+
+        span = _only_span(exporter, "cohere.async.rerank" if is_async else "cohere.rerank")
+        assert span.attributes["gen_ai.response.id"] == "r1"
+        assert _output(span) == [{"role": "assistant", "content": "Doc 1, Score: 0.9"}]
+
 
 RESPONSE = {
     "id": "resp_1",
@@ -519,6 +548,14 @@ class TestOpenAIStreamObject:
         assert response.id == "resp_1"
         assert _output(_only_span(exporter, "openai.response")) == RESPONSE_OUTPUT
 
+    def test_first_token_of_a_raw_response_is_not_recorded(self, openai_client: Any, exporter: Any) -> None:
+        """Netra sees the headers only: the application reads the tokens itself."""
+        create = openai_client.chat.completions.with_raw_response.create
+        assert len(list(create(model="m-1", messages=MESSAGES, stream=True).parse())) == len(CHAT_CHUNKS)
+
+        attributes = _only_span(exporter, "openai.chat").attributes
+        assert [name for name in attributes if "first_token" in name] == []
+
     def test_attributes_and_type(self, openai_client: Any, exporter: Any) -> None:
         import openai
 
@@ -535,6 +572,64 @@ class TestOpenAIStreamObject:
 
         assert len(list(raw.parse())) == 2
         assert _only_span(exporter, "openai.response").status.status_code == StatusCode.OK
+
+
+@pytest.mark.parametrize("ending", ["app_raises", "stopped_early", "read"])
+@pytest.mark.parametrize("api", ["chat", "responses"])
+@sync_and_async
+def test_openai_stream_helper_outcome(
+    openai_client: Any, is_async: bool, api: str, ending: str, exporter: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The outcome is known when the ``with`` block is left, not only when the stream is garbage collected."""
+    if api == "chat":
+        call, name = lambda: openai_client.chat.completions.stream(model="m-1", messages=MESSAGES), "openai.chat"
+    else:
+        call, name = lambda: openai_client.responses.stream(model="gpt-x", input="hi"), "openai.response"
+    is_read = ending == "read"
+
+    async def aread(kept: List[Any]) -> None:
+        async with call() as stream:
+            kept.append(stream)
+            async for _ in stream:
+                if ending == "app_raises":
+                    raise ValueError("app failed")
+                if not is_read:
+                    break
+
+    def read(kept: List[Any]) -> None:
+        with call() as stream:
+            kept.append(stream)
+            for _ in stream:
+                if ending == "app_raises":
+                    raise ValueError("app failed")
+                if not is_read:
+                    break
+
+    kept: List[Any] = []  # so that garbage collection doesn't end the span
+    try:
+        asyncio.run(aread(kept)) if is_async else read(kept)
+    except ValueError as e:
+        assert ending == "app_raises" and str(e) == "app failed"
+
+    span = _only_span(exporter, name)
+    status = {"app_raises": StatusCode.ERROR, "stopped_early": StatusCode.UNSET, "read": StatusCode.OK}[ending]
+    assert span.status.status_code == status
+    assert _has_exception(span) is (ending == "app_raises")
+    assert ("netra.entity.cancelled" in span.attributes) is (ending == "stopped_early")
+
+
+def test_openai_uninstrument_restores_the_stream_helpers() -> None:
+    chat = pytest.importorskip("openai.lib.streaming.chat")
+    from netra.instrumentation.libraries.openai import NetraOpenAIInstrumentor
+
+    NetraOpenAIInstrumentor().instrument(tracer_provider=_PROVIDER)
+    assert hasattr(chat.ChatCompletionStreamManager.__exit__, "__wrapped__")
+    NetraOpenAIInstrumentor().uninstrument()
+    try:
+        assert not hasattr(chat.ChatCompletionStreamManager.__exit__, "__wrapped__")
+        assert not hasattr(chat.AsyncChatCompletionStreamManager.__aexit__, "__wrapped__")
+    finally:
+        NetraOpenAIInstrumentor().instrument(tracer_provider=_PROVIDER)
 
 
 @sync_and_async
@@ -626,6 +721,27 @@ class TestSpeechStreams:
 
 
 @sync_and_async
+class TestSpeechAttributes:
+    """What Netra recorded on these spans before the calls were traced as streams."""
+
+    @pytest.fixture(autouse=True)
+    def reply(self, base_url: str, monkeypatch: pytest.MonkeyPatch) -> None:
+        _set_reply(monkeypatch, Reply(audio=AUDIO, end=""))
+
+    def test_deepgram_span_type(self, is_async: bool, base_url: str, exporter: Any) -> None:
+        _read(is_async, _deepgram_generate(is_async, base_url))
+
+        assert _only_span(exporter, "deepgram.generate").attributes["netra.span.type"] == "GENERATION"
+
+    def test_elevenlabs_duration(self, is_async: bool, base_url: str, exporter: Any) -> None:
+        _read(is_async, _elevenlabs_convert(is_async, base_url))
+
+        name = "gen_ai.response.duration" if is_async else "elevenlabs.response.duration"
+        durations = [a for a in _only_span(exporter, "elevenlabs.create_speech").attributes if "duration" in a]
+        assert durations == [name]
+
+
+@sync_and_async
 class TestCartesia:
     SPEECH = {
         "model_id": "sonic-3",
@@ -682,5 +798,133 @@ class TestCartesia:
         _set_reply(monkeypatch, Reply(audio=AUDIO, end=""))
         instrumentor.uninstrument()
         self._run(is_async, client.tts.generate(**self.SPEECH))
+
+        assert exporter.get_finished_spans() == ()
+
+
+def _answer_speech(websocket: Any) -> None:
+    """Answer each request on a websocket like Cartesia: two pieces of audio, then ``done``."""
+    for message in websocket:
+        request = json.loads(message)
+        if request.get("continue"):
+            continue
+        event = {"context_id": request["context_id"], "status_code": 206, "done": False}
+        if request["transcript"] == "fail":
+            websocket.send(json.dumps({**event, "type": "error", "error": "bad voice", "done": True}))
+            continue
+        for _ in range(2):
+            websocket.send(json.dumps({**event, "type": "chunk", "data": "aGk=", "step_time": 1.0}))
+        websocket.send(json.dumps({**event, "type": "done", "done": True}))
+
+
+class TestCartesiaWebsockets:
+    """Each request to speak is billed by its characters, so each needs a span, however it is sent."""
+
+    SPEECH = {
+        "model_id": "sonic-3",
+        "voice": {"mode": "id", "id": "v-1"},
+        "output_format": {"container": "raw", "encoding": "pcm_s16le", "sample_rate": 8000},
+    }
+
+    @pytest.fixture(autouse=True)
+    def instrumentor(self) -> Iterator[Any]:
+        pytest.importorskip("cartesia")
+        from netra.instrumentation.libraries.cartesia import NetraCartesiaInstrumentor
+
+        instrumentor = NetraCartesiaInstrumentor()
+        instrumentor.instrument(tracer_provider=_PROVIDER)
+        yield instrumentor
+        instrumentor.uninstrument()
+
+    @pytest.fixture
+    def urls(self) -> Iterator[Dict[str, str]]:
+        serve = pytest.importorskip("websockets.sync.server").serve
+        with serve(_answer_speech, "127.0.0.1", 0) as server:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            port = server.socket.getsockname()[1]
+            yield {"base_url": f"http://127.0.0.1:{port}", "websocket_base_url": f"ws://127.0.0.1:{port}"}
+            server.shutdown()
+
+    @pytest.fixture
+    def client(self, urls: Dict[str, str]) -> Any:
+        import cartesia
+
+        return cartesia.Cartesia(api_key="fake", **urls)
+
+    @staticmethod
+    def _requests(exporter: Any) -> List[Any]:
+        spans = exporter.get_finished_spans()
+        assert {span.name for span in spans} <= {"cartesia.tts.websocket"}
+        return [
+            (span.attributes["gen_ai.request.model"], span.attributes["gen_ai.usage.prompt.character_count"])
+            for span in spans
+        ]
+
+    def test_second_request_fails(self, client: Any, exporter: Any) -> None:
+        websocket = client.tts.websocket()
+        assert len(list(websocket.send(transcript="one", **self.SPEECH))) == 3
+        with pytest.raises(RuntimeError, match="Error generating audio"):
+            list(websocket.send(transcript="fail", **self.SPEECH))
+        websocket.close()
+
+        first, second = exporter.get_finished_spans()
+        assert first.status.status_code == StatusCode.OK
+        assert second.status.status_code == StatusCode.ERROR
+        assert _has_exception(second)
+
+    def test_requests_on_one_websocket(self, client: Any, exporter: Any) -> None:
+        websocket = client.tts.websocket()
+        assert len(list(websocket.send(transcript="one", **self.SPEECH))) == 3
+        assert websocket.send(transcript="three", stream=False, **self.SPEECH).audio == b"hihi"
+        websocket.close()
+
+        assert self._requests(exporter) == [("sonic-3", 3), ("sonic-3", 5)]
+        assert {span.status.status_code for span in exporter.get_finished_spans()} == {StatusCode.OK}
+
+    def test_async_websocket(self, urls: Dict[str, str], exporter: Any) -> None:
+        import cartesia
+
+        async def run() -> int:
+            websocket = await cartesia.AsyncCartesia(api_key="fake", **urls).tts.websocket()
+            count = 0
+            for transcript in ("one", "three"):
+                async for _ in await websocket.send(transcript=transcript, **self.SPEECH):
+                    count += 1
+            await websocket.close()
+            return count
+
+        assert asyncio.run(run()) == 6
+        assert self._requests(exporter) == [("sonic-3", 3), ("sonic-3", 5)]
+
+    @pytest.mark.parametrize("method", ["websocket", "websocket_connect"])
+    def test_context(self, client: Any, method: str, exporter: Any) -> None:
+        connection = getattr(client.tts, method)()
+        opened = connection.enter() if method == "websocket_connect" else connection
+        context = opened.context()
+        context.send(transcript="one", **self.SPEECH)
+        context.send(transcript="three", **self.SPEECH)
+        context.no_more_inputs()
+        assert len(list(context.receive())) == 3
+        opened.close()
+
+        assert self._requests(exporter) == [("sonic-3", 3), ("sonic-3", 5)]
+
+    def test_async_connection(self, urls: Dict[str, str], exporter: Any) -> None:
+        import cartesia
+
+        async def run() -> int:
+            async with cartesia.AsyncCartesia(api_key="fake", **urls).tts.websocket_connect() as connection:
+                context = connection.context(**self.SPEECH)
+                await context.push("one", continue_=False)
+                return len([event async for event in context.receive()])
+
+        assert asyncio.run(run()) == 3
+        assert self._requests(exporter) == [("sonic-3", 3)]
+
+    def test_uninstrument(self, instrumentor: Any, client: Any, exporter: Any) -> None:
+        instrumentor.uninstrument()
+        websocket = client.tts.websocket()
+        assert len(list(websocket.send(transcript="one", **self.SPEECH))) == 3
+        websocket.close()
 
         assert exporter.get_finished_spans() == ()

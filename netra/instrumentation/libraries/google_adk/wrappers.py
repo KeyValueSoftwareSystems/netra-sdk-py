@@ -387,6 +387,7 @@ def run_and_handle_error_wrapper(tracer: Tracer) -> Callable[..., AsyncIterator[
                 finally:
                     if not span_ended:
                         scope.end()
+                    failure = None  # Its traceback has this frame, which would keep the request in memory
 
         return new_function()
 

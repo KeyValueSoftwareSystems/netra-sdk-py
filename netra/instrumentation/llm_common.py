@@ -13,7 +13,7 @@ at DEBUG.
 
 import asyncio
 import time
-from typing import Any, AsyncIterator, Awaitable, Callable, Dict, Iterator, Mapping, Optional
+from typing import Any, AsyncIterator, Awaitable, Callable, Dict, Iterator, List, Mapping, Optional
 
 from opentelemetry import context as context_api
 from opentelemetry.trace import Span, SpanKind, Status, StatusCode, Tracer, set_span_in_context
@@ -123,6 +123,11 @@ def record_safely(record: Callable[..., object], *args: Any) -> None:
         logger.debug("Failed to record span attributes", exc_info=True)
 
 
+def record_ok(span: Span) -> None:
+    """Set OK status."""
+    record_safely(span.set_status, Status(StatusCode.OK))
+
+
 def _record_success(span: Span, response: Any, record_response: Callable[[Span, Any], None]) -> None:
     """Record a returned response. ``record_response`` raises ``ProviderError`` when it reports a failure."""
     try:
@@ -132,7 +137,7 @@ def _record_success(span: Span, response: Any, record_response: Callable[[Span, 
         return
     except Exception:
         logger.debug("Failed to record span attributes", exc_info=True)
-    span.set_status(Status(StatusCode.OK))
+    record_ok(span)
 
 
 def trace_call(
@@ -255,7 +260,7 @@ def _wrap_stream(
             return wrap(span, response)
         except Exception:
             logger.debug("Failed to wrap a stream; returning it as it is", exc_info=True)
-            span.set_status(Status(StatusCode.OK))
+            record_ok(span)
     else:
         _record_success(span, response, record_response)
     span.end()
@@ -302,12 +307,34 @@ class BaseLLMStream(ObjectProxy):  # type: ignore[misc]
         self._self_request_kwargs = request_kwargs if isinstance(request_kwargs, dict) else {}
         self._self_complete_response: Dict[str, Any] = {"choices": [], "model": ""}
         self._self_response_items: Dict[int, Dict[str, Any]] = {}
+        self._self_response_deltas: Dict[int, List[str]] = {}
         self._self_reply_complete = False
         self._self_provider_error: Optional[ProviderError] = None
         self._self_first_content_recorded = False
         self._self_netra_output: Optional[str] = None
+        self._self_app_attributes: Dict[str, Any] = {}
         # Emptied by whoever ends the span: ``pop`` is atomic, so two threads can't both end it.
         self._self_open_span = [span]
+
+    # Applications can use the stream like the provider's own object
+
+    def __copy__(self) -> "BaseLLMStream":
+        """Return the same object: copies of a stream read from the same source, which has one span."""
+        return self
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        try:
+            super().__setattr__(name, value)
+        except AttributeError:
+            # The provider returned a generator, which takes no attributes
+            self._self_app_attributes[name] = value
+
+    def __getattr__(self, name: str) -> Any:
+        # Only called for what isn't found otherwise. Without the check, a lookup before
+        # ``__init__`` has run would call itself.
+        if name != "_self_app_attributes" and name in self._self_app_attributes:
+            return self._self_app_attributes[name]
+        return super().__getattr__(name)
 
     # ``stream_utils`` reads ``_netra_output``, and takes ``None`` as "not finished yet".
     @property
@@ -409,23 +436,39 @@ class BaseLLMStream(ObjectProxy):  # type: ignore[misc]
         self._self_reply_complete = True
         collect_response_output(self._self_complete_response, response)
         self._self_complete_response["usage"] = response.get("usage") or {}
+        if self._self_complete_response["choices"] or self._self_complete_response.get("output"):
+            self._self_response_items.clear()
+            self._self_response_deltas.clear()
         if status == "failed":
             self._fail(response.get("error") or {})
 
     def _accumulate_response_item(self, index: int, event_type: Any, event: Dict[str, Any]) -> None:
         """Collect a piece of an output item, for a stream that ends before the event with the whole reply."""
-        items = self._self_response_items
-        delta = event.get("delta")
-        if event_type in _RESPONSE_ITEM_EVENTS and isinstance(event.get("item"), dict):
-            items[index] = dict(event["item"])
-        elif event_type in _RESPONSE_TEXT_DELTA_EVENTS:
-            item = items.setdefault(index, {"type": "message"})
-            text = "".join(response_part_text(part) for part in item.get("content") or [])
-            item["content"] = [{"type": "output_text", "text": text + str(delta or "")}]
-        elif event_type in _RESPONSE_ARGUMENT_DELTA_EVENTS:
-            item = items.setdefault(index, {"type": _RESPONSE_ARGUMENT_DELTA_EVENTS[event_type]})
-            key = RESPONSE_TOOL_CALL_ARGUMENT_KEYS.get(item.get("type") or "", "arguments")
-            item[key] = (item.get(key) or "") + str(delta or "")
+        item = event.get("item")
+        if event_type in _RESPONSE_ITEM_EVENTS and isinstance(item, dict):
+            # The other items are not recorded, and can be large, such as generated images
+            if item.get("type") == "message" or item.get("type") in RESPONSE_TOOL_CALL_ARGUMENT_KEYS:
+                self._self_response_items[index] = dict(item)
+                self._self_response_deltas.pop(index, None)
+            return
+        item_type = "message" if event_type in _RESPONSE_TEXT_DELTA_EVENTS else None
+        item_type = item_type or _RESPONSE_ARGUMENT_DELTA_EVENTS.get(event_type)
+        if item_type is not None:
+            self._self_response_items.setdefault(index, {"type": item_type})
+            self._self_response_deltas.setdefault(index, []).append(str(event.get("delta") or ""))
+
+    def _collected_response_items(self) -> List[Dict[str, Any]]:
+        """Return the output items, with the pieces that were streamed for them."""
+        items = {index: dict(item) for index, item in sorted(self._self_response_items.items())}
+        for index, deltas in self._self_response_deltas.items():
+            item, text = items[index], "".join(deltas)
+            if item.get("type") == "message":
+                text = "".join(response_part_text(part) for part in item.get("content") or []) + text
+                item["content"] = [{"type": "output_text", "text": text}]
+            else:
+                key = RESPONSE_TOOL_CALL_ARGUMENT_KEYS.get(item.get("type") or "", "arguments")
+                item[key] = (item.get(key) or "") + text
+        return list(items.values())
 
     def _fail(self, error: Dict[str, Any]) -> None:
         """Remember a failure the provider reported in the stream."""
@@ -470,8 +513,7 @@ class BaseLLMStream(ObjectProxy):  # type: ignore[misc]
         reply = self._self_complete_response
         order_tool_calls(reply["choices"])
         if self._self_response_items and not reply["choices"] and not reply.get("output"):
-            items = self._self_response_items
-            collect_response_output(reply, {"output": [items[index] for index in sorted(items)]})
+            collect_response_output(reply, {"output": self._collected_response_items()})
         try:
             self._apply_response_attributes()
         finally:
@@ -483,7 +525,7 @@ class BaseLLMStream(ObjectProxy):  # type: ignore[misc]
         if exc is not None and not _is_early_stop(exc):
             record_failure(span, exc)
         elif (read_to_end and exc is None) or self._self_reply_complete:
-            span.set_status(Status(StatusCode.OK))
+            record_ok(span)
         else:
             span.set_attribute(CANCELLED_ATTRIBUTE, True)
 

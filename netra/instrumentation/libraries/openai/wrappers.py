@@ -1,7 +1,7 @@
 import time
 from collections.abc import Awaitable
 from functools import partial
-from typing import Any, Callable, Dict, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple
 
 from opentelemetry.trace import Span, Tracer
 
@@ -19,6 +19,7 @@ from netra.instrumentation.llm_common import (
     LLMStream,
     atrace_call,
     atrace_stream,
+    record_safely,
     trace_call,
     trace_stream,
 )
@@ -52,6 +53,12 @@ class AsyncStreamingWrapper(_OpenAIStream, AsyncLLMStream):
     """Async wrapper for streaming responses"""
 
 
+def _record_raw_stream(span: Span, response: Any) -> None:
+    """Record an HTTP response whose stream the application reads itself. Its first token is still to come."""
+    record_span_timing(span, LLM_RESPONSE_DURATION)
+    set_response_attributes(span, model_as_dict(response))
+
+
 def _record_response(span: Span, response: Any) -> None:
     """Record a complete response and its timings."""
     end_time = time.time()
@@ -82,7 +89,7 @@ def _trace_call(
     def wrap(span: Span, response: Any) -> Any:
         return StreamingWrapper(span=span, response=response, request_kwargs=kwargs)
 
-    return trace_stream(tracer, span_name, attributes, call, record_request, _record_response, wrap)
+    return trace_stream(tracer, span_name, attributes, call, record_request, _record_raw_stream, wrap)
 
 
 async def _atrace_call(
@@ -106,7 +113,7 @@ async def _atrace_call(
     def wrap(span: Span, response: Any) -> Any:
         return AsyncStreamingWrapper(span=span, response=response, request_kwargs=kwargs)
 
-    return await atrace_stream(tracer, span_name, attributes, call, record_request, _record_response, wrap)
+    return await atrace_stream(tracer, span_name, attributes, call, record_request, _record_raw_stream, wrap)
 
 
 def chat_wrapper(tracer: Tracer) -> Callable[..., Any]:
@@ -131,6 +138,37 @@ def achat_wrapper(tracer: Tracer) -> Callable[..., Awaitable[Any]]:
         return await _atrace_call(tracer, CHAT_SPAN_NAME, "chat", wrapped, args, kwargs)
 
     return wrapper
+
+
+def _end_helper_stream(manager: Any, exc: Optional[BaseException]) -> None:
+    """End the span of the stream that a ``.stream()`` helper has read, if it is still open."""
+    for name, helper_stream in vars(manager).items():
+        stream = getattr(helper_stream, "_raw_stream", None) if name.endswith("__stream") else None
+        if isinstance(stream, BaseLLMStream):
+            stream._finalize_span(exc)
+
+
+def stream_helper_exit_wrapper(
+    wrapped: Callable[..., Any], instance: Any, args: Tuple[Any, ...], kwargs: Dict[str, Any]
+) -> Any:
+    """Wrapper for leaving the ``with`` block of a ``.stream()`` helper.
+
+    The helper closes the HTTP response itself, so its stream does not notice how the block ended.
+    """
+    try:
+        return wrapped(*args, **kwargs)
+    finally:
+        record_safely(_end_helper_stream, instance, args[1] if len(args) > 1 else None)
+
+
+async def astream_helper_exit_wrapper(
+    wrapped: Callable[..., Awaitable[Any]], instance: Any, args: Tuple[Any, ...], kwargs: Dict[str, Any]
+) -> Any:
+    """Async version of :func:`stream_helper_exit_wrapper`."""
+    try:
+        return await wrapped(*args, **kwargs)
+    finally:
+        record_safely(_end_helper_stream, instance, args[1] if len(args) > 1 else None)
 
 
 def embeddings_wrapper(tracer: Tracer) -> Callable[..., Any]:

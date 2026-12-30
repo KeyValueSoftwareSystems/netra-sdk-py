@@ -209,10 +209,14 @@ async def async_span(data):
 If a library is installed in a version that Netra doesn't support, or its instrumentation fails to start, your application keeps running and Netra logs one message per process through the `netra.notice` logger, for example:
 
 ```text
-Netra does not trace COHEREAI: cohere 9.0.0 is installed, but Netra supports cohere >=4.2.7, <8
+Netra does not trace COHEREAI: cohere 9.0.0 is installed, but Netra supports cohere >=5.8.0, <8
 ```
 
 This covers the instrumentations that Netra implements itself, not the ones it takes from other packages. To stop the message for a library you don't want traced, leave it out with `Netra.init(block_instruments={InstrumentSet.COHEREAI})`.
+
+Some calls of a supported library are not traced, without a message:
+
+- **Cartesia websockets** - Each text-to-speech request has a span. For requests sent through `context()` or `websocket_connect()`, it covers sending the request, not the audio that comes back. Speech-to-text websockets are traced only in the releases without `cartesia.resources`.
 
 
 ## 📊 Context and Event Logging

@@ -26,6 +26,7 @@ VOICE_CHANGER_SPAN_NAME = "elevenlabs.voice_changer"
 VOICE_CHANGER_STREAM_SPAN_NAME = "elevenlabs.voice_changer_stream"
 CREATE_SOUND_EFFECT_SPAN_NAME = "elevenlabs.create_sound_effect"
 DESIGN_VOICE_SPAN_NAME = "elevenlabs.design_voice"
+RESPONSE_DURATION = "elevenlabs.response.duration"
 
 
 class _ElevenLabsStream(BaseLLMStream):
@@ -47,12 +48,18 @@ class ElevenLabsStreamingWrapper(_ElevenLabsStream, LLMStream):
     """Wrapper for a sync audio stream."""
 
 
+class ElevenLabsSpeechWrapper(ElevenLabsStreamingWrapper):
+    """Wrapper for the audio of a sync method that isn't a streaming one, but returns an iterator too."""
+
+    _duration_attribute = RESPONSE_DURATION
+
+
 class ElevenLabsAsyncStreamingWrapper(_ElevenLabsStream, AsyncLLMStream):
     """Wrapper for an async audio stream."""
 
 
 def _record_response(span: Span, response: Any) -> None:
-    record_span_timing(span, "elevenlabs.response.duration")
+    record_span_timing(span, RESPONSE_DURATION)
     set_response_attributes(span, response)
 
 
@@ -81,7 +88,7 @@ def _wrap_method(
 
 
 def _wrap_speech(tracer: Tracer, span_name: str, request_type: str) -> Callable[..., Any]:
-    return _wrap_method(tracer, span_name, request_type, "Elevenlabs", ElevenLabsStreamingWrapper)
+    return _wrap_method(tracer, span_name, request_type, "Elevenlabs", ElevenLabsSpeechWrapper)
 
 
 def stream_dialogue_wrapper(tracer: Tracer, span_name: str, request_type: str) -> Callable[..., Any]:

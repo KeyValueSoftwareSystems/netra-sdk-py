@@ -16,7 +16,7 @@ The format is based on Keep a Changelog and this project adheres to Semantic Ver
   ```
 
 - **Turn off call audio on its own** - `NETRA_AUDIO_CAPTURE=false` turns off LiveKit call audio and keeps transcripts. It can't turn audio back on when `trace_content` is off. The startup log line says why audio capture is off.
-- **Cohere 6 and 7, and current Mistral and Cartesia versions, are now traced** - Their calls, tokens and cost start to appear. An installed library that Netra cannot trace gives one message when it is first imported.
+- **Cohere 6 and 7, and current Mistral and Cartesia versions, are now traced** - Their calls, tokens and cost start to appear. Cohere needs 5.8.0 or newer. On a Cartesia text-to-speech websocket, each request has its own span; before, the whole connection had one with the first text only. The spans of requests sent through `context()` or `websocket_connect()` cover sending the request, not the audio. The speech-to-text websockets of the releases that have `cartesia.resources` are not traced. An installed library that Netra cannot trace gives one message when it is first imported.
 
 ### Removed
 
@@ -27,6 +27,7 @@ The format is based on Keep a Changelog and this project adheres to Semantic Ver
 - **Long conversations stay valid JSON** - When `input`/`output` exceed `NETRA_ATTRIBUTE_MAX_LEN`, long contents are shortened and marked `__truncated__`. When that isn't enough, the oldest messages are dropped.
 - **One shape for tool calls** - A tool call is recorded as an assistant entry whose `content` is `{"name", "arguments"}`, and a tool result as a `tool` entry; both carry the call id as `tool_call_id` when there is one. Exceptions: Cohere records no tool-call entries, only the response text; Pydantic AI records tool calls only in its own `pydantic_ai.*` attributes, not in `input`/`output`; Agno tool results have no `tool_call_id`.
 
+- **Pydantic AI tokens are recorded on each model reply instead of on the run** - Each reply is counted once, on the span of the node that handles it or on a new `pydantic_ai.model_response` span, with the model that sent it. So cost is right for runs that use several models, and for agents that call other agents. The `pydantic_ai.agent.run`, `run_sync`, `run_stream` and `iter` spans no longer have `gen_ai.usage.*` or `llm.usage.*`; add up the replies instead. Replies of failed and cancelled runs are counted too.
 - **DSPy calls that fail now raise** - They used to return `None`. Code that checks for `None` must catch the exception instead.
 - **Failed streams are marked as errors, and streams stopped early as cancelled** - Both used to be recorded as successful or not at all, so error rates may rise.
 - **Decorated functions that raise are marked ERROR** - Netra already counted them as errors, so its error rate does not change because of this. Other tools that read the span status will show more errors. Functions stopped by Ctrl-C, `sys.exit` or cancellation used to lose their trace and now have one. Ctrl-C and a non-zero exit count as errors, except that Ctrl-C under `asyncio.run` cancels the running task and so counts as cancelled; cancelled ones, and generators whose reader stops early, carry `netra.entity.cancelled` and do not.
@@ -35,7 +36,7 @@ The format is based on Keep a Changelog and this project adheres to Semantic Ver
 
 ### Fixed
 
-- **Pydantic AI 2.x works** - `run_sync` uses the library's own event loop handling, `Agent.run` returns Pydantic AI's own result object, and the tokens of a run are counted once.
+- **Pydantic AI 2.x works** - `run_sync` uses the library's own event loop handling, `Agent.run` returns Pydantic AI's own result object, and an agent without a name is no longer named `self`.
 - **OpenAI calls no longer fail when `reasoning` is unset**
 - **The process no longer freezes when a discarded generator still has a span open** - Python's garbage collector can end such a span while the same thread is inside a Netra span processor or exporter. That thread then waited for its own lock forever, and so did every other thread that ended a span.
 - **API keys and headers are trimmed** - A key with a trailing newline now works. One with other control characters is ignored, with a message that never shows the value. Entries in `NETRA_HEADERS` that OpenTelemetry can't parse were never sent, but were logged with their value; now the message leaves the value out.

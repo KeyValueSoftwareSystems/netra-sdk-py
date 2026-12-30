@@ -38,6 +38,16 @@ _IMAGE_ATTRIBUTES = {"gen_ai.system": "Gemini", "gen_ai.type": "image"}
 _VIDEO_ATTRIBUTES = {"gen_ai.system": "Gemini", "gen_ai.type": "video"}
 
 
+# ``CONTINUATION`` asks the caller to request the rest of the reply.
+_NON_FINAL_FINISH_REASONS = ("CONTINUATION", "FINISH_REASON_UNSPECIFIED")
+
+
+def _is_finished(candidate: Any) -> bool:
+    """Return whether the reply is complete: Gemini leaves the finish reason empty until then."""
+    reason = getattr(candidate, "finish_reason", None)
+    return bool(reason) and getattr(reason, "value", reason) not in _NON_FINAL_FINISH_REASONS
+
+
 class _GeminiStream(BaseLLMStream):
     """Chunk handling for Gemini content streams."""
 
@@ -47,7 +57,7 @@ class _GeminiStream(BaseLLMStream):
 
     def _process_chunk(self, chunk: Any) -> None:
         self._self_buffer["chunk"] = chunk
-        if any(getattr(candidate, "finish_reason", None) for candidate in getattr(chunk, "candidates", None) or []):
+        if any(_is_finished(candidate) for candidate in getattr(chunk, "candidates", None) or []):
             self._self_reply_complete = True
         text = getattr(chunk, "text", None)
         if isinstance(text, str) and text:

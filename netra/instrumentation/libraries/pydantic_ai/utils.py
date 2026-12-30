@@ -1,3 +1,4 @@
+import traceback
 from typing import Any, Dict, Optional
 
 from opentelemetry import context as context_api
@@ -107,22 +108,13 @@ def set_pydantic_request_attributes(
     _safe_set_attribute(span, f"{SpanAttributes.LLM_REQUEST_MAX_TOKENS}", kwargs.get("max_tokens"))
 
 
-def _get_usage(result: Any) -> Any:
-    """Return the usage of a run, whether ``usage`` is a method (1.x) or a property (2.x)."""
-    usage = _safe_get_attribute(result, "usage")
-    # Late 1.x releases return usage that can also be called, with a deprecation warning.
-    if callable(usage) and not hasattr(usage, "total_tokens"):
-        usage = usage()
-    return usage
-
-
 def _get_tokens(usage: Any, name: str, old_name: str) -> Any:
     """Return a token count, which releases before 1.0 have under another name."""
     tokens = _safe_get_attribute(usage, name)
     return tokens if tokens is not None else _safe_get_attribute(usage, old_name)
 
 
-def _set_usage_attributes(span: Any, usage: Any) -> None:
+def set_usage_attributes(span: Any, usage: Any) -> None:
     """Set the token counts that Netra adds up over a trace."""
     prompt_tokens = _get_tokens(usage, "input_tokens", "request_tokens")
     completion_tokens = _get_tokens(usage, "output_tokens", "response_tokens")
@@ -131,22 +123,22 @@ def _set_usage_attributes(span: Any, usage: Any) -> None:
     _safe_set_attribute(span, f"{SpanAttributes.LLM_USAGE_TOTAL_TOKENS}", _safe_get_attribute(usage, "total_tokens"))
 
 
-def _set_run_usage(span: Any, agent_run: Any) -> None:
-    """Set the tokens of a whole run, and the model that Netra needs to price them."""
-    usage = _get_usage(agent_run)
-    if usage:
-        _set_usage_attributes(span, usage)
-        for key, value in (_safe_get_attribute(usage, "details") or {}).items():
-            if value:
-                _safe_set_attribute(span, f"gen_ai.usage.details.{key}", value)
-    messages = agent_run.ctx.state.message_history
-    model_name = next((name for m in reversed(messages) if (name := _safe_get_attribute(m, "model_name"))), None)
-    _safe_set_attribute(span, f"{SpanAttributes.LLM_REQUEST_MODEL}", model_name)
-    _safe_set_attribute(span, f"{SpanAttributes.LLM_RESPONSE_MODEL}", model_name)
+def reply_in_traceback(error: BaseException, run_state: Any) -> Any:
+    """Return the model reply that *error* kept out of the messages of the run, or None.
+
+    Pydantic AI checks the token limits of a run before it adds a reply to the messages. So when a reply
+    exceeds a limit, only the function that raised the error has the reply.
+    """
+    for frame, _ in traceback.walk_tb(error.__traceback__):
+        reply = frame.f_locals.get("response")
+        context = frame.f_locals.get("ctx")
+        if type(reply).__name__ == "ModelResponse" and _safe_get_attribute(context, "state") is run_state:
+            return reply
+    return None
 
 
 def set_pydantic_response_attributes(span: Any, result: Any) -> None:
-    """Set response attributes on span for pydantic_ai. The usage is set by :func:`_set_run_usage`."""
+    """Set response attributes on span for pydantic_ai. The usage is on the spans of the model replies."""
     if not span.is_recording():
         return
 
@@ -180,15 +172,8 @@ def get_node_span_name(node: Any) -> str:
         return f"pydantic_ai.node.{node_type.lower()}"
 
 
-def set_node_attributes(span: Any, node: Any, records_usage: bool = True) -> None:
-    """Set attributes on span based on node type and content.
-
-    Args:
-        span: The span of the node.
-        node: The node.
-        records_usage: Whether this span carries the tokens of the node's model call. False
-            inside a run, whose own span has the tokens of all its calls.
-    """
+def set_node_attributes(span: Any, node: Any) -> None:
+    """Set attributes on span based on node type and content."""
     if not span.is_recording():
         return
 
@@ -205,7 +190,7 @@ def set_node_attributes(span: Any, node: Any, records_usage: bool = True) -> Non
 
     # CallToolsNode attributes
     elif "CallTools" in node_type:
-        _set_call_tools_node_attributes(span, node, records_usage)
+        _set_call_tools_node_attributes(span, node)
 
     # End node attributes
     elif "End" in node_type:
@@ -321,12 +306,8 @@ def _set_model_request_node_attributes(span: Any, node: Any) -> None:
     _safe_set_attribute(span, f"{SpanAttributes.LLM_REQUEST_MAX_TOKENS}", _safe_get_attribute(request, "max_tokens"))
 
 
-def _set_call_tools_node_attributes(span: Any, node: Any, records_usage: bool) -> None:
-    """Set attributes specific to CallToolsNode."""
-    response = _safe_get_attribute(node, "model_response")
-    if not response:
-        return
-
+def set_model_response_attributes(span: Any, response: Any) -> None:
+    """Set the attributes of a model reply, except the token counts that Netra adds up over a trace."""
     # Response parts
     parts = _safe_get_attribute(response, "parts")
     if parts:
@@ -361,8 +342,6 @@ def _set_call_tools_node_attributes(span: Any, node: Any, records_usage: bool) -
     if usage:
         _safe_set_attribute(span, "pydantic_ai.usage.requests", _safe_get_attribute(usage, "requests"))
 
-        if records_usage:
-            _set_usage_attributes(span, usage)
         _safe_set_attribute(
             span, "pydantic_ai.usage.request_tokens", _get_tokens(usage, "input_tokens", "request_tokens")
         )
@@ -387,6 +366,15 @@ def _set_call_tools_node_attributes(span: Any, node: Any, records_usage: bool) -
 
     # Timestamp
     _safe_set_attribute(span, "pydantic_ai.response.timestamp", _safe_get_attribute(response, "timestamp"))
+
+
+def _set_call_tools_node_attributes(span: Any, node: Any) -> None:
+    """Set attributes specific to CallToolsNode."""
+    response = _safe_get_attribute(node, "model_response")
+    if not response:
+        return
+
+    set_model_response_attributes(span, response)
 
     # Tool execution results (if available)
     tool_results = _safe_get_attribute(node, "tool_results")

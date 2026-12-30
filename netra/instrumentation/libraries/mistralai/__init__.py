@@ -257,6 +257,8 @@ def _delta_text(content: Any) -> str:
 class _MistralStream(BaseLLMStream):
     """Event handling for Mistral chat streams."""
 
+    _chunk_event = None
+
     def __init__(self, span: Span, response: Any) -> None:
         super().__init__(span, response)
         self._self_reply = SimpleNamespace(id="", model="", choices=[], usage=None)

@@ -11,10 +11,12 @@ from netra.instrumentation.libraries.openai.wrappers import (
     adecisions_wrapper,
     aembeddings_wrapper,
     aresponses_wrapper,
+    astream_helper_exit_wrapper,
     chat_wrapper,
     decisions_wrapper,
     embeddings_wrapper,
     responses_wrapper,
+    stream_helper_exit_wrapper,
 )
 from netra.netra_logger import get_logger
 
@@ -31,6 +33,14 @@ _TRACER_NAME = "netra.instrumentation.openai"
 # The Decisions API only exists in newer openai releases, so its absence is expected
 # on older installs and must not be reported as an instrumentation failure.
 _DECISIONS_MODULE = "openai.resources.decisions"
+
+# What the ``.stream()`` helpers return. Older releases have fewer of them, or none.
+_STREAM_HELPERS = (
+    ("openai.lib.streaming.chat", "ChatCompletionStreamManager", "__exit__", stream_helper_exit_wrapper),
+    ("openai.lib.streaming.chat", "AsyncChatCompletionStreamManager", "__aexit__", astream_helper_exit_wrapper),
+    ("openai.lib.streaming.responses", "ResponseStreamManager", "__exit__", stream_helper_exit_wrapper),
+    ("openai.lib.streaming.responses", "AsyncResponseStreamManager", "__aexit__", astream_helper_exit_wrapper),
+)
 
 
 class NetraOpenAIInstrumentor(BaseInstrumentor):  # type: ignore[misc]
@@ -93,6 +103,12 @@ class NetraOpenAIInstrumentor(BaseInstrumentor):  # type: ignore[misc]
         except Exception as e:
             logger.error(f"Failed to instrument responses: {e}")
 
+        for module, class_name, method, wrapper in _STREAM_HELPERS:
+            try:
+                wrap_function_wrapper(module, f"{class_name}.{method}", wrapper)
+            except (AttributeError, ImportError):
+                logger.debug("openai %s not available in the installed openai version; skipping", class_name)
+
         self._instrument_decisions(tracer)
 
     @staticmethod
@@ -139,6 +155,12 @@ class NetraOpenAIInstrumentor(BaseInstrumentor):  # type: ignore[misc]
             unwrap("openai.resources.responses", "AsyncResponses.create")
         except (AttributeError, ModuleNotFoundError):
             logger.error("Failed to uninstrument responses")
+
+        for module, class_name, method, _ in _STREAM_HELPERS:
+            try:
+                unwrap(f"{module}.{class_name}", method)
+            except (AttributeError, ImportError):
+                logger.debug("openai %s not available in the installed openai version; nothing to unwrap", class_name)
 
         try:
             # unwrap() takes the dotted path of the class that owns the method; given

@@ -8,7 +8,9 @@ from types import SimpleNamespace
 from typing import Collection
 from unittest.mock import Mock, patch
 
+import pytest
 from opentelemetry.semconv_ai import LLMRequestTypeValues
+from packaging.requirements import Requirement
 
 from netra.instrumentation.libraries.cohere import (
     CohereInstrumentor,
@@ -54,7 +56,16 @@ class TestCohereInstrumentor:
 
         # Assert
         assert isinstance(dependencies, Collection)
-        assert "cohere >=4.2.7, <8" in dependencies
+        assert "cohere >=5.8.0, <8" in dependencies
+
+    @pytest.mark.parametrize(
+        "version,is_supported", [("4.3.0", False), ("5.6.2", False), ("5.8.0", True), ("7.4.0", True), ("8.0.0", False)]
+    )
+    def test_only_versions_with_the_v2_client_are_supported(self, version: str, is_supported: bool) -> None:
+        """An older version gives a message with its version, instead of an ``AttributeError``."""
+        (dependency,) = CohereInstrumentor().instrumentation_dependencies()
+
+        assert Requirement(dependency).specifier.contains(version) is is_supported
 
     @patch("netra.instrumentation.libraries.cohere.get_tracer")
     @patch("netra.instrumentation.libraries.cohere.wrap_function_wrapper")

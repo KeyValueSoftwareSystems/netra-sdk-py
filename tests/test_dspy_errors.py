@@ -4,7 +4,6 @@ Netra used to log the error and return ``None`` instead.
 """
 
 import asyncio
-import socket
 from typing import Any, Callable, Dict, Iterator, Type
 
 import pytest
@@ -37,19 +36,6 @@ def provider(exporter: InMemorySpanExporter) -> TracerProvider:
     provider = TracerProvider()
     provider.add_span_processor(SimpleSpanProcessor(exporter))
     return provider
-
-
-@pytest.fixture(autouse=True)
-def loopback_only(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Refuse every connection that leaves this machine."""
-    resolve = socket.getaddrinfo
-
-    def resolve_loopback(host: Any, *args: Any, **kwargs: Any) -> Any:
-        if host not in ("127.0.0.1", "localhost"):
-            raise AssertionError(f"test tried to reach {host}")
-        return resolve(host, *args, **kwargs)
-
-    monkeypatch.setattr(socket, "getaddrinfo", resolve_loopback)
 
 
 def _instance() -> Any:

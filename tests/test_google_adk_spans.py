@@ -1,6 +1,8 @@
 """How the Google ADK spans end and when they are current, with fake ADK generators."""
 
 import asyncio
+import gc
+import weakref
 from types import SimpleNamespace
 from typing import Any, AsyncIterator, Callable, List, Optional
 
@@ -11,6 +13,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import StatusCode
 
+from netra.instrumentation.libraries.google_adk import wrappers as adk_wrappers
 from netra.instrumentation.libraries.google_adk.wrappers import (
     base_agent_run_async_wrapper,
     call_tool_async_wrapper,
@@ -117,6 +120,34 @@ def test_failure_keeps_every_event(open_stream: Any, exporter: Any) -> None:
     assert span.status.status_code == StatusCode.ERROR
     assert [e.attributes["exception.message"] for e in span.events if e.name == "exception"] == ["model is down"]
     assert "three" in span.attributes["output"]
+
+
+def test_failed_call_does_not_keep_its_request_in_memory(tracer: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    # A request that can't be read is logged with its error, which pytest's log capture keeps
+    monkeypatch.setattr(adk_wrappers, "build_llm_request_for_trace", lambda request: {"contents": [], "config": {}})
+
+    class Request:
+        model = "gemini"
+
+    async def fail(*args: Any) -> AsyncIterator[Any]:
+        raise ConnectionError("model is down")
+        yield
+
+    async def call() -> Any:
+        request = Request()
+        try:  # ``pytest.raises`` keeps the traceback, and so this frame
+            async for _ in run_and_handle_error_wrapper(tracer)(fail, None, (None, None, request), {}):
+                pass
+        except ConnectionError:
+            pass
+        return weakref.ref(request)
+
+    gc.collect()
+    gc.disable()  # So that only reference counts free the request
+    try:
+        assert asyncio.run(call())() is None
+    finally:
+        gc.enable()
 
 
 def test_cancelled_tool(tracer: Any, exporter: Any) -> None:

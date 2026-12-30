@@ -33,7 +33,7 @@ from netra.netra_logger import get_logger
 
 logger = get_logger(__name__)
 
-_instruments = ("cohere >=4.2.7, <8",)
+_instruments = ("cohere >=5.8.0, <8",)  # The first release with ``ClientV2``
 
 WRAPPED_METHODS = [
     {
@@ -129,9 +129,9 @@ def _set_input_attributes(span: Span, llm_request_type: LLMRequestTypeValues, kw
 def _set_span_chat_response(span: Span, response: Any) -> None:
     _set_span_attribute(span, GEN_AI_RESPONSE_ID, response.id)
 
-    if hasattr(response, "message") and hasattr(response.message, "content"):
+    if should_send_prompts() and hasattr(response, "message") and hasattr(response.message, "content"):
         text_content = []
-        for content_item in response.message.content:
+        for content_item in response.message.content or []:  # None when the reply only calls tools
             if hasattr(content_item, "text"):
                 text_content.append(content_item.text)
         if text_content:
@@ -182,6 +182,8 @@ def _set_span_chat_response(span: Span, response: Any) -> None:
 
 def _set_span_generations_response(span: Span, response: Any) -> None:
     _set_span_attribute(span, GEN_AI_RESPONSE_ID, response.id)
+    if not should_send_prompts():
+        return
     if hasattr(response, "generations"):
         generations = response.generations  # Cohere v5
     else:
@@ -200,14 +202,16 @@ def _set_span_generations_response(span: Span, response: Any) -> None:
 
 def _set_span_rerank_response(span: Span, response: Any) -> None:
     _set_span_attribute(span, GEN_AI_RESPONSE_ID, response.id)
+    if not should_send_prompts():
+        return
     entries = []
     for doc in response.results:
         content = f"Doc {doc.index}, Score: {doc.relevance_score}"
-        if doc.document:
-            if hasattr(doc.document, "text"):
-                content += f"\n{doc.document.text}"
+        if document := getattr(doc, "document", None):  # Missing from the results of the v2 API
+            if hasattr(document, "text"):
+                content += f"\n{document.text}"
             else:
-                content += f"\n{doc.document.get('text')}"
+                content += f"\n{document.get('text')}"
         entries.append({"role": "assistant", "content": content})
     if entries:
         span.set_attribute("output", build_messages(entries))
@@ -215,14 +219,12 @@ def _set_span_rerank_response(span: Span, response: Any) -> None:
 
 @dont_throw  # type: ignore[misc]
 def _set_response_attributes(span: Span, llm_request_type: LLMRequestTypeValues, response: Any) -> None:
-
-    if should_send_prompts():
-        if llm_request_type == LLMRequestTypeValues.CHAT:
-            _set_span_chat_response(span, response)
-        elif llm_request_type == LLMRequestTypeValues.COMPLETION:
-            _set_span_generations_response(span, response)
-        elif llm_request_type == LLMRequestTypeValues.RERANK:
-            _set_span_rerank_response(span, response)
+    if llm_request_type == LLMRequestTypeValues.CHAT:
+        _set_span_chat_response(span, response)
+    elif llm_request_type == LLMRequestTypeValues.COMPLETION:
+        _set_span_generations_response(span, response)
+    elif llm_request_type == LLMRequestTypeValues.RERANK:
+        _set_span_rerank_response(span, response)
 
 
 def _with_tracer_wrapper(func: Any) -> Any:
@@ -250,6 +252,8 @@ def _llm_request_type_by_method(method_name: Optional[str]) -> LLMRequestTypeVal
 
 class _CohereStream(BaseLLMStream):
     """Event handling for Cohere chat streams."""
+
+    _chunk_event = None
 
     def __init__(self, span: Span, response: Any) -> None:
         super().__init__(span, response)
