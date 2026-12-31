@@ -475,7 +475,9 @@ On spans that Pydantic AI creates, an unknown attribute whose key has no dot is 
 
 Because CrewAI task spans are named `crewai.task` while the setting is off, `blocked_spans` patterns that match a task description no longer match.
 
-If your application registers its own span exporter on a `TracerProvider` before calling `Netra.init()`, that exporter receives spans before the content is removed.
+The content is removed from the span itself, so other observability tools that share Netra's `TracerProvider` don't receive it either.
+
+The exception is an exporter added to the `TracerProvider` before `Netra.init()`, which can still receive content. One that sends each span immediately (`SimpleSpanProcessor`) always does. One that sends in batches (`BatchSpanProcessor`) normally sends after the content is removed, but this isn't guaranteed under load. To be sure, call `Netra.init()` first and add other exporters afterwards. Netra logs a warning at startup when it finds span processors that were added earlier.
 
 The setting covers traces and call audio, not metrics. If you turn metrics on, the Bedrock guardrail metric still includes the words a guardrail matched.
 

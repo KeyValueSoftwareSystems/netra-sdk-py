@@ -27,6 +27,21 @@ MISSING_ENDPOINT_NOTICE = (
     "https://api.getnetra.ai/telemetry (or https://api.eu.getnetra.ai/telemetry for EU projects)."
 )
 
+EARLIER_PROCESSORS_NOTICE = (
+    "netra: trace_content is off, but span processors were added to the existing TracerProvider before "
+    "Netra.init(). Their exporters may still send content such as prompts, replies, SQL and URL query "
+    "strings. Fix: call Netra.init() before adding other span processors."
+)
+
+
+def _has_foreign_span_processors(provider: sdk_trace.TracerProvider) -> bool:
+    """Return True if *provider* already has span processors that Netra did not install."""
+    if getattr(provider, "_netra_processors_installed", False):
+        return False
+    # The SDK has no public way to list processors. If the private field is gone, assume there are some.
+    processors = getattr(getattr(provider, "_active_span_processor", None), "_span_processors", None)
+    return processors is None or len(processors) > 0
+
 
 class Tracer:
     """
@@ -78,16 +93,11 @@ class Tracer:
         if isinstance(current_provider, sdk_trace.TracerProvider):
             provider = current_provider
             logger.info("Reusing existing TracerProvider. Possible loss of Resource attributes")
-            if not getattr(self.cfg, "trace_content", True):
+            if not getattr(self.cfg, "trace_content", True) and _has_foreign_span_processors(provider):
                 # Processors already on this provider run before Netra's, so an
-                # exporter the application registered earlier receives spans
+                # exporter the application registered earlier can receive spans
                 # before ContentGatingSpanProcessor strips their content.
-                logger.warning(
-                    "trace_content is off but an existing TracerProvider is being reused; span "
-                    "processors registered on it before Netra.init() may export content such "
-                    "as prompts, replies, SQL and URL query strings. Initialise Netra before adding other "
-                    "exporters to keep content in-process."
-                )
+                logger.notice(EARLIER_PROCESSORS_NOTICE)
         else:
             provider = TracerProvider(resource=resource)
             trace.set_tracer_provider(provider)

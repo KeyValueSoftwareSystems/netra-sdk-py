@@ -23,12 +23,13 @@ from opentelemetry import context as context_api
 from opentelemetry.attributes import BoundedAttributes
 from opentelemetry.instrumentation import dbapi
 from opentelemetry.sdk.trace import SpanLimits, TracerProvider
-from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export import BatchSpanProcessor, SimpleSpanProcessor, SpanExporter, SpanExportResult
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import Status, StatusCode
 
 from netra.config import Config
 from netra.content_capture import CONTENT_OVERRIDE_CONTEXT_KEY, is_content_capture_enabled
+from netra.netra_logger import NOTICE_LOGGER_NAME
 from netra.processors import ContentGatingSpanProcessor, InstrumentationSpanProcessor, SpanIOProcessor
 from netra.processors.content_gating_span_processor import is_content_attribute
 
@@ -550,8 +551,13 @@ class TestTracerRegistration:
     def test_not_installed_when_on(self, trace_content: Any) -> None:
         assert "ContentGatingSpanProcessor" not in self._installed(trace_content)
 
-    @pytest.mark.parametrize("trace_content, warned", [(False, True), (True, False)])
-    def test_warns_when_reusing_provider_with_content_off(self, trace_content: bool, warned: bool) -> None:
+    @pytest.mark.parametrize(
+        "trace_content, has_earlier_processor, warned",
+        [(False, True, True), (False, False, False), (True, True, False)],
+    )
+    def test_notice_when_processors_were_added_before_init_with_content_off(
+        self, trace_content: bool, has_earlier_processor: bool, warned: bool, caplog: pytest.LogCaptureFixture
+    ) -> None:
         from netra.tracer import Tracer
 
         cfg = Mock(spec=Config)
@@ -559,15 +565,43 @@ class TestTracerRegistration:
         cfg.headers, cfg.resource_attributes, cfg.blocked_spans = {}, {}, []
         cfg.disable_batch, cfg.enable_scrubbing, cfg.trace_content = True, False, trace_content
         existing = TracerProvider()
-        with (
-            patch("netra.tracer.trace.get_tracer_provider", return_value=existing),
-            patch("netra.tracer.logger") as logger,
-        ):
+        if has_earlier_processor:
+            existing.add_span_processor(SimpleSpanProcessor(InMemorySpanExporter()))
+        with patch("netra.tracer.trace.get_tracer_provider", return_value=existing):
             Tracer(cfg)
         existing.shutdown()
-        messages = " ".join(str(c.args[0]) for c in logger.warning.call_args_list)
-        assert ("existing TracerProvider" in messages) is warned
-        assert ("SQL and URL query strings" in messages) is warned
+        # The notice logger is the one that is visible without debug_mode.
+        notices = " ".join(record.getMessage() for record in caplog.records if record.name == NOTICE_LOGGER_NAME)
+        assert ("trace_content is off" in notices) is warned
+        assert ("SQL and URL query strings" in notices) is warned
+
+    def test_exporters_on_a_shared_provider(self) -> None:
+        """Only an exporter that was added before Netra and sends immediately sees content."""
+        received: Dict[str, Any] = {}
+
+        def recording_exporter(name: str) -> Mock:
+            def export(spans: Any) -> SpanExportResult:
+                # Copied while exporting, because the span itself is cleaned afterwards.
+                received[name] = [dict(span.attributes) for span in spans]
+                return SpanExportResult.SUCCESS
+
+            return Mock(spec=SpanExporter, export=export)
+
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(recording_exporter("immediate")))
+        provider.add_span_processor(BatchSpanProcessor(recording_exporter("batched"), schedule_delay_millis=3_600_000))
+        provider.add_span_processor(ContentGatingSpanProcessor())
+        provider.add_span_processor(SimpleSpanProcessor(recording_exporter("added_later")))
+        with provider.get_tracer("app").start_as_current_span("s") as span:
+            span.set_attribute("input", "private")
+            span.set_attribute("shop.order_id", "1")
+        provider.force_flush()
+        provider.shutdown()
+        assert received == {
+            "immediate": [{"input": "private", "shop.order_id": "1"}],
+            "batched": [{"shop.order_id": "1"}],
+            "added_later": [{"shop.order_id": "1"}],
+        }
 
 
 class TestCallAudio:
