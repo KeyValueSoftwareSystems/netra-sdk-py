@@ -186,8 +186,10 @@ class ScrubbingSpanProcessor(SpanProcessor):  # type: ignore[misc]
         Returns:
             Tuple of (scrubbed_key, scrubbed_value)
         """
-        # Check if key itself is sensitive and value is a simple type (string, number, etc.)
-        if self._is_sensitive_key(key) and not isinstance(value, (dict, list, tuple)):
+        # A sensitive key hides everything but token counts; the values of a dict are judged by their own keys.
+        if self._is_sensitive_key(key) and not isinstance(value, dict):
+            if isinstance(value, (list, tuple)):
+                return key, self._scrub_sensitive_list(key, value)
             return key, value if self._is_token_count(key, value) else self.scrub_replacement
 
         # Scrub value based on its type
@@ -443,6 +445,29 @@ class ScrubbingSpanProcessor(SpanProcessor):  # type: ignore[misc]
             scrubbed_k, scrubbed_v = self._scrub_key_value(k, v)
             scrubbed_dict[scrubbed_k] = scrubbed_v
         return scrubbed_dict
+
+    def _scrub_sensitive_list(self, key: str, value: Union[list, tuple]) -> Union[list, tuple]:  # type: ignore[type-arg]
+        """Hide every item of a list under a sensitive key, except token counts.
+
+        Args:
+            key: The sensitive key
+            value: The list/tuple value to hide
+
+        Returns:
+            A list/tuple of the same length. Numbers kept beside a hidden item become text, because an
+            OpenTelemetry array holds one type.
+        """
+        items = [
+            (
+                self._scrub_sensitive_list(key, item)
+                if isinstance(item, (list, tuple))
+                else item if self._is_token_count(key, item) else self.scrub_replacement
+            )
+            for item in value
+        ]
+        if self.scrub_replacement in items:
+            items = [str(item) if self._is_finite_number(item) else item for item in items]
+        return tuple(items) if isinstance(value, tuple) else items
 
     def _scrub_list_value(self, value: Union[list, tuple]) -> Union[list, tuple] | None:  # type: ignore[type-arg]
         """Recursively scrub sensitive data from a list/tuple value.
