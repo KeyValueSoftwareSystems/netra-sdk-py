@@ -1458,8 +1458,10 @@ class AgentOSTracingMiddleware:
 
         body = b"".join(body_parts)
         is_streaming = False
+        capture_content = should_send_prompts()
         try:
-            set_agentos_request_input(span, scope, body)
+            if capture_content:
+                set_agentos_request_input(span, scope, body)
         except Exception as e:
             logger.warning("netra.instrumentation.libraries.agno: failed to set AgentOS request input: %s", e)
         payload: Optional[Dict[str, Any]] = None
@@ -1480,7 +1482,7 @@ class AgentOSTracingMiddleware:
                 if (stream := payload.get("stream")) is not None:
                     is_streaming = bool(stream)
                     span.set_attribute(ATTR_AGENTOS_STREAM, is_streaming)
-                if context := payload.get("context"):
+                if (context := payload.get("context")) and capture_content:
                     span.set_attribute(
                         "gen_ai.agno.agentos.context",
                         json.dumps(context) if not isinstance(context, str) else context,
@@ -1500,7 +1502,7 @@ class AgentOSTracingMiddleware:
                 response_headers[0] = list(message.get("headers", []))
             elif message.get("type") == "http.response.body":
                 chunk = message.get("body", b"")
-                if chunk and not is_streaming:
+                if chunk and capture_content and not is_streaming:
                     response_body_parts.append(chunk)
             await send(message)
 
@@ -1524,11 +1526,11 @@ class AgentOSTracingMiddleware:
                 if response_status:
                     status_code = response_status[0]
                     span.set_attribute(ATTR_HTTP_STATUS_CODE, status_code)
-                    if not is_streaming:
+                    if capture_content and not is_streaming:
                         set_agentos_response_output(
                             span, status_code, response_headers[0], b"".join(response_body_parts)
                         )
-                    else:
+                    elif capture_content:
                         span.set_attribute(
                             "output",
                             json.dumps(

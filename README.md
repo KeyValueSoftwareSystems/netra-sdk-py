@@ -437,7 +437,7 @@ Netra SDK can be configured using the following environment variables:
 | `NETRA_API_KEY` | API key for authentication | `None` |
 | `NETRA_HEADERS` | Additional headers in W3C Correlation-Context format | `None` |
 | `NETRA_DISABLE_BATCH` | Disable batch span processor (`true`/`false`) | `false` |
-| `NETRA_TRACE_CONTENT` | Whether to capture prompt/completion content (`true`/`false`) | `true` |
+| `NETRA_TRACE_CONTENT` | Whether to record content such as prompts, replies, function inputs and outputs, HTTP bodies, SQL and call audio (`true`/`false`). See [Turning Content Capture Off](#turning-content-capture-off) | `true` |
 | `NETRA_ENV` | Deployment environment (e.g., `prod`, `staging`, `dev`) | `local` |
 | `NETRA_RESOURCE_ATTRS` | JSON string of custom resource attributes | `{}` |
 
@@ -449,6 +449,37 @@ Netra SDK can be configured using the following environment variables:
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | URL for OTLP collector | When `NETRA_OTLP_ENDPOINT` is not set |
 | `OTEL_EXPORTER_OTLP_HEADERS` | Additional headers for OTLP exporter | When `NETRA_HEADERS` is not set |
 | `OTEL_RESOURCE_ATTRIBUTES` | Additional resource attributes | When `NETRA_RESOURCE_ATTRS` is not set |
+
+### Turning Content Capture Off
+
+Set `NETRA_TRACE_CONTENT=false` or call `Netra.init(trace_content=False)` to keep private content out of your traces:
+
+| Not recorded | Still recorded |
+|---|---|
+| Prompts, replies, instructions and transcripts, including the words matched by Bedrock guardrails | Model, token counts, cost, timings, finish reasons, ids, and the metadata your application attaches to a run (LangChain, Pydantic AI, Haystack) |
+| Inputs and outputs of decorated functions | Function, agent and tool names |
+| Tool-call arguments and results | Tool definitions and stop sequences |
+| HTTP bodies and headers inside `input` / `output` | HTTP method, status code, host and path |
+| URL query strings | The rest of the URL. Private values in the path are still sent |
+| SQL text and SQL parameters | Database system, name and operation |
+| Documents, metadata, vectors and filters in vector database calls and Redis searches | Result ids, distances, scores and counts |
+| CrewAI goals, backstories, task descriptions and results. Task spans are named `crewai.task` instead of after the description | CrewAI agent roles, crew names, settings and usage. Kickoff inputs used inside a role are still sent |
+| Command-line arguments (Click) | Command name and exit code |
+| LiveKit call audio | LiveKit timing and usage |
+| Values passed to `set_input`, `set_output`, `add_conversation`, `set_prompt` | Custom attributes and custom events, unless they use a key the SDK reserves for content, such as `input` or a key starting with `crewai.`, `weaviate.`, `db.weaviate.`, `redis.search.`, `haystack.`, `mistral_ai.`, `gcp.vertex.agent.`, `adk.experimental.` or `adk.fn.` |
+| | Error messages and stack traces. **An error that quotes user data, SQL or a full URL still sends it** |
+
+This includes spans that a library writes with its own OpenTelemetry code, such as Google ADK, Haystack, the Mistral client, Pydantic AI, LiteLLM and CrewAI's usage telemetry.
+
+On spans that Pydantic AI creates, an unknown attribute whose key has no dot is treated as content, because each release adds such keys. An attribute your code sets there through OpenTelemetry directly is kept if its key has a dot, such as `shop.order_id`. Attributes set with `Netra.set_custom_attributes` are always kept.
+
+Because CrewAI task spans are named `crewai.task` while the setting is off, `blocked_spans` patterns that match a task description no longer match.
+
+The content is removed from the span itself, so other observability tools that share Netra's `TracerProvider` don't receive it either.
+
+The exception is an exporter added to the `TracerProvider` before `Netra.init()`, which can still receive content. One that sends each span immediately (`SimpleSpanProcessor`) always does. One that sends in batches (`BatchSpanProcessor`) normally sends after the content is removed, but this isn't guaranteed under load. To be sure, call `Netra.init()` first and add other exporters afterwards. Netra logs a warning at startup when it finds span processors that were added earlier.
+
+The setting covers traces and call audio, not metrics. If you turn metrics on, the Bedrock guardrail metric still includes the words a guardrail matched.
 
 ### Configuration Precedence
 

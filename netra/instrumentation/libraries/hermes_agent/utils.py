@@ -294,6 +294,7 @@ def set_approval_request_attributes(
         pattern_key (Optional[str]): Allowlist/session key the decision is
                                      stored under.
         description (Optional[str]): Human-facing reason shown in the prompt.
+                                     Recorded only when content tracing is enabled.
         display_target (Any): The command string or synthetic tool label the
                               approval is gating. Recorded only when content
                               tracing is enabled — it can contain command
@@ -304,8 +305,10 @@ def set_approval_request_attributes(
     """
     _safe_set_attribute(span, NETRA_SPAN_TYPE_ATTR, SpanType.SPAN.value)
     _safe_set_attribute(span, ATTR_APPROVAL_PATTERN_KEY, pattern_key)
+    if not should_send_prompts():
+        return
     _safe_set_attribute(span, ATTR_APPROVAL_DESCRIPTION, description)
-    if should_send_prompts() and display_target is not None:
+    if display_target is not None:
         _safe_set_attribute(span, "input", _build_message_array("user", _serialize(display_target)), MAX_CONTENT_LENGTH)
 
 
@@ -339,5 +342,5 @@ def set_title_generation_response_attributes(span: Span, result: Any) -> None:
         span (Span): The title generation span to write attributes to.
         result (Any): The dict returned by ``generate_title``.
     """
-    if result:
+    if result and should_send_prompts():
         span.set_attribute("hermes.title", _serialize(result))

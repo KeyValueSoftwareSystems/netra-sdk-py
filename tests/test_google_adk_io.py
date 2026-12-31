@@ -135,3 +135,15 @@ class TestContentTracingOff:
         [span] = exporter.get_finished_spans()
         assert span.attributes["gen_ai.tool.name"] == "get_weather"
         assert not {"input", "output"} & span.attributes.keys()
+
+
+@pytest.mark.parametrize("trace_content, recorded", [("true", '{"reply": "Sunny"}'), ("false", None)])
+def test_session_state_follows_trace_content(monkeypatch, trace_content, recorded):
+    """Session state can hold agent replies, so it is content; the agent transfer is not."""
+    monkeypatch.setenv("TRACELOOP_TRACE_CONTENT", trace_content)
+    actions = SimpleNamespace(state_delta={"reply": "Sunny"}, transfer_to_agent="billing")
+
+    attributes = extract_llm_response_attributes(SimpleNamespace(actions=actions), [])
+
+    assert attributes.get("gen_ai.actions.state_delta") == recorded
+    assert attributes["gen_ai.actions.transfer_to_agent"] == "billing"

@@ -27,6 +27,21 @@ MISSING_ENDPOINT_NOTICE = (
     "https://api.getnetra.ai/telemetry (or https://api.eu.getnetra.ai/telemetry for EU projects)."
 )
 
+EARLIER_PROCESSORS_NOTICE = (
+    "netra: trace_content is off, but span processors were added to the existing TracerProvider before "
+    "Netra.init(). Their exporters may still send content such as prompts, replies, SQL and URL query "
+    "strings. Fix: call Netra.init() before adding other span processors."
+)
+
+
+def _has_foreign_span_processors(provider: sdk_trace.TracerProvider) -> bool:
+    """Return True if *provider* already has span processors that Netra did not install."""
+    if getattr(provider, "_netra_processors_installed", False):
+        return False
+    # The SDK has no public way to list processors. If the private field is gone, assume there are some.
+    processors = getattr(getattr(provider, "_active_span_processor", None), "_span_processors", None)
+    return processors is None or len(processors) > 0
+
 
 class Tracer:
     """
@@ -78,6 +93,11 @@ class Tracer:
         if isinstance(current_provider, sdk_trace.TracerProvider):
             provider = current_provider
             logger.info("Reusing existing TracerProvider. Possible loss of Resource attributes")
+            if not getattr(self.cfg, "trace_content", True) and _has_foreign_span_processors(provider):
+                # Processors already on this provider run before Netra's, so an
+                # exporter the application registered earlier can receive spans
+                # before ContentGatingSpanProcessor strips their content.
+                logger.notice(EARLIER_PROCESSORS_NOTICE)
         else:
             provider = TracerProvider(resource=resource)
             trace.set_tracer_provider(provider)
@@ -115,6 +135,7 @@ class Tracer:
                 exporter = original_exporter
 
             from netra.processors import (
+                ContentGatingSpanProcessor,
                 InstrumentationSpanProcessor,
                 LlmTraceIdentifierSpanProcessor,
                 LocalFilteringSpanProcessor,
@@ -152,6 +173,12 @@ class Tracer:
 
             if self.cfg.enable_scrubbing:
                 provider.add_span_processor(ScrubbingSpanProcessor())  # type: ignore[no-untyped-call]
+
+            # ORDER MATTERS: ContentGatingSpanProcessor must be the last processor before
+            # the exporting one, so no processor's on_end can put content back on a
+            # span after it has been stripped.
+            if not getattr(self.cfg, "trace_content", True):
+                provider.add_span_processor(ContentGatingSpanProcessor())
 
             if self.cfg.disable_batch:
                 provider.add_span_processor(SimpleSpanProcessor(exporter))
