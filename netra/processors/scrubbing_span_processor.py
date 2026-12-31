@@ -1,4 +1,5 @@
 import json
+import math
 import re
 from typing import Any, Dict, Optional, Union
 
@@ -61,6 +62,10 @@ class ScrubbingSpanProcessor(SpanProcessor):  # type: ignore[misc]
     # Attributes holding JSON message lists; their strings are scrubbed one by one so the JSON stays valid.
     JSON_ATTRIBUTES = {"input", "output"}
 
+    # Usage and cost entries, and the fields whose numbers are kept: a long cost looks like a card or phone number.
+    USAGE_ATTRIBUTE = "netra.usage"
+    USAGE_NUMBER_FIELDS = ("units_used", "cost_in_usd")
+
     # JSON nested deeper than this, counting JSON inside JSON strings, is scrubbed as plain text.
     MAX_JSON_DEPTH = 100
     JSON_CONTAINER_START = re.compile(r"\s*[\[{]")
@@ -93,6 +98,41 @@ class ScrubbingSpanProcessor(SpanProcessor):  # type: ignore[misc]
         "client",
         "encryption",
         "signing",
+    }
+
+    # Last dotted part of an attribute key that holds a token count or limit, once snake-cased: ``max_tokens``,
+    # ``input_token_count``, ``cache_creation_input_tokens_30m``, but not ``github_token``.
+    TOKEN_COUNT_NAME = re.compile(r"(?:^|_)(?:tokens|token_(?:count|limit|budget))(?:_|$)")
+    # OpenInference's names, which put the count's kind last.
+    OPENINFERENCE_TOKEN_COUNT = re.compile(
+        r"llm\.token_count\.(?:prompt|completion|total)(?:_details\.(?:audio|reasoning|cache_(?:read|write|input)))?"
+    )
+    # A count recorded as text, as Deepgram usage is.
+    TOKEN_COUNT_TEXT = re.compile(r"[0-9]{1,12}(?:\.0)?")
+    # Numbers from here up are as long as a card number, so they are not taken for a count.
+    TOKEN_COUNT_LIMIT = 10**12
+
+    TOKEN_TIMING_NAME = re.compile(r"(?:^|_)time_(?:to_first|per_output)_token$")
+    # A duration as ``str(float)`` writes it: always with a fraction or an exponent, unlike a digit-only secret.
+    TOKEN_TIMING_TEXT = re.compile(r"[0-9]{1,5}\.[0-9]{1,20}(?:e-[0-9]{1,3})?|[0-9]e-[0-9]{1,3}")
+    TOKEN_TIMING_LIMIT_SECONDS = 24 * 60 * 60
+
+    # Words that make ``<word>_tokens`` a credential (``time`` is for ``one_time_tokens``).
+    # Separate because that set also decides which keys inside JSON are scrubbed.
+    CREDENTIAL_TOKEN_QUALIFIERS = SENSITIVE_KEY_QUALIFIERS | {
+        "otp",
+        "mfa",
+        "pin",
+        "time",
+        "verification",
+        "reset",
+        "csrf",
+        "xsrf",
+        "jwt",
+        "device",
+        "bot",
+        "github",
+        "slack",
     }
 
     def __init__(self):  # type: ignore[no-untyped-def]
@@ -148,11 +188,13 @@ class ScrubbingSpanProcessor(SpanProcessor):  # type: ignore[misc]
         """
         # Check if key itself is sensitive and value is a simple type (string, number, etc.)
         if self._is_sensitive_key(key) and not isinstance(value, (dict, list, tuple)):
-            return key, self.scrub_replacement
+            return key, value if self._is_token_count(key, value) else self.scrub_replacement
 
         # Scrub value based on its type
         if isinstance(value, str) and key in self.JSON_ATTRIBUTES:
             return key, self._scrub_json_string(value)
+        if isinstance(value, str) and key == self.USAGE_ATTRIBUTE:
+            return key, self._scrub_usage(value)
         if isinstance(value, str):
             scrubbed_value = self._scrub_string_value(value)
             return key, scrubbed_value
@@ -175,6 +217,58 @@ class ScrubbingSpanProcessor(SpanProcessor):  # type: ignore[misc]
         key_lower = key.lower()
         return any(sensitive_key in key_lower for sensitive_key in self.SENSITIVE_KEYS)
 
+    def _is_token_count(self, key: str, value: Any) -> bool:
+        """Check whether an attribute is a token count, limit or timing rather than a credential.
+
+        Both the name and the value have to look like one, so a secret string under a count-like name is
+        still scrubbed, and so is a number under a credential name (``access_tokens``, ``tokens.api_key``).
+
+        Args:
+            key: The attribute key
+            value: The attribute value
+
+        Returns:
+            True if the value can be exported although the key contains ``token``
+        """
+        name = self._to_snake_case(key.rsplit(".", 1)[-1])
+        if self.TOKEN_TIMING_NAME.search(name):
+            is_measurement = self._is_duration(value)
+        elif self.TOKEN_COUNT_NAME.search(name) or self.OPENINFERENCE_TOKEN_COUNT.fullmatch(key):
+            is_measurement = self._is_count(value)
+        else:
+            return False
+        if not is_measurement:
+            return False
+        words = self._to_snake_case(key).split("_")
+        if any(
+            prev in self.CREDENTIAL_TOKEN_QUALIFIERS and word in ("token", "tokens")
+            for prev, word in zip(words, words[1:])
+        ):
+            return False
+        # Nothing but the word "token" may make the name sensitive.
+        return not self._is_sensitive_key(re.sub(r"tokens?", " ", key.lower()))
+
+    def _is_count(self, value: Any) -> bool:
+        """Check whether a value is a number, or whole-number text, too short to be a card number."""
+        if isinstance(value, str):
+            return self.TOKEN_COUNT_TEXT.fullmatch(value) is not None
+        return self._is_finite_number(value) and abs(value) < self.TOKEN_COUNT_LIMIT
+
+    def _is_duration(self, value: Any) -> bool:
+        """Check whether a value is a number of seconds under a day, or the text of a float that is."""
+        if isinstance(value, str):
+            if not self.TOKEN_TIMING_TEXT.fullmatch(value):
+                return False
+            value = float(value)
+        return self._is_finite_number(value) and 0 <= value < self.TOKEN_TIMING_LIMIT_SECONDS
+
+    @staticmethod
+    def _is_finite_number(value: Any) -> bool:
+        """Check whether a value is an int or a finite float, and not a bool."""
+        if isinstance(value, float):
+            return math.isfinite(value)
+        return isinstance(value, int) and not isinstance(value, bool)
+
     def _scrub_string_value(self, value: str) -> str:
         """Scrub sensitive patterns from a string value.
 
@@ -196,6 +290,38 @@ class ScrubbingSpanProcessor(SpanProcessor):  # type: ignore[misc]
         # No extra fallback required now that we pre-scrub 13-19 digit sequences
 
         return scrubbed_value
+
+    def _scrub_usage(self, value: str) -> str:
+        """Scrub the ``netra.usage`` JSON list, keeping the units and cost of each entry.
+
+        The result is valid JSON whenever the value was, because the backend ignores every entry otherwise.
+
+        Args:
+            value: The attribute value
+
+        Returns:
+            The scrubbed JSON, or the value scrubbed as text when it is not JSON
+        """
+
+        def parse_float(text: str) -> Union[float, str]:
+            # ``NaN`` and ``Infinity`` can't be written back as valid JSON.
+            number = float(text)
+            return number if math.isfinite(number) else self.scrub_replacement
+
+        try:
+            usage = json.loads(value, parse_float=parse_float, parse_constant=parse_float)
+            scrubbed = self._scrub_json_values(usage, 1)
+        except ValueError:
+            return self._scrub_string_value(value)
+        except (_JsonTooDeepError, RecursionError):
+            return json.dumps(self.scrub_replacement)
+        if isinstance(usage, list):
+            for entry, scrubbed_entry in zip(usage, scrubbed):
+                if isinstance(entry, dict):
+                    numbers = {name: entry[name] for name in self.USAGE_NUMBER_FIELDS if name in entry}
+                    scrubbed_entry.update({k: v for k, v in numbers.items() if self._is_finite_number(v)})
+        # Always written again: the original text can hold values that parsing drops, such as those of a repeated key.
+        return json.dumps(scrubbed)
 
     def _scrub_json_string(self, value: str, depth: int = 0) -> str:
         """Scrub the values inside a JSON value so it stays valid JSON; non-JSON text is scrubbed as a string.
@@ -289,14 +415,19 @@ class ScrubbingSpanProcessor(SpanProcessor):  # type: ignore[misc]
         Returns:
             True if the key names a credential, False otherwise
         """
-        normalized = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", key).lower()
-        normalized = re.sub(r"[^a-z0-9]+", "_", normalized).strip("_")
+        normalized = self._to_snake_case(key)
         if normalized in self.SENSITIVE_JSON_KEYS:
             return True
         words = normalized.split("_")
         if any(word in self.SENSITIVE_JSON_KEY_WORDS for word in words):
             return True
         return len(words) > 1 and words[-1] in ("key", "token") and words[-2] in self.SENSITIVE_KEY_QUALIFIERS
+
+    @staticmethod
+    def _to_snake_case(key: str) -> str:
+        """Return the key in lower snake case: ``dbPassword`` and ``x-api-key`` as ``db_password`` and ``x_api_key``."""
+        snake_case = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", key).lower()
+        return re.sub(r"[^a-z0-9]+", "_", snake_case).strip("_")
 
     def _scrub_dict_value(self, value: Dict[str, Any]) -> Dict[str, Any]:
         """Recursively scrub sensitive data from a dictionary value.
