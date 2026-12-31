@@ -38,7 +38,7 @@ class ReplyUsage:
 
     def claim_for_provider(self, span: Any) -> Any:
         """Return the span of the reply if it already has the tokens that the provider's ``span`` has, or None."""
-        if not _has_exported_tokens(span):
+        if not has_exported_tokens(span):
             return None
         owner = self._owner.setdefault("span", _PROVIDER)
         return None if owner is _PROVIDER else owner
@@ -111,7 +111,8 @@ def reply_called_for() -> Optional[ReplyUsage]:
     return reply  # type: ignore[no-any-return]
 
 
-def _has_exported_tokens(span: Any) -> bool:
+def has_exported_tokens(span: Any) -> bool:
+    """Return whether ``span`` has tokens that the backend will count, so not when its name is blocked."""
     attributes = span.attributes or {}
     if not any(attributes.get(name) not in (None, 0, "0") for name in _TOKEN_ATTRIBUTES):
         return False
