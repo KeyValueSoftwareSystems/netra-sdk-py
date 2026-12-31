@@ -1,7 +1,7 @@
 import json
 import math
 import re
-from typing import Any, Dict, Optional, Union
+from typing import Any, Callable, Dict, Optional, Union
 
 from opentelemetry import context as otel_context
 from opentelemetry import trace
@@ -188,9 +188,10 @@ class ScrubbingSpanProcessor(SpanProcessor):  # type: ignore[misc]
         """
         # A sensitive key hides everything but token counts; the values of a dict are judged by their own keys.
         if self._is_sensitive_key(key) and not isinstance(value, dict):
+            is_measurement = self._get_measurement_check(key)
             if isinstance(value, (list, tuple)):
-                return key, self._scrub_sensitive_list(key, value)
-            return key, value if self._is_token_count(key, value) else self.scrub_replacement
+                return key, self._scrub_sensitive_list(value, is_measurement)
+            return key, value if is_measurement and is_measurement(value) else self.scrub_replacement
 
         # Scrub value based on its type
         if isinstance(value, str) and key in self.JSON_ATTRIBUTES:
@@ -219,36 +220,35 @@ class ScrubbingSpanProcessor(SpanProcessor):  # type: ignore[misc]
         key_lower = key.lower()
         return any(sensitive_key in key_lower for sensitive_key in self.SENSITIVE_KEYS)
 
-    def _is_token_count(self, key: str, value: Any) -> bool:
-        """Check whether an attribute is a token count, limit or timing rather than a credential.
+    def _get_measurement_check(self, key: str) -> Optional[Callable[[Any], bool]]:
+        """Return the check a value must pass to be exported although the key contains ``token``.
 
-        Both the name and the value have to look like one, so a secret string under a count-like name is
-        still scrubbed, and so is a number under a credential name (``access_tokens``, ``tokens.api_key``).
+        Both the name and the value have to look like a token count, limit or timing, so a secret string under
+        a count-like name is still scrubbed, and so is a number under a credential name (``access_tokens``,
+        ``tokens.api_key``).
 
         Args:
             key: The attribute key
-            value: The attribute value
 
         Returns:
-            True if the value can be exported although the key contains ``token``
+            The check for the values of a count or timing name, or None when the name is a credential's
         """
         name = self._to_snake_case(key.rsplit(".", 1)[-1])
+        is_measurement: Callable[[Any], bool]
         if self.TOKEN_TIMING_NAME.search(name):
-            is_measurement = self._is_duration(value)
+            is_measurement = self._is_duration
         elif self.TOKEN_COUNT_NAME.search(name) or self.OPENINFERENCE_TOKEN_COUNT.fullmatch(key):
-            is_measurement = self._is_count(value)
+            is_measurement = self._is_count
         else:
-            return False
-        if not is_measurement:
-            return False
+            return None
         words = self._to_snake_case(key).split("_")
         if any(
             prev in self.CREDENTIAL_TOKEN_QUALIFIERS and word in ("token", "tokens")
             for prev, word in zip(words, words[1:])
         ):
-            return False
+            return None
         # Nothing but the word "token" may make the name sensitive.
-        return not self._is_sensitive_key(re.sub(r"tokens?", " ", key.lower()))
+        return None if self._is_sensitive_key(re.sub(r"tokens?", " ", key.lower())) else is_measurement
 
     def _is_count(self, value: Any) -> bool:
         """Check whether a value is a number, or whole-number text, too short to be a card number."""
@@ -381,7 +381,7 @@ class ScrubbingSpanProcessor(SpanProcessor):  # type: ignore[misc]
     def _scrub_json_object(self, value: Dict[str, Any], depth: int) -> Dict[str, Any]:
         """Scrub a parsed JSON object's keys and values.
 
-        A credential key's value is replaced, and keys are scrubbed for patterns. A scrubbed key that clashes
+        A credential key's value, or each item of its list, is replaced, and keys are scrubbed for patterns. A scrubbed key that clashes
         with another key gets a numeric suffix, so no value is lost.
 
         Args:
@@ -398,11 +398,32 @@ class ScrubbingSpanProcessor(SpanProcessor):  # type: ignore[misc]
                 base, suffix = new_key, 1
                 while new_key in scrubbed or new_key in value:
                     new_key, suffix = f"{base}_{suffix}", suffix + 1
-            if self._is_sensitive_json_key(key) and item is not None and not isinstance(item, (dict, list)):
-                scrubbed[new_key] = self.scrub_replacement
+            if self._is_sensitive_json_key(key):
+                scrubbed[new_key] = self._scrub_sensitive_json_value(item, depth + 1)
             else:
                 scrubbed[new_key] = self._scrub_json_values(item, depth + 1)
         return scrubbed
+
+    def _scrub_sensitive_json_value(self, value: Any, depth: int) -> Any:
+        """Hide the parsed JSON value of a credential key, or each item when it is a list.
+
+        Args:
+            value: The parsed JSON value
+            depth: How deep in the JSON the value sits
+
+        Returns:
+            The replacement. ``None`` is kept, and an object is scrubbed by its own keys.
+
+        Raises:
+            _JsonTooDeepError: When the JSON is nested deeper than ``MAX_JSON_DEPTH``.
+        """
+        if value is None or isinstance(value, dict):
+            return self._scrub_json_values(value, depth)
+        if not isinstance(value, list):
+            return self.scrub_replacement
+        if depth > self.MAX_JSON_DEPTH:
+            raise _JsonTooDeepError()
+        return [self._scrub_sensitive_json_value(item, depth + 1) for item in value]
 
     def _is_sensitive_json_key(self, key: str) -> bool:
         """Check whether a key inside JSON names a credential.
@@ -446,25 +467,28 @@ class ScrubbingSpanProcessor(SpanProcessor):  # type: ignore[misc]
             scrubbed_dict[scrubbed_k] = scrubbed_v
         return scrubbed_dict
 
-    def _scrub_sensitive_list(self, key: str, value: Union[list, tuple]) -> Union[list, tuple]:  # type: ignore[type-arg]
-        """Hide every item of a list under a sensitive key, except token counts.
+    def _scrub_sensitive_list(
+        self, value: Union[list, tuple], is_measurement: Optional[Callable[[Any], bool]]  # type: ignore[type-arg]
+    ) -> Union[list, tuple]:  # type: ignore[type-arg]
+        """Hide every item of a list under a sensitive key, except token counts and the gaps between them.
 
         Args:
-            key: The sensitive key
             value: The list/tuple value to hide
+            is_measurement: The key's check from :meth:`_get_measurement_check`
 
         Returns:
             A list/tuple of the same length. Numbers kept beside a hidden item become text, because an
             OpenTelemetry array holds one type.
         """
-        items = [
-            (
-                self._scrub_sensitive_list(key, item)
-                if isinstance(item, (list, tuple))
-                else item if self._is_token_count(key, item) else self.scrub_replacement
-            )
-            for item in value
-        ]
+
+        def scrub_item(item: Any) -> Any:
+            if isinstance(item, (list, tuple)):
+                return self._scrub_sensitive_list(item, is_measurement)
+            if is_measurement and (item is None or is_measurement(item)):
+                return item
+            return self.scrub_replacement
+
+        items = [scrub_item(item) for item in value]
         if self.scrub_replacement in items:
             items = [str(item) if self._is_finite_number(item) else item for item in items]
         return tuple(items) if isinstance(value, tuple) else items
