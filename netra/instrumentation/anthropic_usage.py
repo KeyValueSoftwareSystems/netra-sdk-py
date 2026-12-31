@@ -10,7 +10,7 @@ the spans that start and end there. Any other call keeps its tokens on the span 
 """
 
 import sys
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from typing import Any, Callable, Dict, Iterator, Mapping, Optional
 
@@ -75,11 +75,24 @@ class InstrumentedCall:
         usage, self.usage = self.usage, None
         return usage
 
-    def finish(self) -> None:
-        """End the span if it still has to get its usage, because the instrumentation leaves it open on cancellation."""
+    def finish(self, error: Optional[BaseException] = None) -> None:
+        """End the span if it still has to get its usage, because the instrumentation leaves it open on cancellation.
+
+        Args:
+            error: What ended the call, if it didn't return. The end of a stream is not a failure.
+        """
         self.is_running = False
-        if self.usage is not None:
-            self.span.end()
+        try:
+            if self.usage is not None:
+                if error is not None and not isinstance(error, (StopIteration, StopAsyncIteration)):
+                    from netra.instrumentation.llm_common import record_failure  # circular import
+
+                    record_failure(self.span, error)
+                self.span.end()
+        except Exception:
+            logger.debug("Failed to end the span of an Anthropic call", exc_info=True)
+        finally:
+            self.span = self.usage = None  # Contexts copied during the call would keep the messages in memory
 
 
 _current_call: ContextVar[Optional[InstrumentedCall]] = ContextVar("netra_anthropic_call", default=None)
@@ -87,7 +100,9 @@ _current_call: ContextVar[Optional[InstrumentedCall]] = ContextVar("netra_anthro
 
 def current_call() -> Optional[InstrumentedCall]:
     """Return the piece of the instrumentation's code that is running. Runs for every span."""
-    return _current_call.get()
+    call = _current_call.get()
+    # While a call that finished still has its span, it is ending it
+    return call if call is not None and (call.is_running or call.span is not None) else None
 
 
 @contextmanager
@@ -97,12 +112,14 @@ def instrumented_call(span: Any = None) -> Iterator[None]:
     token = _current_call.set(call)
     try:
         yield
+    except BaseException as error:
+        call.finish(error)
+        raise
+    else:
+        call.finish()
     finally:
-        try:
-            call.finish()
-        except Exception:
-            logger.debug("Failed to end the span of an Anthropic call", exc_info=True)
-        _current_call.reset(token)
+        with suppress(ValueError):  # A coroutine closed from another context, which never had the call
+            _current_call.reset(token)
 
 
 def _create(wrapped: Callable[..., Any], instance: Any, args: Any, kwargs: Any) -> Any:

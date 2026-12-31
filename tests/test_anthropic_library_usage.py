@@ -6,10 +6,15 @@ the one of the instrumentation, which has the messages, when that one is certain
 """
 
 import asyncio
+import contextvars
+import importlib
 import json
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import ModuleType
 from typing import AbstractSet, Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
+from unittest.mock import MagicMock
 
 import pytest
 from opentelemetry import context as context_api
@@ -17,10 +22,12 @@ from opentelemetry import trace as trace_api
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import StatusCode
+from wrapt import FunctionWrapper
 
 from netra.config import Config, set_active_config
 from netra.exporters.filtering_span_exporter import FilteringSpanExporter
-from netra.instrumentation.anthropic_usage import instrumented_call
+from netra.instrumentation.anthropic_usage import InstrumentedCall, current_call, install, instrumented_call
 from netra.instrumentation.instruments import InstrumentSet
 from netra.instrumentation.reply_usage import RunUsage, calling_model, request_prepared, set_run_usage
 from netra.instrumentation.traceloop_fixups import apply_traceloop_fixups
@@ -196,6 +203,58 @@ def test_span_that_the_instrumentation_leaves_open_is_ended_with_the_tokens() ->
             raise asyncio.CancelledError
 
     assert trace.usage() == [(INSTRUMENTATION_SPAN, 137, 20, 30, 7)]
+    assert trace.attributes(INSTRUMENTATION_SPAN)["netra.entity.cancelled"] is True
+
+
+@pytest.mark.parametrize(
+    "error, status",
+    [
+        (KeyboardInterrupt(), StatusCode.ERROR),
+        (StopIteration(), StatusCode.UNSET),
+        (StopAsyncIteration(), StatusCode.UNSET),
+    ],
+    ids=lambda value: type(value).__name__,
+)
+def test_span_left_open_records_a_failure_but_not_the_end_of_a_stream(error: BaseException, status: StatusCode) -> None:
+    trace = _Trace()
+
+    with pytest.raises(type(error)):
+        with instrumented_call():
+            trace.start(INSTRUMENTATION_SCOPE, INSTRUMENTATION_SPAN)
+            _end(trace.start(LIBRARY_SCOPE, LIBRARY_SPAN), "msg_1", LIBRARY_USAGE)
+            raise error
+
+    (span,) = [span for span in trace.exporter.get_finished_spans() if span.name == INSTRUMENTATION_SPAN]
+    assert span.status.status_code is status
+    assert "netra.entity.cancelled" not in span.attributes
+
+
+def test_context_copied_during_a_call_does_not_keep_its_span() -> None:
+    trace = _Trace()
+    with instrumented_call():
+        trace.call()
+        context = contextvars.copy_context()  # As a task or a pooled connection does
+        assert context.run(current_call) is not None
+
+    assert context.run(current_call) is None
+    calls = [value for value in context.values() if isinstance(value, InstrumentedCall)]
+    assert [(call.span, call.usage) for call in calls] == [(None, None)]
+
+
+def test_unfinished_call_closed_from_another_context_raises_nothing() -> None:
+    async def call() -> None:
+        with instrumented_call():
+            await asyncio.sleep(1)
+
+    async def start(coroutine: Any) -> None:
+        coroutine.send(None)
+
+    coroutine = call()
+    asyncio.run(start(coroutine))
+
+    coroutine.close()
+
+    assert current_call() is None
 
 
 def test_library_span_that_ends_during_another_call_keeps_its_tokens() -> None:
@@ -347,6 +406,160 @@ def test_remembered_replies_are_bounded(monkeypatch: pytest.MonkeyPatch) -> None
 
     # The oldest was forgotten, so its other span keeps the tokens rather than losing them
     assert [name for name, *_ in trace.usage()] == [LIBRARY_SPAN] * 3 + [INSTRUMENTATION_SPAN]
+
+
+# The real instrumentation, whose private names Netra relies on, with a stand-in for the library
+
+_INSTRUMENTATION_MODULE = "opentelemetry.instrumentation.anthropic"
+
+
+class _FakeStream:
+    """Ends the library's span when it was read to the end, like the library's own."""
+
+    def __init__(self, trace: _Trace) -> None:
+        self._library_span = trace.start(LIBRARY_SCOPE, LIBRARY_SPAN)
+        self._is_read = False
+
+    def __next__(self) -> Any:
+        if self._is_read:
+            _end(self._library_span, "msg_1", LIBRARY_USAGE)
+            raise StopIteration
+        self._is_read = True
+        return MagicMock(type="ping")
+
+    async def __anext__(self) -> Any:
+        try:
+            return next(self)
+        except StopIteration:
+            raise StopAsyncIteration from None
+
+
+@pytest.fixture
+def fake_library() -> Iterator[_Trace]:
+    """Import the instrumentation again, on top of a library that has only what the tests call."""
+    trace = _Trace()
+
+    class Stream(_FakeStream):
+        pass
+
+    class AsyncStream(_FakeStream):
+        pass
+
+    class MessageStreamManager:
+        def __enter__(self) -> Any:
+            return Stream(trace)
+
+    class AsyncMessageStreamManager:
+        async def __aenter__(self) -> Any:
+            return AsyncStream(trace)
+
+    class Messages:
+        _client = None
+
+        def create(self, stream: bool = False) -> Any:
+            if stream:
+                return Stream(trace)
+            _end(trace.start(LIBRARY_SCOPE, LIBRARY_SPAN), "msg_1", LIBRARY_USAGE)
+
+        def stream(self) -> Any:
+            return MessageStreamManager()
+
+    class AsyncMessages:
+        _client = None
+
+        async def create(self, stream: bool = False) -> Any:
+            if stream:
+                return AsyncStream(trace)
+            _end(trace.start(LIBRARY_SCOPE, LIBRARY_SPAN), "msg_1", LIBRARY_USAGE)
+
+        def stream(self) -> Any:
+            return AsyncMessageStreamManager()
+
+    def is_replaced(name: str) -> bool:
+        return name.partition(".")[0] == "anthropic" or f"{name}.".startswith(f"{_INSTRUMENTATION_MODULE}.")
+
+    replaced = {name: module for name, module in sys.modules.items() if is_replaced(name)}
+    for name in replaced:
+        del sys.modules[name]
+    contents: Dict[str, Dict[str, Any]] = {
+        "anthropic": {},
+        "anthropic._streaming": {"Stream": Stream, "AsyncStream": AsyncStream},
+        "anthropic._tracing": {},
+        "anthropic.resources": {},
+        "anthropic.resources.messages": {"Messages": Messages, "AsyncMessages": AsyncMessages},
+    }
+    for name, content in contents.items():
+        module = ModuleType(name)
+        module.__path__ = []
+        vars(module).update(content)
+        sys.modules[name] = module
+    try:
+        instrumentor = importlib.import_module(_INSTRUMENTATION_MODULE).AnthropicInstrumentor()
+        instrumentor.instrument(tracer_provider=trace.provider, skip_dep_check=True)
+        yield trace
+    finally:
+        for name in [name for name in sys.modules if is_replaced(name)]:
+            del sys.modules[name]
+        sys.modules.update(replaced)
+        if _INSTRUMENTATION_MODULE in replaced:
+            setattr(sys.modules["opentelemetry.instrumentation"], "anthropic", replaced[_INSTRUMENTATION_MODULE])
+
+
+async def _read_all(stream: Any) -> None:
+    async for _ in stream:
+        pass
+
+
+async def _call_async(kind: str) -> None:
+    messages = sys.modules["anthropic.resources.messages"].AsyncMessages()
+    if kind == "create":
+        await messages.create()
+    elif kind == "create_stream":
+        await _read_all(await messages.create(stream=True))
+    else:
+        await _read_all(await messages.stream().__aenter__())
+
+
+def _call(kind: str) -> None:
+    messages = sys.modules["anthropic.resources.messages"].Messages()
+    if kind == "create":
+        messages.create()
+    elif kind == "create_stream":
+        list(messages.create(stream=True))
+    else:
+        list(messages.stream().__enter__())
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("kind", ["create", "create_stream", "stream"])
+def test_private_names_of_the_instrumentation_are_still_there(fake_library: _Trace, kind: str, is_async: bool) -> None:
+    apply_traceloop_fixups("ANTHROPIC")
+
+    asyncio.run(_call_async(kind)) if is_async else _call(kind)
+
+    assert fake_library.usage() == [(INSTRUMENTATION_SPAN, 137, 20, 30, 7)]
+
+
+def test_missing_stream_class_leaves_only_its_calls_to_the_library_span(fake_library: _Trace) -> None:
+    streaming = importlib.import_module(f"{_INSTRUMENTATION_MODULE}.streaming")
+    del streaming.WrappedMessageStreamManager  # Another release has another name for it
+
+    install()
+    _call("create")
+
+    assert [name for name, *_ in fake_library.usage()] == [INSTRUMENTATION_SPAN]
+    assert isinstance(vars(streaming.AnthropicAsyncStream)["__anext__"], FunctionWrapper)
+
+
+def test_library_without_its_own_spans_is_not_wrapped(fake_library: _Trace) -> None:
+    streaming = importlib.import_module(f"{_INSTRUMENTATION_MODULE}.streaming")
+    create = vars(sys.modules["anthropic.resources.messages"].Messages)["create"]
+    del sys.modules["anthropic._tracing"]
+
+    install()
+
+    assert vars(sys.modules["anthropic.resources.messages"].Messages)["create"] is create
+    assert not isinstance(vars(streaming.AnthropicStream)["__next__"], FunctionWrapper)
 
 
 # The real library, when it is installed
@@ -589,3 +802,4 @@ def test_cancelled_stream_of_the_real_library_is_counted_once(
     asyncio.run(_cancel_async_stream(_new_client(clients[1]), is_stalled))
 
     assert real_trace.usage() == [(INSTRUMENTATION_SPAN, 137, 0, 30, 7)]
+    assert real_trace.attributes(INSTRUMENTATION_SPAN)["netra.entity.cancelled"] is True
