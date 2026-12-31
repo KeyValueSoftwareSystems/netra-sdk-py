@@ -95,6 +95,14 @@ class ScrubbingSpanProcessor(SpanProcessor):  # type: ignore[misc]
         "signing",
     }
 
+    # Last dotted part of an attribute key that holds a token count or token timing, once snake-cased: ``max_tokens``,
+    # ``input_token_count``, ``cache_creation_input_tokens_30m``, ``time_to_first_token``, but not ``github_token``.
+    TOKEN_COUNT_NAME = re.compile(r"(?:^|_)(?:tokens|token_count|time_to_first_token|time_per_output_token)(?:_|$)")
+    # A count recorded as text, as Deepgram usage is.
+    TOKEN_COUNT_TEXT = re.compile(r"[0-9]{1,12}(?:\.0)?")
+    # Numbers from here up are as long as a card number, so they are not taken for a count.
+    TOKEN_COUNT_LIMIT = 10**12
+
     def __init__(self):  # type: ignore[no-untyped-def]
         """Initialize the scrubbing span processor."""
         self.scrub_replacement = "[SCRUBBED]"
@@ -148,7 +156,7 @@ class ScrubbingSpanProcessor(SpanProcessor):  # type: ignore[misc]
         """
         # Check if key itself is sensitive and value is a simple type (string, number, etc.)
         if self._is_sensitive_key(key) and not isinstance(value, (dict, list, tuple)):
-            return key, self.scrub_replacement
+            return key, value if self._is_token_count(key, value) else self.scrub_replacement
 
         # Scrub value based on its type
         if isinstance(value, str) and key in self.JSON_ATTRIBUTES:
@@ -174,6 +182,35 @@ class ScrubbingSpanProcessor(SpanProcessor):  # type: ignore[misc]
         """
         key_lower = key.lower()
         return any(sensitive_key in key_lower for sensitive_key in self.SENSITIVE_KEYS)
+
+    def _is_token_count(self, key: str, value: Any) -> bool:
+        """Check whether an attribute is a token count, limit or timing rather than a credential.
+
+        Both the name and the value have to look like one, so a secret string under a count-like name is
+        still scrubbed, and so is a number under a credential name (``access_tokens``, ``tokens.api_key``).
+
+        Args:
+            key: The attribute key
+            value: The attribute value
+
+        Returns:
+            True if the value can be exported although the key contains ``token``
+        """
+        if isinstance(value, str):
+            if not self.TOKEN_COUNT_TEXT.fullmatch(value):
+                return False
+        elif isinstance(value, bool) or not isinstance(value, (int, float)) or not abs(value) < self.TOKEN_COUNT_LIMIT:
+            return False
+        if not self.TOKEN_COUNT_NAME.search(self._to_snake_case(key.rsplit(".", 1)[-1])):
+            return False
+        words = self._to_snake_case(key).split("_")
+        if any(
+            prev in self.SENSITIVE_KEY_QUALIFIERS and word in ("token", "tokens")
+            for prev, word in zip(words, words[1:])
+        ):
+            return False
+        # Nothing but the word "token" may make the name sensitive.
+        return not self._is_sensitive_key(re.sub(r"tokens?", " ", key.lower()))
 
     def _scrub_string_value(self, value: str) -> str:
         """Scrub sensitive patterns from a string value.
@@ -289,14 +326,19 @@ class ScrubbingSpanProcessor(SpanProcessor):  # type: ignore[misc]
         Returns:
             True if the key names a credential, False otherwise
         """
-        normalized = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", key).lower()
-        normalized = re.sub(r"[^a-z0-9]+", "_", normalized).strip("_")
+        normalized = self._to_snake_case(key)
         if normalized in self.SENSITIVE_JSON_KEYS:
             return True
         words = normalized.split("_")
         if any(word in self.SENSITIVE_JSON_KEY_WORDS for word in words):
             return True
         return len(words) > 1 and words[-1] in ("key", "token") and words[-2] in self.SENSITIVE_KEY_QUALIFIERS
+
+    @staticmethod
+    def _to_snake_case(key: str) -> str:
+        """Return the key in lower snake case: ``dbPassword`` and ``x-api-key`` as ``db_password`` and ``x_api_key``."""
+        snake_case = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", key).lower()
+        return re.sub(r"[^a-z0-9]+", "_", snake_case).strip("_")
 
     def _scrub_dict_value(self, value: Dict[str, Any]) -> Dict[str, Any]:
         """Recursively scrub sensitive data from a dictionary value.
