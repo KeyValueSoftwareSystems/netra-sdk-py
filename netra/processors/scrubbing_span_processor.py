@@ -381,8 +381,8 @@ class ScrubbingSpanProcessor(SpanProcessor):  # type: ignore[misc]
     def _scrub_json_object(self, value: Dict[str, Any], depth: int) -> Dict[str, Any]:
         """Scrub a parsed JSON object's keys and values.
 
-        A credential key's value, or each item of its list, is replaced, and keys are scrubbed for patterns. A scrubbed key that clashes
-        with another key gets a numeric suffix, so no value is lost.
+        A credential key's value, or each item of its list, is replaced, and keys are scrubbed for patterns. A
+        scrubbed key that clashes with another key gets a numeric suffix, so no value is lost.
 
         Args:
             value: The parsed JSON object
