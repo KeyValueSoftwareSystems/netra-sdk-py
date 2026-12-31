@@ -1,7 +1,8 @@
 """An Anthropic call that the ``anthropic`` library traces as well is counted once.
 
 ``anthropic`` 1.14.0 and newer makes its own span for each call, next to the one of the instrumentation, and
-both have the usage. Netra's backend adds up the tokens of all spans, so only one of the two may keep them.
+both have the usage. Netra's backend adds up the tokens of all spans, so only one of the two may keep them. It is
+the one of the instrumentation, which has the messages, when that one is certain to end and to be exported.
 """
 
 import asyncio
@@ -19,8 +20,10 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 
 from netra.config import Config, set_active_config
 from netra.exporters.filtering_span_exporter import FilteringSpanExporter
+from netra.instrumentation.anthropic_usage import instrumented_call
 from netra.instrumentation.instruments import InstrumentSet
 from netra.instrumentation.reply_usage import RunUsage, calling_model, request_prepared, set_run_usage
+from netra.instrumentation.traceloop_fixups import apply_traceloop_fixups
 from netra.processors import instrumentation_span_processor
 from netra.processors.instrumentation_span_processor import InstrumentationSpanProcessor
 from netra.processors.local_filtering_span_processor import LocalFilteringSpanProcessor, block_spans_local
@@ -73,16 +76,20 @@ class _Trace:
 
     def call(
         self,
-        response_id: str = "msg_1",
+        response_id: Optional[str] = "msg_1",
         library_usage: Dict[str, int] = LIBRARY_USAGE,
         library_scope: str = LIBRARY_SCOPE,
         scope: str = INSTRUMENTATION_SCOPE,
+        usage: Dict[str, int] = INSTRUMENTATION_USAGE,
     ) -> None:
-        """Make the two spans of a call: the one of the library starts later and ends first."""
+        """Make the two spans of a call: the one of the library starts later and ends first.
+
+        Nothing says that the first one is certain to end, as for a stream that the instrumentation doesn't read.
+        """
         span = self.start(scope, INSTRUMENTATION_SPAN)
         library_span = self.start(library_scope, LIBRARY_SPAN)
         _end(library_span, response_id if library_usage else None, library_usage)
-        _end(span, response_id, INSTRUMENTATION_USAGE)
+        _end(span, response_id, usage)
 
     def usage(self) -> List[Tuple[str, int, int, int, int]]:
         """Name, prompt, completion, cache read and cache write tokens of the spans that the backend counts."""
@@ -93,6 +100,21 @@ class _Trace:
             if any(counts):
                 rows.append((span.name, *counts))
         return rows  # type: ignore[return-value]
+
+    def traced_call(
+        self,
+        response_id: Optional[str] = "msg_1",
+        library_usage: Dict[str, int] = LIBRARY_USAGE,
+        usage: Dict[str, int] = INSTRUMENTATION_USAGE,
+    ) -> None:
+        """Make the two spans of a call that the instrumentation follows to its end."""
+        with instrumented_call():
+            self.call(response_id, library_usage=library_usage, usage=usage)
+
+    def attributes(self, name: str) -> Dict[str, Any]:
+        """The attributes of the only span with the name."""
+        (span,) = [span for span in self.exporter.get_finished_spans() if span.name == name]
+        return dict(span.attributes or {})
 
 
 def _end(span: Any, response_id: Optional[str], usage: Dict[str, int]) -> None:
@@ -107,7 +129,7 @@ def _end(span: Any, response_id: Optional[str], usage: Dict[str, int]) -> None:
 @pytest.mark.parametrize(
     "scope", [INSTRUMENTATION_SCOPE, "opentelemetry.instrumentation.langchain"], ids=["anthropic", "langchain"]
 )
-def test_call_with_two_spans_is_counted_once(scope: str, library_scope: str) -> None:
+def test_call_not_followed_to_its_end_is_counted_on_the_library_span(scope: str, library_scope: str) -> None:
     trace = _Trace()
 
     trace.call(scope=scope, library_scope=library_scope)
@@ -116,6 +138,91 @@ def test_call_with_two_spans_is_counted_once(scope: str, library_scope: str) -> 
     other = next(span for span in trace.exporter.get_finished_spans() if span.name == INSTRUMENTATION_SPAN)
     assert not [key for key in other.attributes if "usage" in key]
     assert other.attributes["gen_ai.response.id"] == "msg_1"
+
+
+def test_followed_call_is_counted_on_the_span_with_the_messages() -> None:
+    trace = _Trace()
+
+    # A streamed reply, of which the instrumentation counts one output token too many
+    trace.traced_call(
+        usage={**INSTRUMENTATION_USAGE, "gen_ai.usage.output_tokens": 21, "gen_ai.usage.total_tokens": 158}
+    )
+
+    assert trace.usage() == [(INSTRUMENTATION_SPAN, 137, 20, 30, 7)]
+    assert trace.attributes(INSTRUMENTATION_SPAN)["gen_ai.usage.total_tokens"] == 157
+    assert not [key for key in trace.attributes(LIBRARY_SPAN) if key.startswith("gen_ai.usage.")]
+
+
+def test_followed_call_whose_usage_the_instrumentation_misses_is_counted_with_the_messages() -> None:
+    trace = _Trace()
+
+    trace.traced_call(usage=dict.fromkeys(INSTRUMENTATION_USAGE, 0))  # async with_raw_response
+
+    assert trace.usage() == [(INSTRUMENTATION_SPAN, 137, 20, 30, 7)]
+
+
+def test_followed_call_keeps_the_usage_that_only_the_instrumentation_has() -> None:
+    trace = _Trace()
+
+    trace.traced_call(library_usage={})  # with_streaming_response
+
+    assert trace.usage() == [(INSTRUMENTATION_SPAN, 137, 20, 30, 7)]
+
+
+@pytest.mark.parametrize("root_instruments", [{InstrumentSet.ANTHROPIC}, {InstrumentSet.FASTAPI}])
+@pytest.mark.parametrize("response_id", ["same", None])
+def test_repeated_or_missing_response_id_neither_loses_nor_doubles_tokens(
+    root_instruments: AbstractSet[InstrumentSet], response_id: Optional[str]
+) -> None:
+    """A gateway can replay a reply with its id. The second call has no usage on the library's span."""
+    trace = _Trace(root_instruments=root_instruments)
+    _end(trace.start(LIBRARY_SCOPE, LIBRARY_SPAN), response_id, LIBRARY_USAGE)  # ``parse``
+
+    with trace_api.use_span(trace.start("my_app", "app"), end_on_exit=True):
+        trace.traced_call(response_id)
+        trace.traced_call(response_id, library_usage={})
+
+    counted_first = INSTRUMENTATION_SPAN if InstrumentSet.ANTHROPIC in root_instruments else LIBRARY_SPAN
+    assert [name for name, *_ in trace.usage()] == [LIBRARY_SPAN, counted_first, INSTRUMENTATION_SPAN]
+
+
+def test_span_that_the_instrumentation_leaves_open_is_ended_with_the_tokens() -> None:
+    trace = _Trace()
+
+    with pytest.raises(asyncio.CancelledError):
+        with instrumented_call():
+            trace.start(INSTRUMENTATION_SCOPE, INSTRUMENTATION_SPAN)
+            _end(trace.start(LIBRARY_SCOPE, LIBRARY_SPAN), "msg_1", LIBRARY_USAGE)
+            raise asyncio.CancelledError
+
+    assert trace.usage() == [(INSTRUMENTATION_SPAN, 137, 20, 30, 7)]
+
+
+def test_library_span_that_ends_during_another_call_keeps_its_tokens() -> None:
+    trace = _Trace()
+    with instrumented_call():
+        abandoned = trace.start(INSTRUMENTATION_SCOPE, INSTRUMENTATION_SPAN)
+        library_span = trace.start(LIBRARY_SCOPE, LIBRARY_SPAN)
+
+    with instrumented_call():
+        _end(library_span, "msg_0", LIBRARY_USAGE)  # Garbage collection closes the stream that was left early
+        trace.call("msg_1")
+
+    assert abandoned.is_recording()
+    assert [name for name, *_ in trace.usage()] == [LIBRARY_SPAN, INSTRUMENTATION_SPAN]
+
+
+def test_call_without_an_instrumentation_span_during_another_call_keeps_its_tokens() -> None:
+    trace = _Trace()
+
+    with instrumented_call():
+        span = trace.start(INSTRUMENTATION_SCOPE, INSTRUMENTATION_SPAN)
+        library_span = trace.start(LIBRARY_SCOPE, LIBRARY_SPAN)
+        _end(trace.start(LIBRARY_SCOPE, "inner"), "msg_2", LIBRARY_USAGE)  # An HTTP hook that calls ``parse``
+        _end(library_span, "msg_1", LIBRARY_USAGE)
+        _end(span, "msg_1", INSTRUMENTATION_USAGE)
+
+    assert [name for name, *_ in trace.usage()] == ["inner", INSTRUMENTATION_SPAN]
 
 
 def test_only_the_span_with_tokens_is_counted() -> None:
@@ -139,8 +246,9 @@ def test_different_replies_are_all_counted_when_their_spans_overlap() -> None:
     assert [name for name, *_ in trace.usage()] == [LIBRARY_SPAN, INSTRUMENTATION_SPAN]
 
 
+@pytest.mark.parametrize("is_followed", [False, True])
 @pytest.mark.parametrize("is_reply_first", [False, True])
-def test_reply_of_pydantic_ai_is_counted_once(is_reply_first: bool) -> None:
+def test_reply_of_pydantic_ai_is_counted_once(is_reply_first: bool, is_followed: bool) -> None:
     trace = _Trace()
     run = RunUsage()
     token = context_api.attach(set_run_usage(run, context_api.get_current()))
@@ -149,7 +257,7 @@ def test_reply_of_pydantic_ai_is_counted_once(is_reply_first: bool) -> None:
             request_prepared()
             if is_reply_first:
                 assert run.claim(trace.start("netra.instrumentation.pydantic_ai_slim", "reply"), has_tokens=True)
-            trace.call()
+            trace.traced_call() if is_followed else trace.call()
     finally:
         context_api.detach(token)
 
@@ -157,7 +265,7 @@ def test_reply_of_pydantic_ai_is_counted_once(is_reply_first: bool) -> None:
         assert trace.usage() == []  # The span of the reply has the tokens
     else:
         assert not run.claim(trace.start("netra.instrumentation.pydantic_ai_slim", "reply"), has_tokens=True)
-        assert trace.usage() == [(LIBRARY_SPAN, 137, 20, 30, 7)]
+        assert trace.usage() == [(INSTRUMENTATION_SPAN if is_followed else LIBRARY_SPAN, 137, 20, 30, 7)]
 
 
 def test_older_library_without_a_span_is_unchanged() -> None:
@@ -180,9 +288,11 @@ def test_span_of_the_application_keeps_its_usage() -> None:
 def test_excluded_call_is_not_counted(excluded: InstrumentSet, library_scope: str) -> None:
     trace = _Trace(cost_excluded={excluded})
 
-    trace.call(library_scope=library_scope)
+    with instrumented_call():
+        trace.call(library_scope=library_scope)
+    trace.call("msg_2", library_scope=library_scope)
 
-    assert len(trace.exporter.get_finished_spans()) == 2
+    assert len(trace.exporter.get_finished_spans()) == 4
     assert trace.usage() == []
 
 
@@ -199,12 +309,12 @@ def test_blocked_span_leaves_the_tokens_to_the_other_one(name: str) -> None:
     exported = INSTRUMENTATION_SPAN if name == LIBRARY_SPAN else LIBRARY_SPAN
 
     trace = _Trace(blocked=[name])
-    trace.call()
+    trace.traced_call()
     assert trace.usage() == [(exported, 137, 20, 30, 7)]
 
     trace = _Trace()
     with block_spans_local([name]):
-        trace.call()
+        trace.traced_call()
     assert trace.usage() == [(exported, 137, 20, 30, 7)]
 
 
@@ -213,7 +323,7 @@ def test_tokens_survive_when_the_root_filter_drops_the_other_span() -> None:
 
     # The instrumentation's span is dropped at export, because its only parent is blocked
     with trace_api.use_span(trace.start("my_app", "hidden"), end_on_exit=True):
-        trace.call()
+        trace.traced_call()
 
     assert trace.usage() == [(LIBRARY_SPAN, 137, 20, 30, 7)]
 
@@ -227,7 +337,7 @@ def test_root_span_of_the_library_keeps_its_tokens_when_the_instrumentation_is_b
 
 
 def test_remembered_replies_are_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(instrumentation_span_processor, "_MAX_COUNTED_RESPONSES", 2)
+    monkeypatch.setattr(instrumentation_span_processor, "_MAX_COUNTED", 4)  # Two keys for each call
     trace = _Trace()
     waiting = [trace.start(INSTRUMENTATION_SCOPE, INSTRUMENTATION_SPAN) for _ in range(3)]
     for index in range(3):
@@ -249,6 +359,7 @@ _MESSAGE = {
     "stop_reason": "end_turn",
     "stop_sequence": None,
 }
+_STALLING_MODEL = "claude-stalls"  # Its replies stop after the first events
 _PARAMS: Dict[str, Any] = {
     "model": "claude-x",
     "max_tokens": 9,
@@ -282,12 +393,18 @@ class _Handler(BaseHTTPRequestHandler):
             },
             {"type": "message_stop"},
         ]
-        self._send("text/event-stream", "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events))
+        body = [f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events]
+        if request["model"] != _STALLING_MODEL:
+            return self._send("text/event-stream", "".join(body))
+        self._send("text/event-stream", "".join(body[:3]), missing=1)
+        self.wfile.flush()
+        self.server.is_stalled.set()  # type: ignore[attr-defined]
+        self.server.is_over.wait(10)  # type: ignore[attr-defined]
 
-    def _send(self, content_type: str, body: str) -> None:
+    def _send(self, content_type: str, body: str, missing: int = 0) -> None:
         self.send_response(200)
         self.send_header("content-type", content_type)
-        self.send_header("content-length", str(len(body)))
+        self.send_header("content-length", str(len(body) + missing))
         self.end_headers()
         self.wfile.write(body.encode())
 
@@ -296,14 +413,22 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 @pytest.fixture
-def clients() -> Iterator[Tuple[Any, Any]]:
+def is_stalled() -> threading.Event:
+    """Set when the server has sent the part of a reply after which it stops."""
+    return threading.Event()
+
+
+@pytest.fixture
+def clients(is_stalled: threading.Event) -> Iterator[Tuple[Any, Any]]:
     """The sync and the async client of a library that makes its own spans, for a local server."""
     anthropic = pytest.importorskip("anthropic", minversion="1.14.0")
     server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
     server.served = 0  # type: ignore[attr-defined]
+    server.is_stalled, server.is_over = is_stalled, threading.Event()  # type: ignore[attr-defined]
     threading.Thread(target=server.serve_forever, daemon=True).start()
     options = {"api_key": "fake", "base_url": f"http://127.0.0.1:{server.server_port}", "max_retries": 0}
     yield anthropic.Anthropic(**options), anthropic.AsyncAnthropic(**options)
+    server.is_over.set()  # type: ignore[attr-defined]
     server.shutdown()
     server.server_close()
 
@@ -318,42 +443,149 @@ async def _read_async_stream(client: Any) -> None:
         await stream.get_final_message()
 
 
-def _leave_stream_early(client: Any) -> None:
+async def _cancel_async_stream(client: Any, is_stalled: threading.Event) -> None:
+    """Cancel the task while the instrumentation waits for the rest of the reply."""
+
+    async def read() -> None:
+        async with client.messages.stream(**{**_PARAMS, "model": _STALLING_MODEL}) as stream:
+            await stream.get_final_message()
+
+    task = asyncio.ensure_future(read())
+    assert await asyncio.to_thread(is_stalled.wait, 10)
+    while not task.done():  # Until the task has read what was sent, it may still be connecting
+        await asyncio.sleep(0.05)
+        task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+def _read_until(client: Any, last_event: str) -> None:
     with client.messages.stream(**_PARAMS) as stream:
+        for event in stream:
+            if event.type == last_event:
+                break
+
+
+def _read_in_two_ways(client: Any) -> None:
+    with client.messages.stream(**_PARAMS) as stream:
+        next(iter(stream))
+        stream.get_final_text()  # Not through the instrumentation's wrapper
+        list(stream)
+
+
+async def _read_async_raw_response(client: Any) -> None:
+    await client.messages.with_raw_response.create(**_PARAMS)
+
+
+def _read_streaming_response(client: Any) -> None:
+    with client.messages.with_streaming_response.create(**_PARAMS) as response:
+        response.parse()
+
+
+def _enter_streams_in_reverse(client: Any) -> None:
+    left_early, read = client.messages.stream(**_PARAMS), client.messages.stream(**_PARAMS)
+    with read as stream:
+        stream.get_final_message()
+    with left_early as stream:
         next(iter(stream))
 
 
-CALLS: Dict[str, Callable[[Any, Any], Any]] = {
-    "create": lambda client, _: client.messages.create(**_PARAMS),
-    "create_stream": lambda client, _: list(client.messages.create(**_PARAMS, stream=True)),
-    "stream": lambda client, _: _read_stream(client.messages),
-    "stream_left_early": lambda client, _: _leave_stream_early(client),
-    "parse": lambda client, _: client.messages.parse(**_PARAMS),
-    "beta_create": lambda client, _: client.beta.messages.create(**_PARAMS),
-    "beta_stream": lambda client, _: _read_stream(client.beta.messages),
-    "async_create": lambda _, client: asyncio.run(client.messages.create(**_PARAMS)),
-    "async_stream": lambda _, client: asyncio.run(_read_async_stream(client)),
+def _parse_after_unused_stream(client: Any) -> None:
+    client.messages.stream(**_PARAMS)
+    client.messages.parse(**_PARAMS)
+
+
+def _read_final_text(client: Any) -> None:
+    with client.messages.stream(**_PARAMS) as stream:
+        stream.get_final_text()
+
+
+# Each way to call the library, and the span that is counted for each reply
+CALLS: Dict[str, Tuple[Callable[[Any, Any], Any], List[str]]] = {
+    "create": (lambda client, _: client.messages.create(**_PARAMS), [INSTRUMENTATION_SPAN]),
+    "create_stream": (lambda client, _: list(client.messages.create(**_PARAMS, stream=True)), [INSTRUMENTATION_SPAN]),
+    "raw_response": (lambda client, _: client.messages.with_raw_response.create(**_PARAMS), [INSTRUMENTATION_SPAN]),
+    "async_raw_response": (lambda _, client: asyncio.run(_read_async_raw_response(client)), [INSTRUMENTATION_SPAN]),
+    "streaming_response": (lambda client, _: _read_streaming_response(client), [INSTRUMENTATION_SPAN]),
+    "stream": (lambda client, _: _read_stream(client.messages), [INSTRUMENTATION_SPAN]),
+    "beta_create": (lambda client, _: client.beta.messages.create(**_PARAMS), [INSTRUMENTATION_SPAN]),
+    "async_create": (lambda _, client: asyncio.run(client.messages.create(**_PARAMS)), [INSTRUMENTATION_SPAN]),
+    "async_stream": (lambda _, client: asyncio.run(_read_async_stream(client)), [INSTRUMENTATION_SPAN]),
+    "stream_left_early": (lambda client, _: _read_until(client, "message_start"), [LIBRARY_SPAN]),
+    "stream_left_at_its_last_event": (lambda client, _: _read_until(client, "message_stop"), [LIBRARY_SPAN]),
+    "stream_final_text": (lambda client, _: _read_final_text(client), [LIBRARY_SPAN]),
+    "stream_read_in_two_ways": (lambda client, _: _read_in_two_ways(client), [LIBRARY_SPAN]),
+    "parse": (lambda client, _: client.messages.parse(**_PARAMS), [LIBRARY_SPAN]),
+    "beta_stream": (lambda client, _: _read_stream(client.beta.messages), [LIBRARY_SPAN]),
+    "streams_in_reverse": (lambda client, _: _enter_streams_in_reverse(client), [INSTRUMENTATION_SPAN, LIBRARY_SPAN]),
+    "parse_after_unused_stream": (lambda client, _: _parse_after_unused_stream(client), [LIBRARY_SPAN]),
 }
 
 
-@pytest.mark.usefixtures("loopback_only")
-@pytest.mark.parametrize("call", CALLS)
-def test_call_of_the_real_library_is_counted_once(
-    clients: Tuple[Any, Any], monkeypatch: pytest.MonkeyPatch, call: str
-) -> None:
-    from opentelemetry.instrumentation.anthropic import AnthropicInstrumentor
+@pytest.fixture
+def real_trace(monkeypatch: pytest.MonkeyPatch) -> Iterator[_Trace]:
+    """Instrument the library like Netra does, and undo it completely."""
+    from anthropic.resources.beta.messages import messages as beta
+    from anthropic.resources.messages import messages
+    from opentelemetry.instrumentation.anthropic import AnthropicInstrumentor, streaming
 
-    trace = _Trace()
-    monkeypatch.setattr(trace_api, "_TRACER_PROVIDER", trace.provider)
-    client, async_client = (type(c)(api_key="fake", base_url=c.base_url, max_retries=0) for c in clients)
     instrumentor = AnthropicInstrumentor()
     if instrumentor.is_instrumented_by_opentelemetry:
         instrumentor.uninstrument()
-    instrumentor.instrument(tracer_provider=trace.provider, skip_dep_check=True)
-    try:
-        CALLS[call](client, async_client)
-    finally:
-        instrumentor.uninstrument()
+    for owner in (messages.Messages, messages.AsyncMessages, beta.Messages, beta.AsyncMessages):
+        monkeypatch.setattr(owner, "create", vars(owner)["create"])
+    for owner, name in (
+        (streaming.AnthropicStream, "__next__"),
+        (streaming.AnthropicAsyncStream, "__anext__"),
+        (streaming.WrappedMessageStreamManager, "__enter__"),
+        (streaming.WrappedAsyncMessageStreamManager, "__aenter__"),
+    ):
+        monkeypatch.setattr(owner, name, vars(owner)[name])
 
-    completion_tokens = 0 if call == "stream_left_early" else 20
-    assert [row[1:] for row in trace.usage()] == [(137, completion_tokens, 30, 7)]
+    trace = _Trace()
+    monkeypatch.setattr(trace_api, "_TRACER_PROVIDER", trace.provider)
+    instrumentor.instrument(tracer_provider=trace.provider, skip_dep_check=True)
+    apply_traceloop_fixups("ANTHROPIC")
+    yield trace
+    instrumentor.uninstrument()
+
+
+def _new_client(client: Any) -> Any:
+    """A client that takes its tracer from the current provider."""
+    return type(client)(api_key="fake", base_url=client.base_url, max_retries=0)
+
+
+@pytest.mark.usefixtures("loopback_only")
+@pytest.mark.parametrize("name", CALLS)
+def test_reply_of_the_real_library_is_counted_once(clients: Tuple[Any, Any], real_trace: _Trace, name: str) -> None:
+    call, counted_spans = CALLS[name]
+
+    call(*(_new_client(client) for client in clients))
+
+    rows = real_trace.usage()
+    assert [row[0] for row in rows] == counted_spans
+    assert all((prompt, read, write) == (137, 30, 7) for _, prompt, _, read, write in rows)
+    if "early" not in name and "reverse" not in name:
+        assert [row[2] for row in rows] == [20]
+
+
+@pytest.mark.usefixtures("loopback_only")
+def test_call_without_a_surrounding_span_has_its_tokens_in_the_trace_with_the_messages(
+    clients: Tuple[Any, Any], real_trace: _Trace
+) -> None:
+    _new_client(clients[0]).messages.create(**_PARAMS)
+
+    spans = {span.name: span for span in real_trace.exporter.get_finished_spans()}
+    assert spans[INSTRUMENTATION_SPAN].context.trace_id != spans[LIBRARY_SPAN].context.trace_id
+    attributes = spans[INSTRUMENTATION_SPAN].attributes
+    assert "hi" in str(attributes.get("gen_ai.input.messages") or attributes.get("input"))
+    assert [row[0] for row in real_trace.usage()] == [INSTRUMENTATION_SPAN]
+
+
+@pytest.mark.usefixtures("loopback_only")
+def test_cancelled_stream_of_the_real_library_is_counted_once(
+    clients: Tuple[Any, Any], real_trace: _Trace, is_stalled: threading.Event
+) -> None:
+    asyncio.run(_cancel_async_stream(_new_client(clients[1]), is_stalled))
+
+    assert real_trace.usage() == [(INSTRUMENTATION_SPAN, 137, 0, 30, 7)]

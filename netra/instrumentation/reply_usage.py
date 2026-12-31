@@ -116,8 +116,13 @@ def has_exported_tokens(span: Any) -> bool:
     attributes = span.attributes or {}
     if not any(attributes.get(name) not in (None, 0, "0") for name in _TOKEN_ATTRIBUTES):
         return False
+    return not is_blocked_by_name(span)
+
+
+def is_blocked_by_name(span: Any) -> bool:
+    """Return whether ``blocked_spans`` or ``block_spans_local`` keeps ``span`` from being exported."""
     from netra.exporters.utils import PatternMatcher  # it imports the span processors, which import this module
 
     config = get_active_config()
     blocked = PatternMatcher((config.blocked_spans if config is not None else None) or [])
-    return not (attributes.get("netra.local_blocked") or blocked.matches(span.name))
+    return bool((span.attributes or {}).get("netra.local_blocked")) or blocked.matches(span.name)

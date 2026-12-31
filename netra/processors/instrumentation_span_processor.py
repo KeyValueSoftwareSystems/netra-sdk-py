@@ -8,6 +8,7 @@ from opentelemetry import context as otel_context
 from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor
 
 from netra.config import Config, get_attribute_max_len
+from netra.instrumentation.anthropic_usage import InstrumentedCall, current_call
 from netra.instrumentation.http.headers import (
     REDACTED,
     get_sensitive_headers,
@@ -64,12 +65,15 @@ def _is_usage_attribute(key: str) -> bool:
 # ``anthropic`` >=1.14.0 makes its own span for each call. Clients of cloud platforms add the platform to the
 # scope (``com.anthropic.sdk.python.bedrock``).
 _ANTHROPIC_LIBRARY_SCOPE = "com.anthropic.sdk.python"
+_ANTHROPIC_INSTRUMENTATION_SCOPE = "opentelemetry.instrumentation.anthropic"
 _RESPONSE_ID_ATTRIBUTE = "gen_ai.response.id"
 # The library's name for the tokens written to the prompt cache, and the one core reads.
 _CACHE_WRITE_ATTRIBUTE = "gen_ai.usage.cache_write.input_tokens"
 _CACHE_CREATION_ATTRIBUTE = "gen_ai.usage.cache_creation.input_tokens"
-# The two spans of a call end right after each other, so only the latest responses matter.
-_MAX_COUNTED_RESPONSES = 4096
+_TOTAL_TOKENS_ATTRIBUTE = "gen_ai.usage.total_tokens"
+_TOKENS_ATTRIBUTES = ("gen_ai.usage.prompt_tokens", "gen_ai.usage.completion_tokens")
+# The two spans of a call end right after each other, so only the latest calls matter.
+_MAX_COUNTED = 4096
 
 
 def _is_anthropic_library_span(span: ReadableSpan) -> bool:
@@ -178,8 +182,8 @@ class InstrumentationSpanProcessor(SpanProcessor):  # type: ignore[misc]
         """
         self._sensitive_headers = get_sensitive_headers()
         self._cost_excluded_instrument_names = cost_excluded_instrument_names
-        # Ids of the responses whose tokens are on a span of the ``anthropic`` library, oldest first
-        self._counted_responses: Dict[str, None] = {}
+        # The span ids and response ids of what is counted on a span of the ``anthropic`` library, oldest first
+        self._counted: Dict[Union[int, str], bool] = {}
 
     def on_start(
         self,
@@ -202,6 +206,7 @@ class InstrumentationSpanProcessor(SpanProcessor):  # type: ignore[misc]
             self._wrap_set_attribute(span)
             self._truncate_existing_attributes(span)
             self._set_instrumentation_name_attribute(span)
+            self._follow_anthropic_call(span)
             reply = reply_called_for()
             # An excluded provider's usage is removed anyway, so the span of the reply keeps the tokens
             if reply is not None and not self._is_cost_excluded(span):
@@ -213,7 +218,7 @@ class InstrumentationSpanProcessor(SpanProcessor):  # type: ignore[misc]
         """Redact sensitive ``http.{request,response}.header.*`` attributes recorded by
         upstream OTel instrumentations, replacing their values with ``[REDACTED]``,
         redact secrets in URL attributes, and remove the usage attributes of spans from cost-excluded instrumentations
-        and of spans whose call the ``anthropic`` library already reported.
+        and of spans whose call is counted on another span.
 
         Must run before the exporting span processor: every processor's ``on_end``
         receives the same span, so replacing its attributes here (``replace_span_attributes``;
@@ -245,10 +250,7 @@ class InstrumentationSpanProcessor(SpanProcessor):  # type: ignore[misc]
 
         # Separate from redaction so a failure here can't stop the redacted attributes being applied.
         try:
-            if self._is_cost_excluded(span) or self._is_counted_on_library_span(span):
-                new_attributes = {key: value for key, value in new_attributes.items() if not _is_usage_attribute(key)}
-            elif _CACHE_WRITE_ATTRIBUTE in new_attributes and _is_anthropic_library_span(span):
-                new_attributes.setdefault(_CACHE_CREATION_ATTRIBUTE, new_attributes[_CACHE_WRITE_ATTRIBUTE])
+            new_attributes = self._settle_usage(span, new_attributes)
         except Exception:
             logger.exception("Error settling the usage attributes of ended span")
 
@@ -295,33 +297,79 @@ class InstrumentationSpanProcessor(SpanProcessor):  # type: ignore[misc]
 
         setattr(span, "end", end)
 
-    def _is_counted_on_library_span(self, span: ReadableSpan) -> bool:
-        """Return whether a span of the ``anthropic`` library has the tokens of the response that ``span`` reports.
+    @staticmethod
+    def _follow_anthropic_call(span: Span) -> None:
+        """Tell the running code of the Anthropic instrumentation, if any, which spans it has for its call."""
+        call = current_call()
+        if call is None:
+            return
+        if _is_anthropic_library_span(span):
+            call.add_library_span(span)
+        elif getattr(span.instrumentation_scope, "name", None) == _ANTHROPIC_INSTRUMENTATION_SCOPE:
+            call.add_span(span)
 
-        The library's span of a call ends before the one of an instrumentation, and the API gives each response its
-        own id. The library's span is the one that keeps the tokens because it has them on more paths, and because
-        ``root_instruments`` never drops it. When it has none, or is blocked, the other span keeps its own.
+    def _settle_usage(self, span: ReadableSpan, attributes: Dict[str, Any]) -> Dict[str, Any]:
+        """Return *attributes* with the usage that the backend should count for ``span``.
+
+        The ``anthropic`` library and an instrumentation can both have a span for one call. The library's ends
+        first, and gives its usage to the span with the messages when that is certain to be exported
+        (``netra.instrumentation.anthropic_usage``). Otherwise it keeps the usage, and the other span loses its own.
+        A library's span without usage changes nothing.
 
         Args:
-            span: The ended span. A span of the library is remembered here if it has tokens.
+            span: The ended span.
+            attributes: Its attributes.
         """
-        response_id = (span.attributes or {}).get(_RESPONSE_ID_ATTRIBUTE)
-        if not isinstance(response_id, str) or not response_id:
-            return False
+        usage = {key: value for key, value in attributes.items() if _is_usage_attribute(key)}
+        others = {key: value for key, value in attributes.items() if key not in usage}
+        if self._is_cost_excluded(span):
+            return others
+
+        call = current_call()
         if not _is_anthropic_library_span(span):
-            # The application's own spans are left alone
-            scope_name = getattr(getattr(span, "instrumentation_scope", None), "name", None)
-            return (
-                response_id in self._counted_responses and instrumentation_name_for_scope(scope_name or "") is not None
-            )
+            handed_over = call.take_usage(span) if call is not None else None
+            if handed_over is not None:
+                return {**others, **handed_over}
+            return others if self._is_counted_elsewhere(span, call) else attributes
+
+        if _CACHE_WRITE_ATTRIBUTE in usage:
+            usage.setdefault(_CACHE_CREATION_ATTRIBUTE, usage[_CACHE_WRITE_ATTRIBUTE])
+        tokens = sum(usage.get(key) or 0 for key in _TOKENS_ATTRIBUTES)
+        if tokens and call is not None and call.hand_over(span, {**usage, _TOTAL_TOKENS_ATTRIBUTE: tokens}):
+            return others
         if has_exported_tokens(span):
-            self._counted_responses.pop(response_id, None)
-            self._counted_responses[response_id] = None
-            if len(self._counted_responses) > _MAX_COUNTED_RESPONSES:
-                # Another thread can change the dict at any step
-                with suppress(StopIteration, RuntimeError, KeyError):
-                    del self._counted_responses[next(iter(self._counted_responses))]
-        return False
+            self._remember_counted(span.context.span_id)
+            if call is None or call.span is None:
+                self._remember_counted(attributes.get(_RESPONSE_ID_ATTRIBUTE))
+        return {**others, **usage}
+
+    def _is_counted_elsewhere(self, span: ReadableSpan, call: Optional[InstrumentedCall]) -> bool:
+        """Return whether a span of the ``anthropic`` library, or one that got its usage, has the tokens of ``span``.
+
+        Args:
+            span: The ended span, which is not one of the library.
+            call: The running code of the Anthropic instrumentation, if any.
+        """
+        scope_name = getattr(getattr(span, "instrumentation_scope", None), "name", None)
+        if not isinstance(scope_name, str) or instrumentation_name_for_scope(scope_name) is None:
+            return False  # The application's own spans are left alone
+        if call is not None and call.span is not None and scope_name == _ANTHROPIC_INSTRUMENTATION_SCOPE:
+            return call.usage is not None or call.library_span_id in self._counted
+        # Another instrumentation, such as LangChain's, is only known to have the same response. The id is used up,
+        # because a gateway that replays a reply repeats it
+        response_id = (span.attributes or {}).get(_RESPONSE_ID_ATTRIBUTE)
+        return isinstance(response_id, str) and self._counted.pop(response_id, False)
+
+    def _remember_counted(self, key: Any) -> None:
+        """Remember a span of the library, or a response, whose tokens are counted on the library's span."""
+        if not key:
+            return
+        self._counted.pop(key, None)
+        self._counted[key] = True
+        while len(self._counted) > _MAX_COUNTED:
+            # Another thread can change the dict at any step
+            with suppress(StopIteration, RuntimeError, KeyError):
+                del self._counted[next(iter(self._counted))]
 
     def _is_cost_excluded(self, span: ReadableSpan) -> bool:
         """Return whether ``span`` comes from a cost-excluded instrumentation.

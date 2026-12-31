@@ -15,6 +15,7 @@ from typing import Callable, Mapping
 
 import wrapt
 
+from netra.instrumentation.anthropic_usage import install as keep_anthropic_usage_with_messages
 from netra.netra_logger import get_logger
 
 logger = get_logger(__name__)
@@ -76,6 +77,7 @@ def remove_langchain_middleware_hook_wrappers() -> None:
 
 # Traceloop instrument name -> repair to run once that instrument is applied.
 TRACELOOP_FIXUPS: Mapping[str, Callable[[], None]] = {
+    "ANTHROPIC": keep_anthropic_usage_with_messages,
     "LANGCHAIN": remove_langchain_middleware_hook_wrappers,
 }
 
